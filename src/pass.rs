@@ -15,6 +15,7 @@ use tokio::{
     io::AsyncWriteExt,
     process::Command,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     error::{Error, Result},
@@ -107,25 +108,55 @@ impl PasswordStore {
         command
     }
 
-    #[allow(dead_code)]
-    fn add_symmetric_passphrase_args<'a>(&self, command: &'a mut Command) -> &'a mut Command {
-        Self::add_symmetric_passphrase_args_with(command, &self.symmetric_gpg_passphrase)
-    }
-
-    fn add_symmetric_passphrase_args_with<'a>(
-        command: &'a mut Command,
+    /// Run gpg with `args`, feeding it `passphrase` and then `input` on stdin, and return its stdout.
+    ///
+    /// The passphrase must never go in argv or the environment: any local process can read a
+    /// process's argv from /proc. With `--passphrase-fd 0`, gpg takes the first line of stdin as the
+    /// passphrase and leaves the rest as its input.
+    async fn run_symmetric_gpg(
+        &self,
+        args: &[&str],
         passphrase: &SecureString,
-    ) -> &'a mut Command {
-        passphrase.unlock_str(|passphrase| {
-            command
-                .arg("--batch")
-                .arg("--yes")
-                .arg("--pinentry-mode")
-                .arg("loopback")
-                .arg("--passphrase")
-                .arg(passphrase)
-                .arg("--no-symkey-cache")
-        })
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        let passphrase_line = passphrase.unlock_str(|passphrase| {
+            if passphrase.contains('\n') {
+                return Err(Error::GpgError("passphrase contains a newline".into()));
+            }
+            // exact capacity: growing would leave an unwiped copy behind
+            let mut line = Zeroizing::new(Vec::with_capacity(passphrase.len() + 1));
+            line.extend_from_slice(passphrase.as_bytes());
+            line.push(b'\n');
+            Ok(line)
+        })?;
+
+        let mut process = self
+            .make_gpg_process()
+            .args(["--batch", "--yes", "--pinentry-mode", "loopback"])
+            .args(["--passphrase-fd", "0", "--no-symkey-cache"])
+            .args(args)
+            .arg("-")
+            .spawn()?;
+
+        let mut stdin = process.stdin.take().expect("child has stdin");
+        // stdin is moved in so that it is closed once everything is written
+        let write_stdin = async move {
+            stdin.write_all(&passphrase_line).await?;
+            drop(passphrase_line);
+            stdin.write_all(input).await
+        };
+        // write while reading the output, so that neither side blocks on a full pipe
+        let (write_result, output) = tokio::join!(write_stdin, process.wait_with_output());
+
+        let output = output?;
+        // checked before the write result: a failing gpg may exit without reading all its input
+        if !output.status.success() {
+            return Err(Error::GpgError(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        write_result?;
+        Ok(output.stdout)
     }
 
     /// Read a single password at the given path
@@ -143,28 +174,12 @@ impl PasswordStore {
         value: &[u8],
         passphrase: &SecureString,
     ) -> Result<Vec<u8>> {
-        let mut command = self.make_gpg_process();
-        Self::add_symmetric_passphrase_args_with(&mut command, passphrase);
-
-        let mut process = command
-            .arg("--symmetric")
-            .arg("--cipher-algo")
-            .arg("AES256")
-            .arg("-")
-            .spawn()?;
-
-        let mut stdin = process.stdin.take().expect("child has stdin");
-        let value = value.to_vec();
-        tokio::task::spawn(async move { stdin.write_all(&value).await });
-
-        let output = process.wait_with_output().await?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(Error::GpgError(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ))
-        }
+        self.run_symmetric_gpg(
+            &["--symmetric", "--cipher-algo", "AES256"],
+            passphrase,
+            value,
+        )
+        .await
     }
 
     async fn decrypt_with_passphrase(
@@ -172,24 +187,8 @@ impl PasswordStore {
         encrypted_data: &[u8],
         passphrase: &SecureString,
     ) -> Result<Vec<u8>> {
-        let mut command = self.make_gpg_process();
-        Self::add_symmetric_passphrase_args_with(&mut command, passphrase);
-
-        command.arg("--decrypt").arg("-");
-
-        let mut process = command.spawn()?;
-        let mut stdin = process.stdin.take().expect("child has stdin");
-        let encrypted_data = encrypted_data.to_vec();
-        tokio::task::spawn(async move { stdin.write_all(&encrypted_data).await });
-
-        let output = process.wait_with_output().await?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(Error::GpgError(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ))
-        }
+        self.run_symmetric_gpg(&["--decrypt"], passphrase, encrypted_data)
+            .await
     }
 
     pub async fn read_password_with_key(
