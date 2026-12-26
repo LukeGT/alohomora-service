@@ -1,19 +1,29 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Debug, fs::Metadata, io, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    fs::Metadata,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use log::warn;
+use nanoid::nanoid;
 use redb::{
-    Database, MultimapTableDefinition, ReadableMultimapTable, ReadableTable, TableDefinition,
+    Database, MultimapTableDefinition, ReadTransaction, ReadableMultimapTable, ReadableTable,
+    TableDefinition,
 };
 use tokio::{sync::RwLock, task::spawn_blocking};
 
 use crate::{
-    error::{raise_nonexistent_table, IntoResult, OptionNoneNotFound, Result},
+    error::{raise_nonexistent_table, Error, IntoResult, OptionNoneNotFound, Result},
     key_store::SecureKey,
     pass::PasswordStore,
     secret_store::{
         get_collection_dir, get_secret_path, redb_imps::RedbHashMap, CollectionId, SecretId,
-        SecretStore, PASS_SUBDIR,
+        SecretStore, NANOID_ALPHABET, PASS_SUBDIR,
     },
 };
 
@@ -33,7 +43,8 @@ const ALIASES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("aliases
 const ALIASES_TABLE_REVERSE: MultimapTableDefinition<&str, &str> =
     MultimapTableDefinition::new("aliases_reverse");
 
-const ATTRIBUTES_DB: &'static str = "attributes.redb";
+pub(crate) const ATTRIBUTES_DB: &'static str = "attributes.redb";
+pub(crate) const COLLECTIONS_DB: &'static str = "collections.redb";
 
 type RedbResult<T> = std::result::Result<T, redb::Error>;
 
@@ -43,6 +54,35 @@ fn parse_alias_target(target: &str) -> Option<CollectionId> {
     CollectionId::parse(target)
         .inspect_err(|_| warn!("Ignoring alias to unusable collection id {target:?}"))
         .ok()
+}
+
+/// Convert every row; a table that does not exist yet has none.
+fn read_table<T>(
+    tx: &ReadTransaction,
+    table: TableDefinition<&str, &str>,
+    convert: impl Fn(&str, &str) -> T,
+) -> Result<Vec<T>> {
+    let table = raise_nonexistent_table!(tx.open_table(table), Ok(vec![]));
+    Ok(table
+        .iter()
+        .into_result()?
+        .map(|row| {
+            let (key, value) = row?;
+            Ok(convert(key.value(), value.value()))
+        })
+        .collect::<RedbResult<_>>()?)
+}
+
+/// The collections that have a label or an alias.
+pub(crate) fn referenced_collections(db: &Database) -> Result<HashSet<CollectionId>> {
+    let tx = db.begin_read().into_result()?;
+    let labelled = read_table(&tx, LABELS_TABLE, |id, _label| id.to_owned())?;
+    let aliased = read_table(&tx, ALIASES_TABLE, |_alias, id| id.to_owned())?;
+    Ok(labelled
+        .iter()
+        .chain(&aliased)
+        .filter_map(|id| CollectionId::parse(id).ok())
+        .collect())
 }
 
 /// open a db contained within the given PasswordStore
@@ -116,7 +156,67 @@ pub struct RedbSecretStore<'a> {
     db: Arc<Database>,
 }
 
+/// Collection directories that are being built or deleted. The dot keeps them
+/// from being collection ids.
+const NEW_DIR_PREFIX: &str = ".new-";
+const DELETED_DIR_PREFIX: &str = ".deleted-";
+
+fn temporary_dir(prefix: &str) -> PathBuf {
+    Path::new(PASS_SUBDIR).join(format!("{prefix}{}", nanoid!(8, &NANOID_ALPHABET)))
+}
+
+/// Points where a crash leaves something behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    DirectoryBuilt,
+    DirectoryPublished,
+    CreationCommitted,
+    RemovalCommitted,
+    DirectoryRetired,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests stop the operation at this step, as a crash would.
+    pub(crate) static CRASH_AT: Step;
+}
+
+fn checkpoint(_step: Step) -> Result {
+    #[cfg(test)]
+    if CRASH_AT.try_with(|at| *at == _step).unwrap_or(false) {
+        return Err(Error::InvalidState(format!("crashed at {_step:?}")));
+    }
+    Ok(())
+}
+
 impl<'a> RedbSecretStore<'a> {
+    /// Remove what an interrupted creation or deletion of a collection left.
+    async fn remove_leftovers(pass: &PasswordStore) -> Result {
+        for (file_type, name) in pass.list_items(PASS_SUBDIR).await? {
+            let is_leftover = [NEW_DIR_PREFIX, DELETED_DIR_PREFIX]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+            if file_type.is_dir() && is_leftover {
+                warn!("Removing {name:?}, left by an interrupted change to a collection");
+                pass.remove_dir(Path::new(PASS_SUBDIR).join(name)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Create the directory of a collection, which appears only once it is complete.
+    async fn build_collection_dir(&self, id: &CollectionId) -> Result<Database> {
+        let new_dir = temporary_dir(NEW_DIR_PREFIX);
+        self.pass.make_dir(&new_dir).await?;
+        let db = open_db(self.pass, new_dir.join(ATTRIBUTES_DB)).await?;
+        checkpoint(Step::DirectoryBuilt)?;
+        self.pass
+            .rename_dir(new_dir, get_collection_dir(id))
+            .await?;
+        checkpoint(Step::DirectoryPublished)?;
+        Ok(db)
+    }
+
     async fn get_current_collections(
         pass: &PasswordStore,
     ) -> Result<HashMap<CollectionId, Database>> {
@@ -145,9 +245,15 @@ impl<'a> RedbSecretStore<'a> {
 #[async_trait]
 impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     async fn new(pass: &'a PasswordStore) -> Result<Self> {
+        Self::remove_leftovers(pass).await?;
         let collections = Self::get_current_collections(pass).await?;
 
-        let db = open_db(&pass, &format!("{PASS_SUBDIR}/collections.redb")).await?;
+        let db = open_db(&pass, &format!("{PASS_SUBDIR}/{COLLECTIONS_DB}")).await?;
+
+        let referenced = referenced_collections(&db)?;
+        for id in collections.keys().filter(|id| !referenced.contains(id)) {
+            warn!("Collection {id} has no label: it was being created or deleted when the service stopped");
+        }
 
         let store = Self {
             pass,
@@ -179,6 +285,10 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     async fn set_label(&self, collection_id: CollectionId, label: String) -> Result {
+        // held until the end, so that the collection is not deleted meanwhile
+        let collections = self.collection_dbs.read().await;
+        collections.get(&collection_id).into_not_found()?;
+
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             let tx = db.begin_write()?;
@@ -259,6 +369,12 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     async fn set_alias(&self, alias: Arc<String>, target: Option<CollectionId>) -> Result {
+        // held until the end, so that the target is not deleted meanwhile
+        let collections = self.collection_dbs.read().await;
+        if let Some(target) = &target {
+            collections.get(target).into_not_found()?;
+        }
+
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             // open the aliases table
@@ -301,46 +417,43 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     ) -> Result<CollectionId> {
         // I assume aliases are case sensitive
 
-        let db = self.db.clone();
-        let collection_dbs = self.collection_dbs.clone();
+        // held until the end, so that collections are created one at a time
+        let mut collections = self.collection_dbs.write().await;
 
-        let collection_id = spawn_blocking(move || -> RedbResult<_> {
+        // an existing alias - we return the existing collection it points to and don't create a new one
+        let existing_id = match alias.clone() {
+            Some(alias) => match self.get_alias(Arc::new(alias)).await {
+                Ok(id) => Some(id),
+                Err(Error::IoError(err)) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        let had_provided_label = label.is_some();
+        let label = label.unwrap_or_else(|| "Untitled Collection".into());
+        let is_new = existing_id.is_none();
+        let collection_id = existing_id.unwrap_or_else(|| {
+            std::iter::repeat_with(|| CollectionId::generate(&label))
+                .find(|id| !collections.contains_key(id))
+                .expect("repeat_with never ends")
+        });
+
+        // The index must never name a collection that is not completely there.
+        let collection_db = if collections.contains_key(&collection_id) {
+            None
+        } else {
+            Some(self.build_collection_dir(&collection_id).await?)
+        };
+
+        let db = self.db.clone();
+        let id = collection_id.clone();
+        spawn_blocking(move || -> RedbResult<_> {
             let tx = db.begin_write()?;
             let mut aliases = tx.open_table(ALIASES_TABLE)?;
             let mut aliases_reverse = tx.open_multimap_table(ALIASES_TABLE_REVERSE)?;
             let mut labels = tx.open_table(LABELS_TABLE)?;
 
-            let had_provided_label = label.is_some();
-            let label = label
-                .map(Cow::Owned)
-                .unwrap_or("Untitled Collection".into());
-
-            // an existing alias - we return the existing collection it points to and don't create a new one
-            let existing_id = match alias.as_ref() {
-                Some(alias) => aliases
-                    .get(alias.as_str())?
-                    .and_then(|target| parse_alias_target(target.value())),
-                None => None,
-            };
-
-            // if we couldn't find an existing ID, make a new collection
-            let id = if let Some(id) = existing_id {
-                // update the label if we were given one or there isn't one already
-                // in the 2nd case, it just becomes Untitled Collection
-                if had_provided_label || labels.get(id.as_str())?.is_none() {
-                    labels.insert(id.as_str(), label.as_ref())?;
-                }
-
-                id
-            } else {
-                let id = {
-                    let existing = collection_dbs.blocking_read();
-                    std::iter::repeat_with(|| CollectionId::generate(&label))
-                        .find(|id| !existing.contains_key(id))
-                        .expect("repeat_with never ends")
-                };
-
-                // set the label and alias
+            if is_new {
                 if let Some(alias) = alias.as_ref() {
                     // remove this alias from its old target's alias list
                     if let Some(old_target) = aliases.insert(alias.as_str(), id.as_str())? {
@@ -348,32 +461,25 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
                     }
                     aliases_reverse.insert(id.as_str(), alias.as_str())?;
                 }
-                labels.insert(id.as_str(), label.as_ref())?;
-
-                id
-            };
+            }
+            // update the label if we were given one or there isn't one already
+            // in the 2nd case, it just becomes Untitled Collection
+            if had_provided_label || labels.get(id.as_str())?.is_none() {
+                labels.insert(id.as_str(), label.as_str())?;
+            }
 
             drop(aliases);
             drop(aliases_reverse);
             drop(labels);
             tx.commit()?;
-
-            Ok(id)
+            Ok(())
         })
         .await
         .unwrap()?;
+        checkpoint(Step::CreationCommitted)?;
 
-        let mut collections = self.collection_dbs.write().await;
-
-        if !collections.contains_key(&collection_id) {
-            // we need to actually create this collection
-
-            let collection_dir = get_collection_dir(&collection_id);
-            self.pass.make_dir(&collection_dir).await?;
-
-            let db = open_db(&self.pass, collection_dir.join(ATTRIBUTES_DB)).await?;
-
-            collections.insert(collection_id.clone(), db);
+        if let Some(collection_db) = collection_db {
+            collections.insert(collection_id.clone(), collection_db);
         }
 
         Ok(collection_id)
@@ -381,16 +487,13 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
     /// delete a collection and all its secrets
     async fn delete_collection(&self, collection_id: CollectionId) -> Result {
-        // remove it from the collection db map
-        self.collection_dbs.write().await.remove(&collection_id);
-        // remove the dir
-        self.pass
-            .remove_dir(get_collection_dir(&collection_id))
-            .await?;
-
+        // held until the end, so that nothing refers to the collection again meanwhile
+        let mut collections = self.collection_dbs.write().await;
         let db = self.db.clone();
+        let id = collection_id.clone();
 
-        // remove entries from our db
+        // Remove the entries from our db first: it must never name a collection
+        // that is not completely there.
         spawn_blocking(move || -> RedbResult<_> {
             let tx = db.begin_write()?;
 
@@ -399,12 +502,12 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
             let mut labels = tx.open_table(LABELS_TABLE)?;
 
             // remove each alias
-            for alias in aliases_reverse.remove_all(collection_id.as_str())? {
+            for alias in aliases_reverse.remove_all(id.as_str())? {
                 aliases.remove(alias?.value())?;
             }
 
             // remove the label
-            labels.remove(collection_id.as_str())?;
+            labels.remove(id.as_str())?;
 
             drop(aliases);
             drop(aliases_reverse);
@@ -416,8 +519,17 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         })
         .await
         .unwrap()?;
+        checkpoint(Step::RemovalCommitted)?;
 
-        Ok(())
+        // remove it from the collection db map
+        collections.remove(&collection_id);
+        // remove the dir
+        let deleted_dir = temporary_dir(DELETED_DIR_PREFIX);
+        self.pass
+            .rename_dir(get_collection_dir(&collection_id), &deleted_dir)
+            .await?;
+        checkpoint(Step::DirectoryRetired)?;
+        self.pass.remove_dir(deleted_dir).await
     }
 
     /// search all collections for secrets matching the given attributes
@@ -784,12 +896,23 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
     use crate::{
         key_store::generate_random_secret_key,
         test_support::{hostile_names, TempDir},
     };
+
+    pub(crate) fn label_collection(db: &Database, id: &str) {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(LABELS_TABLE)
+            .unwrap()
+            .insert(id, "label")
+            .unwrap();
+        tx.commit().unwrap();
+    }
 
     fn password_store(dir: &TempDir) -> PasswordStore {
         PasswordStore::from_env(Some(dir.path().join("store")), "test".into()).unwrap()
@@ -890,6 +1013,32 @@ mod tests {
 
         assert_eq!(entries(&dir).len(), 2);
         assert!(store.list_secrets(&collection).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_refers_to_a_collection_being_deleted() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let alias = Arc::new("login".to_string());
+        let id = store
+            .create_collection(Some("Login".into()), Some(alias.to_string()))
+            .await
+            .unwrap();
+
+        // the deletion changes nothing while another operation uses the collections
+        let other_operation = store.collection_dbs.read().await;
+        let mut deletion = std::pin::pin!(store.delete_collection(id.clone()));
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut deletion).await;
+        assert!(waited.is_err());
+        assert_eq!(store.get_alias(alias.clone()).await.unwrap(), id);
+        drop(other_operation);
+        deletion.await.unwrap();
+
+        // operations that waited for the deletion find the collection gone
+        assert!(store.set_label(id.clone(), "x".into()).await.is_err());
+        assert!(store.set_alias(alias, Some(id)).await.is_err());
+        assert!(referenced_collections(&store.db).unwrap().is_empty());
     }
 
     #[tokio::test]

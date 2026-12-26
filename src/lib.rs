@@ -7,13 +7,14 @@ use jiff::{
 };
 use log::{debug, error, info};
 use pass::PasswordStore;
+use tokio::task::JoinError;
 use zbus::{zvariant::Optional, Connection};
 
 use crate::{
     auth_gate::AuthGate,
     cli::{CliSubcommand, LastAccessorSubcommand},
     dbus_server::{service::DEFAULT_COLLECTION_NAME, SecretAccessor},
-    error::Result,
+    error::{Error, Result},
 };
 
 pub mod auth_gate;
@@ -29,6 +30,7 @@ pub mod pass;
 pub mod process_cmdline;
 pub mod process_tree;
 pub mod secret_store;
+pub mod store_location;
 pub mod sudo_auth;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -36,6 +38,65 @@ pub(crate) mod test_support;
 // Constants from the spec
 const WELL_KNOWN_NAME: &'static str = "org.freedesktop.secrets";
 const BASE_PATH: &'static str = "/org/freedesktop/secrets";
+
+/// Prepare the store and serve it on the session bus, for as long as the
+/// returned connection is kept.
+async fn serve_secret_service(
+    pass: &'static PasswordStore,
+    auth_gate: AuthGate,
+    forget_password_on_lock: bool,
+    notify_on_access: bool,
+) -> Result<Connection> {
+    let directory = pass.directory.clone();
+    let migrate_from = store_location::migration_source();
+    tokio::task::spawn_blocking(move || {
+        store_location::prepare(&directory, migrate_from.as_deref())
+    })
+    .await
+    .map_err(std::io::Error::from)??;
+
+    let connection = Connection::session().await?;
+
+    info!(
+        "D-Bus session connection established. Unique name: {}",
+        connection.unique_name().map(|s| s.as_str()).unwrap_or("?")
+    );
+
+    let service = Service::init(
+        connection.clone(),
+        pass,
+        auth_gate,
+        forget_password_on_lock,
+        notify_on_access,
+    )
+    .await?;
+
+    connection.object_server().at(BASE_PATH, service).await?;
+
+    connection.request_name(WELL_KNOWN_NAME).await?;
+
+    info!("Acquired well-known name: `{}`", WELL_KNOWN_NAME);
+    Ok(connection)
+}
+
+/// Fail only if a restart by systemd can help. Restarting does not repair the
+/// store, but would keep interrupting sudo approval.
+fn keep_sudo_running(
+    served: std::result::Result<Result<Connection>, JoinError>,
+) -> Result<Option<Connection>> {
+    let reason = match served {
+        Ok(Ok(connection)) => return Ok(Some(connection)),
+        // The session bus may not be there yet.
+        Ok(Err(err @ Error::DbusError(_))) => return Err(err),
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => err.to_string(),
+    };
+    error!(
+        "The secret store is unavailable; only sudo approval is running. \
+         Fix the problem and restart the service. {reason}"
+    );
+    Ok(None)
+}
 
 pub async fn run(args: CliArgs) -> Result {
     match args.subcommand {
@@ -61,27 +122,15 @@ pub async fn run(args: CliArgs) -> Result {
                 std::path::Path::new(sudo_auth::SOCKET_PATH),
             )?;
 
-            let connection = Connection::session().await?;
-
-            info!(
-                "D-Bus session connection established. Unique name: {}",
-                connection.unique_name().map(|s| s.as_str()).unwrap_or("?")
-            );
-
-            let service = Service::init(
-                connection.clone(),
+            // In its own task, so that a panic does not take sudo approval down either.
+            let served = tokio::spawn(serve_secret_service(
                 pass,
                 auth_gate,
                 args.forget_password_on_lock,
                 args.notify_on_access,
-            )
-            .await?;
-
-            connection.object_server().at(BASE_PATH, service).await?;
-
-            connection.request_name(WELL_KNOWN_NAME).await?;
-
-            info!("Acquired well-known name: `{}`", WELL_KNOWN_NAME);
+            ))
+            .await;
+            let _connection = keep_sudo_running(served)?;
 
             loop {
                 std::future::pending::<()>().await;
@@ -183,5 +232,34 @@ pub async fn run(args: CliArgs) -> Result {
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth_gate::tests::test_gate, test_support::TempDir};
+    use secure_types::SecureString;
+
+    #[tokio::test]
+    async fn an_unprotected_store_is_refused_without_stopping_the_service() {
+        // the temp directory is below the world-writable /tmp
+        let dir = TempDir::new();
+        let store = dir.path().join("password-store");
+        let pass = Box::leak(Box::new(
+            PasswordStore::from_env(Some(store.clone()), SecureString::from("x")).unwrap(),
+        ));
+        let served = tokio::spawn(serve_secret_service(pass, test_gate(), false, false)).await;
+        assert!(matches!(served, Ok(Err(Error::InvalidState(_)))));
+        assert!(!store.exists());
+        assert!(keep_sudo_running(served).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_bus_errors_stop_the_service() {
+        let panicked = tokio::spawn(async { panic!("broken store") }).await;
+        assert!(keep_sudo_running(panicked).unwrap().is_none());
+        let bus_error = Error::DbusError(zbus::Error::InvalidReply);
+        assert!(keep_sudo_running(Ok(Err(bus_error))).is_err());
     }
 }

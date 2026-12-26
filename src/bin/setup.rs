@@ -1,5 +1,9 @@
-use pass_secret_service::{auth_gate::AuthGate, config, http_server, key_store};
+use pass_secret_service::{
+    auth_gate::AuthGate, config, error::Result, http_server, key_store, pass, store_location,
+};
+use std::fmt::Display;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(argh::FromArgs)]
@@ -12,6 +16,27 @@ struct SetupArgs {
     /// friendly name for this Alohomora service
     #[argh(option, long = "name")]
     pub name: Option<String>,
+
+    /// report whether the secret store in this older password store directory can be migrated, without changing anything
+    #[argh(option, long = "check-store-migration")]
+    check_store_migration: Option<PathBuf>,
+
+    /// check that the secret store in this password store directory is complete and has secrets, without changing anything
+    #[argh(option, long = "check-store")]
+    check_store: Option<PathBuf>,
+}
+
+fn report(result: Result<impl Display>) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn confirm_clear() -> bool {
@@ -35,6 +60,16 @@ async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: SetupArgs = argh::from_env();
+
+    if let Some(old_root) = args.check_store_migration {
+        return report(store_location::check_migration(
+            &pass::default_directory(),
+            &old_root,
+        ));
+    }
+    if let Some(root) = args.check_store {
+        return report(store_location::check_store(&root));
+    }
 
     if args.clear {
         if !confirm_clear() {
@@ -80,6 +115,11 @@ async fn main() -> ExitCode {
     };
 
     let secret_key = if !has_devices {
+        // No existing secret can be decrypted with a new key, so this is the time to start empty.
+        if let Err(e) = store_location::initialize(&pass::default_directory()) {
+            eprintln!("Error creating the secret store: {e}");
+            return ExitCode::FAILURE;
+        }
         match key_store::generate_random_secret_key() {
             Ok(k) => k,
             Err(e) => {

@@ -61,11 +61,12 @@ check_path() {
 
 for path in "${FILES[@]}" "${DIRS[@]}"; do check_path "${path}"; done
 
-# The unit must run the installed copy and keep gpg's config out of the user's reach.
+# The unit must run the installed copy and keep gpg's config and the secret store out of the user's reach.
 UNIT="${PREFIX}/etc/systemd/system/alohomora-service.service"
 if [[ -r "${UNIT}" ]]; then
     grep -q "^ExecStart=${LIB}/pass-secret-service\$" "${UNIT}" || problem "${UNIT} does not run ${LIB}/pass-secret-service"
     if grep -Eq '^[^#]*(GNUPGHOME|HOME)=/home/' "${UNIT}"; then problem "${UNIT} points gpg at a user-writable home"; fi
+    if grep -Eq '^[^#]*PASSWORD_STORE_DIR=/home/' "${UNIT}"; then problem "${UNIT} keeps the secret store in a user-writable home"; fi
 fi
 WANTS="${PREFIX}/etc/systemd/system/multi-user.target.wants/alohomora-service.service"
 if [[ -L "${WANTS}" && "$(readlink "${WANTS}")" == /home/* ]]; then problem "${WANTS} points into a home directory"; fi
