@@ -142,26 +142,6 @@ fn check_fails_on_links_writable_files_and_writable_parents() {
 }
 
 #[test]
-fn install_creates_an_empty_store_only_without_a_local_key() {
-    let bin = fake_binaries();
-    let store = "var/lib/alohomora-service/password-store/secret-service";
-
-    let fresh = temp_dir("root");
-    install_into(&fresh, &bin);
-    assert_eq!(
-        fs::metadata(fresh.join(store)).unwrap().mode() & 0o777,
-        0o700
-    );
-
-    let existing = temp_dir("root");
-    let state = existing.join("var/lib/alohomora-service");
-    fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("local_key.bin"), "").unwrap();
-    install_into(&existing, &bin);
-    assert!(!existing.join(store).exists());
-}
-
-#[test]
 fn uninstall_restores_the_backup_or_a_working_stock_file() {
     let (prefix, bin) = (temp_dir("root"), fake_binaries());
     let pam = prefix.join("etc/pam.d/sudo");

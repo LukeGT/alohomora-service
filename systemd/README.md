@@ -52,18 +52,24 @@ Step 1 replaces any `/etc/dbus-1/session-local.conf` you already have, so merge 
 
 The store is `/var/lib/alohomora-service/password-store/secret-service`. Every directory on the way to it must be a real directory owned by root and not group- or world-writable, or the service refuses to open the store.
 
-Older installs kept it in the user's home. `ALOHOMORA_MIGRATE_STORE_FROM` names that password store directory. When the service starts and there is no store at the new location yet, it:
+`alohomora-setup` creates the store when it pairs the first device. The service never starts with an empty store by itself: a client that finds its secret gone would create a new one. If the store is missing, incomplete or cannot be migrated, the service logs `The secret store is unavailable` with the reason and does not claim `org.freedesktop.secrets`, but keeps answering sudo approvals. Fix the problem and restart it.
 
-1. copies the old `secret-service` directory without following symlinks. Databases, collections and secrets must be regular files and directories that only root can write to, otherwise nothing is migrated. Entries that are not part of a store are left behind with a warning.
-2. compares each copy with the original, then renames the finished copy into place. An interrupted migration starts again from scratch.
-3. renames the old directory to `secret-service.migrated`. It is no longer used; delete it once you are happy with the result.
+### Moving an older store
 
-Once there is a store at the new location, the old one is ignored.
+Older installs kept the store in the user's home. `ALOHOMORA_MIGRATE_STORE_FROM` names that password store directory. If there is no store at the new location when the service starts, it copies the old one:
 
-If the old store is missing, the service refuses to start with an empty one, since the user could have moved the old one away. `install.sh` creates an empty store on a host without a `local_key.bin`. After `alohomora-setup --clear`, run it again, or create the directory yourself:
+- It follows no symlinks. Databases, collections and secrets must be regular files and directories that only root can write to, and the databases must open. Otherwise nothing is copied. Entries that are not part of a store are left out with a warning.
+- The copy is renamed into place once it is complete, so an interrupted one starts again from scratch.
+- The old store is left unchanged, and ignored from then on.
+
+Check beforehand whether this will work, without changing anything:
 
 ```sh
-sudo install -d -m 0700 /var/lib/alohomora-service/{password-store,password-store/secret-service}
+sudo target/release/alohomora-setup --check-store-migration /home/ubuntu/.password-store
 ```
 
-If the store cannot be migrated or opened, the service logs `The secret store is unavailable` with the reason and does not claim `org.freedesktop.secrets`, but keeps answering sudo approvals. Fix the problem and restart it.
+It prints the number of collections and secrets found, or the problem and exits with 1. While the old service is running the contents of the databases are not checked; stop it for a complete check.
+
+Once the new version has proven itself, delete the old store: `sudo rm -r /home/ubuntu/.password-store/secret-service`.
+
+To go back to an older version instead, stop the service, move the new `secret-service` directory aside, and restore the old binaries **and** the old unit. An older version creates an empty store wherever it finds none, so make sure the old store is still in place first. Secrets stored since the move are only in the new store.

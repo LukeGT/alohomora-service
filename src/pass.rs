@@ -22,6 +22,14 @@ use crate::{
     key_store::{self, SecureKey},
 };
 
+/// `$PASSWORD_STORE_DIR`, or `password-store` in the key directory. The daemon and
+/// the setup tool must agree on it.
+pub fn default_directory() -> PathBuf {
+    env::var_os("PASSWORD_STORE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| key_store::get_key_dir().join("password-store"))
+}
+
 pub struct PasswordStore {
     pub directory: PathBuf,
     gpg_opts: Option<String>,
@@ -49,15 +57,7 @@ impl PasswordStore {
     ) -> Result<Self> {
         let mut env: HashMap<String, String> = env::vars().collect();
 
-        // Either ~/.password-store or $PASSWORD_STORE_DIR
-        let directory = password_store_dir.unwrap_or_else(|| {
-            env.get("PASSWORD_STORE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let home = Path::new(env.get("HOME").expect("$HOME must be set"));
-                    home.join(".password-store")
-                })
-        });
+        let directory = password_store_dir.unwrap_or_else(default_directory);
 
         let gpg_opts = env.remove("PASSWORD_STORE_GPG_OPTS");
 

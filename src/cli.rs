@@ -3,7 +3,7 @@ use argh::FromArgs;
 #[derive(FromArgs)]
 /// Background daemon for pass-secret-service: An implementation of org.freedesktop.secrets using pass
 pub struct CliArgs {
-    /// location of the password store. Will fall back to $PASSWORD_STORE_DIR, or $HOME/.password-store if not set.
+    /// location of the password store. Will fall back to $PASSWORD_STORE_DIR, or password-store in the key directory if not set.
     #[argh(option, long = "path", short = 'd')]
     pub password_store_dir: Option<String>,
 

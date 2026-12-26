@@ -48,21 +48,23 @@ put() {
 
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
+UNIT_SOURCE="${REPO_DIR}/systemd/alohomora-service.service"
+OLD_STORE="$(sed -n 's/^Environment="ALOHOMORA_MIGRATE_STORE_FROM=\(.*\)"$/\1/p' "${UNIT_SOURCE}")"
+# On a host that is already set up, change nothing if the new service could not take over its secrets.
+if [[ -z "${PREFIX}" && -e /var/lib/alohomora-service/local_key.bin ]]; then
+    "${BIN_DIR}/alohomora-setup" --check-store-migration "${OLD_STORE}"
+fi
+
 echo "Installing Alohomora service binaries and unit..."
 install -d -m 0755 "${owner[@]}" "${LIB_DIR}"
 service_changed=0
 [[ "$(sha "${LIB_DIR}/pass-secret-service")" == "$(sha "${BIN_DIR}/pass-secret-service")" ]] || service_changed=1
 UNIT="${PREFIX}/etc/systemd/system/alohomora-service.service"
-if [[ -L "${UNIT}" ]] || ! cmp -s "${REPO_DIR}/systemd/alohomora-service.service" "${UNIT}"; then service_changed=1; fi
+if [[ -L "${UNIT}" ]] || ! cmp -s "${UNIT_SOURCE}" "${UNIT}"; then service_changed=1; fi
 for binary in "${BINARIES[@]}"; do put 0755 "${BIN_DIR}/${binary}" "${LIB_DIR}/${binary}"; done
-put 0644 "${REPO_DIR}/systemd/alohomora-service.service" "${UNIT}"
+put 0644 "${UNIT_SOURCE}" "${UNIT}"
 STATE_DIR="${PREFIX}/var/lib/alohomora-service"
 install -d -m 0700 "${owner[@]}" "${STATE_DIR}" "${STATE_DIR}/gnupg"
-# Without a local key no older secret could be decrypted, so start with an empty store. Otherwise the
-# service must find the older one, and refuses to start empty if it cannot.
-if [[ ! -e "${STATE_DIR}/local_key.bin" ]]; then
-    install -d -m 0700 "${owner[@]}" "${STATE_DIR}/password-store" "${STATE_DIR}/password-store/secret-service"
-fi
 
 was_active=0
 # Restart before PAM changes: the new helper needs the daemon's socket. During the restart sudo
@@ -72,7 +74,7 @@ if [[ -z "${PREFIX}" ]]; then
     if systemctl is-active --quiet alohomora-service; then was_active=1; fi
     # An enablement link from an older install still points into the checkout.
     if systemctl is-enabled --quiet alohomora-service; then systemctl reenable --quiet alohomora-service; fi
-    if [[ "${service_changed}" -eq 1 ]] && [[ "${was_active}" -eq 1 ]]; then
+    if [[ "${service_changed}" -eq 1 && "${was_active}" -eq 1 ]]; then
         echo "Restarting alohomora-service..."
         systemctl restart alohomora-service
     fi
