@@ -122,12 +122,22 @@ A paired phone keeps the domain and port it was paired with, so pair it again af
 | `ALOHOMORA_RELAY` | on if `ALOHOMORA_DOMAIN` is `alohomora.app`, otherwise off | `true` or `1` collects responses from the relay. Any other value turns that off, and the phone must then reach the daemon directly. |
 | `ALOHOMORA_DOMAIN` | `alohomora.app` | Host name the phone sends responses to. |
 | `ALOHOMORA_EXTERNAL_PORT` | `443` | Port the phone sends responses to. |
-| `ALOHOMORA_INTERNAL_PORT` | `19969` | Port the daemon's HTTP server listens on. Block it in your firewall unless the phone connects directly. |
+| `ALOHOMORA_INTERNAL_PORT` | `19969` | Port the daemon's HTTP server listens on. |
+| `ALOHOMORA_BIND_ADDRESS` | `127.0.0.1` with the relay, otherwise `0.0.0.0` | IP address the daemon's HTTP server listens on. See [Listening address](#listening-address). |
 | `ALOHOMORA_SERVICE_NAME` | asks during setup | Name shown on the phone for this host. Used only when the host's identity is first created; `alohomora-setup --name` overrides it. |
 
-An invalid port or timeout stops the daemon from starting.
+An invalid port, bind address or timeout stops the daemon from starting.
 
 The daemon also reads `PASSWORD_STORE_DIR` (default `$HOME/.password-store`), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
+
+### Listening address
+
+The daemon's HTTP server is plain HTTP, so its default address depends on how phone responses arrive:
+
+- **With the relay**, it listens on `127.0.0.1`. The daemon fetches responses from the relay itself, so only local tools such as `alohomora-unlock` connect.
+- **Without the relay**, it listens on `0.0.0.0`, because the phone's HTTPS requests arrive through a TLS proxy that may be on another host. If the proxy runs on this host, set `ALOHOMORA_BIND_ADDRESS=127.0.0.1`. Otherwise, use your firewall to let only the proxy reach the port. `alohomora-setup` uses the same address in this mode, so set it there too.
+
+The local tools connect to `127.0.0.1` by default. If you bind to an address that does not include it, pass them `--server`.
 
 ## Usage
 
@@ -144,15 +154,6 @@ Usage: pass-secret-service [-d <path>] [-f] [-n] [-V] [--log-level <log-level>] 
 | `-V`, `--version` | Print the version. |
 
 The command is `run-service` (the default) or `last-accessor`.
-
-### Listening address
-
-The service has a plain HTTP server on `ALOHOMORA_INTERNAL_PORT` (default 19969). `ALOHOMORA_BIND_ADDRESS` (an IP address) sets where it listens. The default depends on the mode:
-
-- **Relay mode** (the default, `alohomora.app`): `127.0.0.1`. The service fetches phone answers from the relay itself, so only local tools such as `alohomora-unlock` connect.
-- **Direct mode** (`ALOHOMORA_RELAY=false` or a custom `ALOHOMORA_DOMAIN`): `0.0.0.0`, because the phone's HTTPS requests arrive through a TLS proxy that may be on another host. If the proxy runs on this host, set `ALOHOMORA_BIND_ADDRESS=127.0.0.1`. `alohomora-setup` uses the same address in this mode, so set it there too.
-
-The local tools connect to `127.0.0.1` by default; if you bind to an address that does not include it, pass them `--server`. Invalid values abort startup with a configuration error.
 
 ### Unlocking and prompts
 
