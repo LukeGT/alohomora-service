@@ -285,6 +285,10 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     async fn set_label(&self, collection_id: CollectionId, label: String) -> Result {
+        // held until the end, so that the collection is not deleted meanwhile
+        let collections = self.collection_dbs.read().await;
+        collections.get(&collection_id).into_not_found()?;
+
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             let tx = db.begin_write()?;
@@ -365,6 +369,12 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     async fn set_alias(&self, alias: Arc<String>, target: Option<CollectionId>) -> Result {
+        // held until the end, so that the target is not deleted meanwhile
+        let collections = self.collection_dbs.read().await;
+        if let Some(target) = &target {
+            collections.get(target).into_not_found()?;
+        }
+
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             // open the aliases table
@@ -477,6 +487,8 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
     /// delete a collection and all its secrets
     async fn delete_collection(&self, collection_id: CollectionId) -> Result {
+        // held until the end, so that nothing refers to the collection again meanwhile
+        let mut collections = self.collection_dbs.write().await;
         let db = self.db.clone();
         let id = collection_id.clone();
 
@@ -510,7 +522,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         checkpoint(Step::RemovalCommitted)?;
 
         // remove it from the collection db map
-        self.collection_dbs.write().await.remove(&collection_id);
+        collections.remove(&collection_id);
         // remove the dir
         let deleted_dir = temporary_dir(DELETED_DIR_PREFIX);
         self.pass
@@ -886,6 +898,8 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
     use crate::{
         key_store::generate_random_secret_key,
         test_support::{hostile_names, TempDir},
@@ -999,6 +1013,32 @@ pub(crate) mod tests {
 
         assert_eq!(entries(&dir).len(), 2);
         assert!(store.list_secrets(&collection).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_refers_to_a_collection_being_deleted() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let alias = Arc::new("login".to_string());
+        let id = store
+            .create_collection(Some("Login".into()), Some(alias.to_string()))
+            .await
+            .unwrap();
+
+        // the deletion changes nothing while another operation uses the collections
+        let other_operation = store.collection_dbs.read().await;
+        let mut deletion = std::pin::pin!(store.delete_collection(id.clone()));
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut deletion).await;
+        assert!(waited.is_err());
+        assert_eq!(store.get_alias(alias.clone()).await.unwrap(), id);
+        drop(other_operation);
+        deletion.await.unwrap();
+
+        // operations that waited for the deletion find the collection gone
+        assert!(store.set_label(id.clone(), "x".into()).await.is_err());
+        assert!(store.set_alias(alias, Some(id)).await.is_err());
+        assert!(referenced_collections(&store.db).unwrap().is_empty());
     }
 
     #[tokio::test]
