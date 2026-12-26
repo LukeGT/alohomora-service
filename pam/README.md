@@ -2,6 +2,10 @@
 
 Configure `sudo` to require mobile biometric push authorization through Alohomora, with fallback to Linux account password authentication upon pressing `Enter`.
 
+> [!WARNING]
+> `install.sh` replaces `/etc/pam.d/sudo` and `/etc/sudoers.d/90-cloud-init-users`, and can lock you out of `sudo`.
+> The files assume Debian or Ubuntu and a user named `ubuntu`. Read [the warning in the main README](../README.md#warning-paminstallsh-can-lock-you-out-of-sudo) first, and keep a root shell open while you test.
+
 ## Overview
 
 When you run `sudo <command>`:
