@@ -1,6 +1,7 @@
 use pass_secret_service::{
-    auth_gate::AuthGate, config, http_server, key_store, pass, store_location,
+    auth_gate::AuthGate, config, error::Result, http_server, key_store, pass, store_location,
 };
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,6 +20,23 @@ struct SetupArgs {
     /// report whether the secret store in this older password store directory can be migrated, without changing anything
     #[argh(option, long = "check-store-migration")]
     check_store_migration: Option<PathBuf>,
+
+    /// check that the secret store in this password store directory is complete and has secrets, without changing anything
+    #[argh(option, long = "check-store")]
+    check_store: Option<PathBuf>,
+}
+
+fn report(result: Result<impl Display>) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn confirm_clear() -> bool {
@@ -44,16 +62,13 @@ async fn main() -> ExitCode {
     let args: SetupArgs = argh::from_env();
 
     if let Some(old_root) = args.check_store_migration {
-        return match store_location::check_migration(&pass::default_directory(), &old_root) {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
+        return report(store_location::check_migration(
+            &pass::default_directory(),
+            &old_root,
+        ));
+    }
+    if let Some(root) = args.check_store {
+        return report(store_location::check_store(&root));
     }
 
     if args.clear {

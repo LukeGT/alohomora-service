@@ -130,6 +130,8 @@ An invalid port, bind address or timeout stops the daemon from starting.
 
 The daemon also reads `PASSWORD_STORE_DIR` (default `password-store` in `ALOHOMORA_KEY_DIR`; see [Secret store location](systemd/README.md#secret-store-location)), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
 
+If the daemon logs `The secret store is unavailable`, see [Repairing a refused store](systemd/README.md#repairing-a-refused-store).
+
 ### Listening address
 
 The daemon's HTTP server is plain HTTP, so its default address depends on how phone responses arrive:

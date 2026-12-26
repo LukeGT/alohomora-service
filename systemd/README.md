@@ -21,7 +21,7 @@ Alohomora requires root privileges to access `/var/lib/alohomora-service` and de
 
 ## Setup Instructions
 
-The unit assumes user `ubuntu` with uid 1000. For any other user, edit `DBUS_SESSION_BUS_ADDRESS` and `PASSWORD_STORE_DIR` in it first.
+The unit assumes user `ubuntu` with uid 1000. For any other user, edit `DBUS_SESSION_BUS_ADDRESS` in it first.
 Step 1 replaces any `/etc/dbus-1/session-local.conf` you already have, so merge the files by hand if there is one.
 
 1. Install the D-Bus session override:
@@ -52,7 +52,7 @@ Step 1 replaces any `/etc/dbus-1/session-local.conf` you already have, so merge 
 
 The store is `/var/lib/alohomora-service/password-store/secret-service`. Every directory on the way to it must be a real directory owned by root and not group- or world-writable, or the service refuses to open the store.
 
-`alohomora-setup` creates the store when it pairs the first device. The service never starts with an empty store by itself: a client that finds its secret gone would create a new one. If the store is missing, incomplete or cannot be migrated, the service logs `The secret store is unavailable` with the reason and does not claim `org.freedesktop.secrets`, but keeps answering sudo approvals. Fix the problem and restart it.
+`alohomora-setup` creates the store when it pairs the first device. The service never starts with an empty store by itself: a client that finds its secret gone would create a new one. If the store is missing, incomplete or cannot be migrated, the service logs `The secret store is unavailable` with the reason and does not claim `org.freedesktop.secrets`, but keeps answering sudo approvals. See [Repairing a refused store](#repairing-a-refused-store).
 
 ### Moving an older store
 
@@ -68,8 +68,51 @@ Check beforehand whether this will work, without changing anything:
 sudo target/release/alohomora-setup --check-store-migration /home/ubuntu/.password-store
 ```
 
-It prints the number of collections and secrets found, or the problem and exits with 1. While the old service is running the contents of the databases are not checked; stop it for a complete check.
+It prints the number of collections and secrets found, or the problem and exits with 1. While the old service is running the contents of the databases are not checked; stop it for a complete check. `--check-store DIR` checks the store in any password store directory by the same rules, whether or not there is already one at the new location.
 
 Once the new version has proven itself, delete the old store: `sudo rm -r /home/ubuntu/.password-store/secret-service`.
 
 To go back to an older version instead, stop the service, move the new `secret-service` directory aside, and restore the old binaries **and** the old unit. An older version creates an empty store wherever it finds none, so make sure the old store is still in place first. Secrets stored since the move are only in the new store.
+
+### Repairing a refused store
+
+A refused store is not damaged further: the service does not open it. Never delete any of it, and work on a copy. Changes that were interrupted by a crash do not cause a refusal; the service cleans them up and logs a warning.
+
+1. Stop the service, set a copy aside and find the problem. `sudo` asks for the Linux password while the service is stopped.
+   ```sh
+   sudo systemctl stop alohomora-service
+   sudo cp -a /var/lib/alohomora-service/password-store /var/lib/alohomora-service/password-store.damaged
+   sudo /usr/local/lib/alohomora/alohomora-setup --check-store /var/lib/alohomora-service/password-store
+   sudo ls -lR /var/lib/alohomora-service/password-store
+   ```
+2. Fix what the message names. Below, `<collection>` is a directory in `secret-service`.
+
+   | Message | Meaning | Repair |
+   | --- | --- | --- |
+   | `it is owned by uid …`, `it is group- or world-writable` | Someone other than root could have changed it. | If you trust the contents, run the command in the message. For a directory above the store, correct only that directory. |
+   | `it is not a real directory`, `it is not a regular file` | Something else, such as a symlink, is in its place. | Move it away and put the original back. |
+   | `there is no store` | Nothing is at the new location, and no older store is configured. | Restore `secret-service` from a backup. |
+   | `the collection … is missing` | The index names a collection whose directory is gone. | Restore that directory from a backup. Without one its secrets are lost: create the directory with mode 0700 and an empty index as below. |
+   | `collections.redb: …` | The index of collections is missing or damaged. | Restore the file from a backup, or replace it as below. Collections then appear under their directory names, without aliases. |
+   | `<collection>/attributes.redb: …` | The index of that collection is missing or damaged. The secrets themselves are in the `.gpg` files. | Restore the file from a backup, or replace it as below. |
+   | `Resource temporarily unavailable` | Another process has the store open. | Stop it. |
+   | `it has no secrets` | Only for an older store, or with `--check-store`: there is nothing in it. | Look for the real store. |
+
+3. Run the check again, then `sudo systemctl start alohomora-service`.
+
+Without a backup, a damaged index can be replaced by an empty one. This creates one in a scratch directory; press Ctrl-C when it shows the QR code:
+
+```sh
+sudo env ALOHOMORA_KEY_DIR=/root/alohomora-scratch /usr/local/lib/alohomora/alohomora-setup --name scratch
+sudo install -m 0600 /root/alohomora-scratch/password-store/secret-service/collections.redb \
+    /var/lib/alohomora-service/password-store/secret-service/<collection>/attributes.redb
+```
+
+The secrets keep their values but lose their labels and attributes, so programs no longer find them and may create new ones. Before starting such a program, give each secret its attributes back. The file name without `.gpg` is its id, which starts with the old label:
+
+```sh
+gdbus call --session --dest org.freedesktop.secrets \
+    --object-path /org/freedesktop/secrets/collection/<collection>/<id> \
+    --method org.freedesktop.DBus.Properties.Set \
+    org.freedesktop.Secret.Item Attributes "<{'application': 'chrome'}>"
+```

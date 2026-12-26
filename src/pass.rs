@@ -9,8 +9,8 @@ use std::{
 };
 use tokio::{
     fs::{
-        metadata, read, read_dir, read_to_string, remove_dir_all, remove_file, DirBuilder, File,
-        OpenOptions,
+        metadata, read, read_dir, read_to_string, remove_dir_all, remove_file, rename, DirBuilder,
+        File, OpenOptions,
     },
     io::AsyncWriteExt,
     process::Command,
@@ -47,6 +47,11 @@ impl fmt::Debug for PasswordStore {
             .field("dir_mode", &self.dir_mode)
             .finish_non_exhaustive()
     }
+}
+
+/// Write the entries of a directory to disk.
+async fn sync_dir(dir: &Path) -> Result {
+    Ok(File::open(dir).await?.sync_all().await?)
 }
 
 impl PasswordStore {
@@ -355,6 +360,14 @@ impl PasswordStore {
     /// make a dir and all its parents
     pub async fn make_dir(&self, dir: impl AsRef<Path>) -> Result {
         self.ensure_dirs(self.resolve(dir)?).await
+    }
+
+    /// rename a dir within its parent, so that it is there after a power loss
+    pub async fn rename_dir(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result {
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        sync_dir(&from).await?;
+        rename(&from, &to).await?;
+        sync_dir(to.parent().expect("path is inside the store")).await
     }
 
     /// recursively remove a dir

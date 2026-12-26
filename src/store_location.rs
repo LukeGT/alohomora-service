@@ -59,6 +59,13 @@ pub fn check_migration(directory: &Path, old_root: &Path) -> Result<MigrationChe
     Protection::system().check_migration(directory, old_root)
 }
 
+/// Check the store in any password store directory by the rules for migration,
+/// without changing anything.
+pub fn check_store(root: &Path) -> Result<StoreSummary> {
+    let store = Protection::system().read_old_store(root, InUse::SkipDatabaseCheck)?;
+    Ok(store.summary())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MigrationCheck {
     AlreadyInPlace(StoreSummary),
@@ -78,6 +85,8 @@ impl fmt::Display for MigrationCheck {
 pub struct StoreSummary {
     collections: usize,
     secrets: usize,
+    /// A running service was using a database, so its contents were not checked.
+    in_use: bool,
 }
 
 impl fmt::Display for StoreSummary {
@@ -86,7 +95,11 @@ impl fmt::Display for StoreSummary {
             f,
             "{} collection(s), {} secret(s)",
             self.collections, self.secrets
-        )
+        )?;
+        if self.in_use {
+            f.write_str("; in use, so the databases were not checked")?;
+        }
+        Ok(())
     }
 }
 
@@ -127,7 +140,9 @@ impl Protection<'_> {
                  the password store directory that contains it, or run alohomora-setup on a new host",
             )
         })?;
-        let old = self.read_old_store(old_root, InUse::Refuse)?;
+        let old = self
+            .read_old_store(old_root, InUse::Refuse)
+            .map_err(cannot_migrate)?;
         self.create_store(directory, &old)?;
         info!(
             "Copied {} from {} to {}. The old store is no longer used",
@@ -152,6 +167,7 @@ impl Protection<'_> {
                 modified: SystemTime::now(),
             },
             collections: vec![],
+            in_use: false,
         };
         self.create_store(directory, &empty)
     }
@@ -161,7 +177,9 @@ impl Protection<'_> {
         if let Some(store) = self.find_store(&directory.join(PASS_SUBDIR), in_use)? {
             return Ok(MigrationCheck::AlreadyInPlace(store.summary()));
         }
-        let old = self.read_old_store(old_root, in_use)?;
+        let old = self
+            .read_old_store(old_root, in_use)
+            .map_err(cannot_migrate)?;
         Ok(MigrationCheck::Ready(old.summary()))
     }
 
@@ -267,12 +285,6 @@ impl Protection<'_> {
                 0 => Err(refused(&path, "it has no secrets")),
                 _ => Ok(contents),
             })
-            .map_err(|err| match err {
-                Error::InvalidState(reason) => {
-                    Error::InvalidState(format!("cannot migrate the old secret store: {reason}"))
-                }
-                err => err,
-            })
     }
 
     /// Read a complete store that others may have tampered with, since redb turns
@@ -296,6 +308,7 @@ impl Protection<'_> {
             }
         }
         let (collections_db, database) = self.read_database(store, path, COLLECTIONS_DB, in_use)?;
+        let in_use = database.is_none() || collections.iter().any(|collection| collection.in_use);
         if let Some(database) = database {
             for id in referenced_collections(&database)? {
                 if !collections.iter().any(|collection| collection.id == id) {
@@ -306,6 +319,7 @@ impl Protection<'_> {
         Ok(StoreContents {
             collections_db,
             collections,
+            in_use,
         })
     }
 
@@ -317,7 +331,8 @@ impl Protection<'_> {
         in_use: InUse,
     ) -> Result<CollectionContents> {
         self.require_protected(dir, path)?;
-        let mut files = vec![self.read_database(dir, path, ATTRIBUTES_DB, in_use)?.0];
+        let (attributes_db, database) = self.read_database(dir, path, ATTRIBUTES_DB, in_use)?;
+        let mut files = vec![attributes_db];
         for (name, file_type) in list(dir)? {
             if name == ATTRIBUTES_DB {
                 continue;
@@ -337,6 +352,7 @@ impl Protection<'_> {
             id,
             modified: dir.metadata()?.modified()?,
             files,
+            in_use: database.is_none(),
         })
     }
 
@@ -415,6 +431,7 @@ impl Protection<'_> {
 struct StoreContents {
     collections_db: StoredFile,
     collections: Vec<CollectionContents>,
+    in_use: bool,
 }
 
 impl StoreContents {
@@ -422,6 +439,7 @@ impl StoreContents {
         StoreSummary {
             collections: self.collections.len(),
             secrets: self.secret_count(),
+            in_use: self.in_use,
         }
     }
 
@@ -438,6 +456,7 @@ struct CollectionContents {
     id: CollectionId,
     modified: SystemTime,
     files: Vec<StoredFile>,
+    in_use: bool,
 }
 
 struct StoredFile {
@@ -513,6 +532,15 @@ fn refused(path: &Path, reason: impl fmt::Display) -> Error {
     Error::InvalidState(format!("refusing to use {}: {reason}", path.display()))
 }
 
+fn cannot_migrate(err: Error) -> Error {
+    match err {
+        Error::InvalidState(reason) => {
+            Error::InvalidState(format!("cannot migrate the old secret store: {reason}"))
+        }
+        err => err,
+    }
+}
+
 /// Path of an entry of an open directory. The kernel resolves it from the
 /// directory itself, so renaming or replacing its ancestors has no effect.
 fn entry_path(dir: &File, name: impl AsRef<Path>) -> PathBuf {
@@ -575,6 +603,7 @@ mod tests {
     const SUMMARY: StoreSummary = StoreSummary {
         collections: 1,
         secrets: 1,
+        in_use: false,
     };
     const READY: MigrationCheck = MigrationCheck::Ready(SUMMARY);
 
@@ -831,6 +860,109 @@ mod tests {
     }
 
     #[test]
+    fn any_store_can_be_checked_whichever_is_in_place() {
+        let host = Host::new();
+        let check = |root: &str| {
+            let checked = check_store(&host.at(root));
+            assert!(!host.at(root).join(STAGING_DIR).exists());
+            checked
+        };
+        assert!(check(PASSWORD_STORE).is_err());
+        host.prepare().unwrap();
+        assert_eq!(check(OLD_PASSWORD_STORE).unwrap(), SUMMARY);
+        assert_eq!(check(PASSWORD_STORE).unwrap(), SUMMARY);
+
+        for (mentioned, damage) in damage() {
+            let host = Host::new();
+            host.prepare().unwrap();
+            damage(&host.old(""));
+            let error = check_store(&host.at(OLD_PASSWORD_STORE)).unwrap_err();
+            assert!(
+                error.to_string().contains(mentioned),
+                "{mentioned}: {error}"
+            );
+        }
+        fs::remove_file(host.old(SECRET)).unwrap();
+        assert!(check(OLD_PASSWORD_STORE).is_err());
+        assert_eq!(check(PASSWORD_STORE).unwrap(), SUMMARY);
+    }
+
+    #[tokio::test]
+    async fn interrupted_collection_changes_leave_a_store_that_opens() {
+        use crate::{
+            pass::PasswordStore,
+            secret_store::{
+                redb::{RedbSecretStore, Step, CRASH_AT},
+                SecretStore,
+            },
+        };
+        use std::sync::Arc;
+
+        for (step, left_behind) in [
+            (Step::DirectoryBuilt, 0),
+            (Step::DirectoryPublished, 1),
+            (Step::CreationCommitted, 1),
+            (Step::RemovalCommitted, 1),
+            (Step::DirectoryRetired, 0),
+        ] {
+            let host = Host::new();
+            host.prepare().unwrap();
+            let pass = PasswordStore::from_env(Some(host.at(PASSWORD_STORE)), "x".into()).unwrap();
+            let store = RedbSecretStore::new(&pass).await.unwrap();
+            let kept = CollectionId::parse("login_a1").unwrap();
+            let doomed = store
+                .create_collection(Some("Doomed".into()), Some("doomed".into()))
+                .await
+                .unwrap();
+            let is_creation = !matches!(step, Step::RemovalCommitted | Step::DirectoryRetired);
+            let crash = CRASH_AT
+                .scope(step, async {
+                    if is_creation {
+                        store
+                            .create_collection(Some("New".into()), Some("new".into()))
+                            .await
+                            .map(drop)
+                    } else {
+                        store.delete_collection(doomed.clone()).await
+                    }
+                })
+                .await;
+            assert!(crash.unwrap_err().to_string().contains("crashed"));
+            drop(store);
+
+            host.prepare()
+                .unwrap_or_else(|err| panic!("{step:?}: {err}"));
+            let store = RedbSecretStore::new(&pass).await.unwrap();
+            let collections = store.collections().await;
+            let expected = 1 + usize::from(is_creation) + left_behind;
+            assert_eq!(collections.len(), expected, "{step:?}: {collections:?}");
+            assert_eq!(
+                collections.contains(&doomed),
+                step != Step::DirectoryRetired
+            );
+            assert_eq!(store.get_label(kept.clone()).await.unwrap(), "label");
+            assert_eq!(store.list_secrets(&kept).await.unwrap().len(), 1);
+            let hidden = names(host.new_store(""));
+            assert!(!hidden.iter().any(|n| n.starts_with('.')), "{hidden:?}");
+
+            // the interrupted change can be made again
+            if is_creation {
+                let id = store
+                    .create_collection(Some("New".into()), Some("new".into()))
+                    .await
+                    .unwrap();
+                let alias = store.get_alias(Arc::new("new".into())).await.unwrap();
+                assert_eq!(alias, id);
+            } else if step == Step::RemovalCommitted {
+                store.delete_collection(doomed.clone()).await.unwrap();
+                assert!(!store.collections().await.contains(&doomed));
+            }
+            drop(store);
+            host.prepare().unwrap();
+        }
+    }
+
+    #[test]
     fn a_store_may_lose_all_its_secrets_after_the_move() {
         let host = Host::new();
         host.prepare().unwrap();
@@ -970,7 +1102,8 @@ mod tests {
         let database = Database::create(host.old("login_a1/attributes.redb")).unwrap();
         assert!(host.prepare().is_err());
         assert!(!host.new_store("").exists());
-        assert_eq!(host.check().unwrap(), READY);
+        let summary = host.check().unwrap().to_string();
+        assert!(summary.contains("1 secret(s); in use"), "{summary}");
         drop(database);
         host.prepare().unwrap();
     }

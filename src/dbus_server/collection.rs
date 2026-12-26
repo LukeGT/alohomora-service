@@ -327,7 +327,12 @@ impl Collection<'static> {
 
     #[zbus(property)]
     async fn label(&self) -> fdo::Result<String> {
-        Ok(self.store.get_label(self.id.clone()).await?)
+        // an interrupted creation or deletion leaves a collection without a label
+        Ok(self
+            .store
+            .get_label(self.id.clone())
+            .await
+            .unwrap_or_else(|_| self.id.to_string()))
     }
 
     #[zbus(property)]
