@@ -24,6 +24,7 @@ pub mod config;
 pub mod dbus_server;
 pub mod error;
 pub mod http_server;
+pub mod key_rotation;
 pub mod key_store;
 pub mod local_device;
 pub mod pass;
@@ -104,6 +105,8 @@ pub async fn run(args: CliArgs) -> Result {
             // None = no subcommand given. Default is to run service
 
             let config = config::AppConfig::from_env()?;
+            // First, and held for as long as the service runs: the keys must not change under it.
+            let _keys_in_use = key_rotation::use_keys(&key_store::get_key_dir())?;
             let startup_keys = key_store::initialize(&config).await?;
             let symmetric_gpg_passphrase = key_store::key_to_passphrase(&startup_keys.local_key);
             info!(

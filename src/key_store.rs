@@ -20,6 +20,7 @@ use tokio::{
     },
     io::{self, AsyncWriteExt},
 };
+use zeroize::Zeroizing;
 
 use crate::{
     config::AppConfig,
@@ -35,15 +36,15 @@ pub struct ServiceIdentity {
     pub service_uuid: String,
     pub service_name: String,
 }
-const DEVICE_KEYS_DIR: &str = "device-keys";
+pub(crate) const DEVICE_KEYS_DIR: &str = "device-keys";
 const ANDROID_DEVICE_KEYS_DIR: &str = "android";
 const LOCAL_DEVICE_KEYS_DIR: &str = "local";
 /// Password-encrypted private key of a local (virtual) device, stored beside the
 /// daemon-side registration in `device-keys/local/<uuid>/`.
 pub const LOCAL_DEVICE_PRIVATE_KEY_FILE: &str = "private_key.enc.json";
-const TEMP_PAIRING_KEYS_DIR: &str = "temp-pairing-keys";
-const ENC_SECRET_KEY_FILE: &str = "enc_secret_key.bin";
-const ENC_DEVICE_REGISTRATION_FILE: &str = "enc_device_registration.json";
+pub(crate) const TEMP_PAIRING_KEYS_DIR: &str = "temp-pairing-keys";
+pub(crate) const ENC_SECRET_KEY_FILE: &str = "enc_secret_key.bin";
+pub(crate) const ENC_DEVICE_REGISTRATION_FILE: &str = "enc_device_registration.json";
 pub const AES256_KEY_BYTES: usize = 32;
 const AES_GCM_NONCE_BYTES: usize = 12;
 const ENCRYPTED_BLOB_MAGIC: &[u8] = b"alohomora-aes256-gcm-v1\0";
@@ -99,7 +100,7 @@ pub async fn read_local_key(path: &Path) -> Result<Option<SecureKey>> {
         let cred_path = Path::new(&cred_dir).join("local_key.bin");
         if cred_path.exists() {
             match read(&cred_path).await {
-                Ok(bytes) => return Ok(Some(secure_key_from_vec(bytes)?)),
+                Ok(bytes) => return Ok(Some(secure_key_from_slice(&Zeroizing::new(bytes))?)),
                 Err(e) => {
                     log::warn!(
                         "Failed to read credential from systemd path {:?}: {}",
@@ -112,32 +113,31 @@ pub async fn read_local_key(path: &Path) -> Result<Option<SecureKey>> {
     }
 
     if path.exists() {
-        let output = std::process::Command::new("systemd-creds")
-            .args([
-                "decrypt",
-                "--name=local_key.bin",
-                path.to_str().unwrap(),
-                "-",
-            ])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                return Ok(Some(secure_key_from_vec(out.stdout)?));
-            }
-            Ok(out) => {
-                log::warn!(
-                    "systemd-creds decryption failed with exit code {:?}, stderr: {}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            Err(e) => {
-                log::warn!("Failed to run systemd-creds decrypt on {:?}: {}", path, e);
-            }
+        match unseal_local_key(path) {
+            Ok(key) => return Ok(Some(key)),
+            Err(e) => log::warn!("{e}"),
         }
     }
 
     Ok(None)
+}
+
+/// Decrypt the `local_key.bin` at `path` with systemd-creds.
+pub fn unseal_local_key(path: &Path) -> Result<SecureKey> {
+    let output = std::process::Command::new("systemd-creds")
+        .args(["decrypt", "--name=local_key.bin"])
+        .arg(path)
+        .arg("-")
+        .output()?;
+    let plaintext = Zeroizing::new(output.stdout);
+    if !output.status.success() {
+        return Err(Error::InvalidState(format!(
+            "systemd-creds could not decrypt {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    secure_key_from_slice(&plaintext)
 }
 
 pub fn get_default_service_name() -> String {
@@ -325,6 +325,8 @@ async fn write_private_file(path: &Path, contents: &[u8]) -> Result {
         .open(path)
         .await?;
     file.write_all(contents).await?;
+    // tokio writes in the background: without this, a failed write is never reported.
+    file.flush().await?;
     set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
     Ok(())
 }
@@ -348,7 +350,7 @@ async fn read_or_create_local_key(path: &Path) -> Result<SecureKey> {
         let cred_path = Path::new(&cred_dir).join("local_key.bin");
         if cred_path.exists() {
             match read(&cred_path).await {
-                Ok(bytes) => return secure_key_from_vec(bytes),
+                Ok(bytes) => return secure_key_from_slice(&Zeroizing::new(bytes)),
                 Err(e) => {
                     log::warn!(
                         "Failed to read credential from systemd path {:?}: {}",
@@ -360,12 +362,14 @@ async fn read_or_create_local_key(path: &Path) -> Result<SecureKey> {
         }
     }
 
-    // Generate a new local key inside a SecureKey type
-    let mut key = [0u8; AES256_KEY_BYTES];
-    OsRng.fill_bytes(&mut key);
-    let secure_key = secure_key_from_array(key)?;
+    let secure_key = generate_random_secret_key()?;
+    write_private_file(path, &seal_local_key(&secure_key)?).await?;
+    Ok(secure_key)
+}
 
-    // Encrypt the new key using systemd-creds by piping to stdin
+/// Encrypt a local key with systemd-creds; the result is the contents of `local_key.bin`.
+pub fn seal_local_key(key: &SecureKey) -> Result<Vec<u8>> {
+    // The key goes over stdin: argv is world-readable.
     let mut child = std::process::Command::new("systemd-creds")
         .args(["encrypt", "--name=local_key.bin", "-", "-"])
         .stdin(std::process::Stdio::piped())
@@ -374,7 +378,7 @@ async fn read_or_create_local_key(path: &Path) -> Result<SecureKey> {
         .spawn()
         .map_err(|_| Error::EncryptionError("failed to spawn systemd-creds"))?;
 
-    secure_key.unlock(|key_bytes| {
+    key.unlock(|key_bytes| {
         if let Some(stdin) = child.stdin.as_mut() {
             stdin.write_all(key_bytes).map_err(|_| {
                 Error::EncryptionError("failed to write key to systemd-creds stdin")
@@ -390,10 +394,7 @@ async fn read_or_create_local_key(path: &Path) -> Result<SecureKey> {
         return Err(Error::EncryptionError("systemd-creds encryption failed"));
     }
 
-    // Write the encrypted output from stdout to the target path
-    write_private_file(path, &output.stdout).await?;
-
-    Ok(secure_key)
+    Ok(output.stdout)
 }
 
 async fn has_existing_pairing_keys(key_dir: &Path) -> Result<bool> {
@@ -403,7 +404,7 @@ async fn has_existing_pairing_keys(key_dir: &Path) -> Result<bool> {
 pub fn generate_random_secret_key() -> Result<SecureKey> {
     let mut secret_key = [0u8; AES256_KEY_BYTES];
     OsRng.fill_bytes(&mut secret_key);
-    secure_key_from_array(secret_key)
+    secure_key_from_array(&mut secret_key)
 }
 
 pub async fn has_registered_devices() -> Result<bool> {
@@ -560,7 +561,7 @@ fn derive_token_key(token: &str) -> Result<SecureKey> {
     let mut key = [0u8; AES256_KEY_BYTES];
     hk.expand(b"alohomora temp pairing token aes256 key", &mut key)
         .map_err(|_| Error::EncryptionError("failed to derive token key"))?;
-    secure_key_from_array(key)
+    secure_key_from_array(&mut key)
 }
 
 pub fn encrypt_aes256_gcm(key: &SecureKey, plaintext: &[u8]) -> Result<SecureBlob> {
@@ -765,16 +766,16 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
-fn secure_key_from_array(key: [u8; AES256_KEY_BYTES]) -> Result<SecureKey> {
-    let mut key = key;
-    SecureKey::from_slice_mut(&mut key).map_err(secure_memory_error)
+/// Moves the key into secure memory and wipes `key`.
+fn secure_key_from_array(key: &mut [u8; AES256_KEY_BYTES]) -> Result<SecureKey> {
+    SecureKey::from_slice_mut(key).map_err(secure_memory_error)
 }
 
-fn secure_key_from_vec(bytes: Vec<u8>) -> Result<SecureKey> {
-    let key: [u8; AES256_KEY_BYTES] = bytes
+fn secure_key_from_slice(bytes: &[u8]) -> Result<SecureKey> {
+    let mut key: [u8; AES256_KEY_BYTES] = bytes
         .try_into()
         .map_err(|_| Error::EncryptionError("local key must be 32 bytes"))?;
-    secure_key_from_array(key)
+    secure_key_from_array(&mut key)
 }
 
 pub fn secure_blob_from_vec(bytes: Vec<u8>) -> Result<SecureBlob> {
@@ -1078,11 +1079,11 @@ mod tests {
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 
-        let raw_local = [55u8; 32];
-        let local_key = super::secure_key_from_array(raw_local).unwrap();
+        let mut raw_local = [55u8; 32];
+        let local_key = super::secure_key_from_array(&mut raw_local).unwrap();
 
-        let raw_secret = [123u8; 32];
-        let original_secret_key = super::secure_key_from_array(raw_secret).unwrap();
+        let mut raw_secret = [123u8; 32];
+        let original_secret_key = super::secure_key_from_array(&mut raw_secret).unwrap();
 
         let identity = super::ServiceIdentity {
             service_uuid: uuid::Uuid::new_v4().to_string(),

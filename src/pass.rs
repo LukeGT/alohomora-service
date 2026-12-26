@@ -215,18 +215,36 @@ impl PasswordStore {
         path: impl AsRef<Path>,
         key: &SecureKey,
     ) -> Result<Vec<u8>> {
-        // 1. Decrypt outer layer using local_key (self.symmetric_gpg_passphrase)
-        let outer_decrypted = self
-            .read_password_with_passphrase(path, &self.symmetric_gpg_passphrase)
-            .await?;
+        let encrypted = read(self.get_full_secret_path(path)?).await?;
+        self.decrypt_with_key(&encrypted, key).await
+    }
 
-        // 2. Decrypt inner layer using secret_key
-        let secret_passphrase = key_store::key_to_passphrase(key);
-        let inner_decrypted = self
-            .decrypt_with_passphrase(&outer_decrypted, &secret_passphrase)
+    /// Decrypt the contents of a secret's file: the outer layer with local_key
+    /// (`self.symmetric_gpg_passphrase`), then the inner one with secret_key.
+    pub async fn decrypt_with_key(&self, encrypted: &[u8], key: &SecureKey) -> Result<Vec<u8>> {
+        let inner_encrypted = self
+            .decrypt_with_passphrase(encrypted, &self.symmetric_gpg_passphrase)
             .await?;
+        self.decrypt_with_passphrase(&inner_encrypted, &key_store::key_to_passphrase(key))
+            .await
+    }
 
-        Ok(inner_decrypted)
+    /// Whether a secret's file has only the local_key layer, with the bare value inside.
+    pub async fn has_single_layer(&self, encrypted: &[u8]) -> bool {
+        // How gpg starts a passphrase-encrypted message: a version 4 symmetric-key packet.
+        const MESSAGE_START: &[u8] = &[0x8c, 0x0d, 0x04];
+        self.decrypt_with_passphrase(encrypted, &self.symmetric_gpg_passphrase)
+            .await
+            .is_ok_and(|inner| !Zeroizing::new(inner).starts_with(MESSAGE_START))
+    }
+
+    /// The reverse of `decrypt_with_key`.
+    pub async fn encrypt_with_key(&self, value: &[u8], key: &SecureKey) -> Result<Vec<u8>> {
+        let inner_encrypted = self
+            .encrypt_with_passphrase(value, &key_store::key_to_passphrase(key))
+            .await?;
+        self.encrypt_with_passphrase(&inner_encrypted, &self.symmetric_gpg_passphrase)
+            .await
     }
 
     async fn read_password_with_passphrase(
@@ -281,16 +299,7 @@ impl PasswordStore {
         let dir = full_path.parent().expect("path is a file");
         self.ensure_dirs(dir).await?;
 
-        // 1. Encrypt with secret_key first
-        let secret_passphrase = key_store::key_to_passphrase(key);
-        let inner_encrypted = self
-            .encrypt_with_passphrase(&value, &secret_passphrase)
-            .await?;
-
-        // 2. Encrypt with local_key
-        let outer_encrypted = self
-            .encrypt_with_passphrase(&inner_encrypted, &self.symmetric_gpg_passphrase)
-            .await?;
+        let encrypted = self.encrypt_with_key(&value, key).await?;
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -300,7 +309,9 @@ impl PasswordStore {
             .open(full_path)
             .await?;
 
-        file.write_all(&outer_encrypted).await?;
+        file.write_all(&encrypted).await?;
+        // tokio writes in the background: without this, a failed write is never reported.
+        file.flush().await?;
         Ok(())
     }
 
