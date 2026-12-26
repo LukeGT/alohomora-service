@@ -22,7 +22,7 @@ use crate::{
     error::{Error, Result},
     key_store::SecureKey,
     process_tree::ProcTree,
-    secret_store::SecretStore,
+    secret_store::{CollectionId, SecretId, SecretStore},
 };
 
 use super::{
@@ -219,8 +219,8 @@ impl SecretAccessor<'static> {
 
 #[derive(Clone, Debug)]
 pub struct Item<'a> {
-    pub collection_id: Arc<String>,
-    pub id: Arc<String>,
+    pub collection_id: CollectionId,
+    pub id: SecretId,
     pub store: Box<dyn SecretStore<'a> + Send + Sync>,
     pub auth_gate: AuthGate,
     pub last_access: Arc<RwLock<Option<SecretAccessor<'static>>>>,
@@ -230,7 +230,7 @@ pub struct Item<'a> {
 
 impl<'a> Item<'a> {
     fn path(&'_ self) -> ObjectPath<'_> {
-        secret_path(&*self.collection_id, &*self.id).unwrap()
+        secret_path(&self.collection_id, &self.id)
     }
 
     pub fn target(&self) -> Target {
@@ -294,7 +294,7 @@ impl<'a> Item<'a> {
 
         let secret_value = self
             .store
-            .read_secret_with_key(&*self.collection_id, &*self.id, secret_key)
+            .read_secret_with_key(&self.collection_id, &self.id, secret_key)
             .await?;
 
         // send desktop notification if enabled
@@ -516,7 +516,7 @@ impl Item<'static> {
             .await?
         {
             // delete from each alias
-            if let Some(path) = secret_alias_path(&*alias, &*self.id) {
+            if let Some(path) = secret_alias_path(&alias, &self.id) {
                 try_interface(object_server.remove::<Self, _>(path).await)?;
             }
         }
@@ -581,7 +581,7 @@ impl Item<'static> {
         .await?;
 
         self.store
-            .set_secret(&*self.collection_id, &*self.id, secret_value, &secret_key)
+            .set_secret(&self.collection_id, &self.id, secret_value, &secret_key)
             .await?;
 
         self.broadcast_collection_signal(connection, "ItemChanged")
@@ -648,7 +648,7 @@ impl Item<'static> {
     async fn created(&self) -> fdo::Result<u64> {
         let metadata = self
             .store
-            .stat_secret(&*self.collection_id, &*self.id)
+            .stat_secret(&self.collection_id, &self.id)
             .await?;
         Ok(time_to_int(metadata.created()))
     }
@@ -657,7 +657,7 @@ impl Item<'static> {
     async fn modified(&self) -> fdo::Result<u64> {
         let metadata = self
             .store
-            .stat_secret(&*self.collection_id, &*self.id)
+            .stat_secret(&self.collection_id, &self.id)
             .await?;
         Ok(time_to_int(metadata.modified()))
     }

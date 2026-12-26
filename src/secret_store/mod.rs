@@ -11,6 +11,9 @@ use dyn_clone::DynClone;
 
 use crate::{error::Result, key_store::SecureKey, pass::PasswordStore};
 
+pub use ids::{CollectionId, SecretId};
+
+pub mod ids;
 pub mod redb;
 mod redb_imps;
 //mod json;
@@ -49,8 +52,13 @@ pub fn slugify(string: &str) -> String {
 }
 
 /// get the directory for the given collection id
-pub fn get_collection_dir(collection_id: &str) -> PathBuf {
-    Path::new(PASS_SUBDIR).join(collection_id)
+pub fn get_collection_dir(collection_id: &CollectionId) -> PathBuf {
+    Path::new(PASS_SUBDIR).join(collection_id.as_str())
+}
+
+/// path of the given secret, without the `.gpg` extension
+pub fn get_secret_path(collection_id: &CollectionId, secret_id: &SecretId) -> PathBuf {
+    get_collection_dir(collection_id).join(secret_id.as_str())
 }
 
 #[async_trait]
@@ -59,79 +67,79 @@ pub trait SecretStore<'a>: Debug + DynClone {
     where
         Self: Sized;
     fn get_pass(&self) -> &'a PasswordStore;
-    async fn get_label(&self, collection: Arc<String>) -> Result<String>;
-    async fn set_label(&self, collection_id: Arc<String>, label: String) -> Result;
-    async fn list_all_aliases(&self) -> Result<HashMap<String, Vec<String>>>;
-    async fn list_aliases_for_collection(&self, collection: Arc<String>) -> Result<Vec<String>>;
-    async fn get_alias(&self, alias: Arc<String>) -> Result<String>;
-    async fn set_alias(&self, alias: Arc<String>, collection: Option<String>) -> Result<()>;
-    async fn collections(&self) -> Vec<String>;
+    async fn get_label(&self, collection: CollectionId) -> Result<String>;
+    async fn set_label(&self, collection_id: CollectionId, label: String) -> Result;
+    async fn list_all_aliases(&self) -> Result<HashMap<CollectionId, Vec<String>>>;
+    async fn list_aliases_for_collection(&self, collection: CollectionId) -> Result<Vec<String>>;
+    async fn get_alias(&self, alias: Arc<String>) -> Result<CollectionId>;
+    async fn set_alias(&self, alias: Arc<String>, collection: Option<CollectionId>) -> Result<()>;
+    async fn collections(&self) -> Vec<CollectionId>;
     async fn create_collection(
         &self,
         label: Option<String>,
         alias: Option<String>,
-    ) -> Result<String>;
-    async fn delete_collection(&self, collection_id: Arc<String>) -> Result;
+    ) -> Result<CollectionId>;
+    async fn delete_collection(&self, collection_id: CollectionId) -> Result;
     async fn search_all_collections(
         &self,
         attributes: HashMap<String, String>,
-    ) -> Result<HashMap<String, Vec<String>>>;
+    ) -> Result<HashMap<CollectionId, Vec<SecretId>>>;
     async fn search_collection(
         &self,
-        collection_id: Arc<String>,
+        collection_id: CollectionId,
         attributes: Arc<HashMap<String, String>>,
-    ) -> Result<Vec<String>>;
-    async fn stat_collection(&self, collection_id: &str) -> Result<Metadata>;
-    async fn list_secrets(&self, collection_id: &str) -> Result<Vec<String>>;
+    ) -> Result<Vec<SecretId>>;
+    async fn stat_collection(&self, collection_id: &CollectionId) -> Result<Metadata>;
+    async fn list_secrets(&self, collection_id: &CollectionId) -> Result<Vec<SecretId>>;
     async fn read_secret(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         can_prompt: bool,
     ) -> Result<Vec<u8>>;
     async fn read_secret_with_key(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         key: &SecureKey,
     ) -> Result<Vec<u8>>;
     async fn read_secret_attrs(
         &self,
-        collection: Arc<String>,
-        secret: Arc<String>,
+        collection: CollectionId,
+        secret: SecretId,
     ) -> Result<HashMap<String, String>>;
-    async fn delete_secret(&self, collection: Arc<String>, secret: Arc<String>) -> Result<()>;
-    async fn stat_secret(&self, collection_id: &str, secret_id: &str) -> Result<Metadata>;
+    async fn delete_secret(&self, collection: CollectionId, secret: SecretId) -> Result<()>;
+    async fn stat_secret(
+        &self,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
+    ) -> Result<Metadata>;
     async fn create_secret(
         &self,
-        collection_id: Arc<String>,
+        collection_id: CollectionId,
         label: Option<String>,
         secret: Vec<u8>,
         attributes: Arc<HashMap<String, String>>,
         key: &SecureKey,
-    ) -> Result<String>;
+    ) -> Result<SecretId>;
     async fn set_secret(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         value: Vec<u8>,
         key: &SecureKey,
     ) -> Result;
     async fn set_secret_label(
         &self,
-        collection: Arc<String>,
-        secret: Arc<String>,
+        collection: CollectionId,
+        secret: SecretId,
         label: String,
     ) -> Result<()>;
-    async fn get_secret_label(
-        &self,
-        collection: Arc<String>,
-        secret: Arc<String>,
-    ) -> Result<String>;
+    async fn get_secret_label(&self, collection: CollectionId, secret: SecretId) -> Result<String>;
     async fn set_secret_attrs(
         &self,
-        collection_id: Arc<String>,
-        secret_id: Arc<String>,
+        collection_id: CollectionId,
+        secret_id: SecretId,
         attrs: HashMap<String, String>,
     ) -> Result;
 }

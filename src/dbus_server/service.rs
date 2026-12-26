@@ -21,7 +21,8 @@ use crate::{
     error::{Error, OptionNoneNotFound, Result},
     pass::PasswordStore,
     secret_store::{
-        get_collection_dir, redb::RedbSecretStore, slugify, SecretStore, NANOID_ALPHABET,
+        get_collection_dir, redb::RedbSecretStore, slugify, CollectionId, SecretStore,
+        NANOID_ALPHABET,
     },
 };
 
@@ -70,28 +71,30 @@ impl Service<'static> {
             let mut aliases = store.list_all_aliases().await?;
 
             // initialize the default store if necessary
-            if !aliases.contains_key(DEFAULT_COLLECTION_NAME) {
-                let id = store
+            let collections = store.collections().await;
+            let has_default = aliases.iter().any(|(id, names)| {
+                collections.contains(id) && names.iter().any(|n| n == DEFAULT_COLLECTION_NAME)
+            });
+            if !has_default {
+                store
                     .create_collection(Some("Default".into()), Some(DEFAULT_COLLECTION_NAME.into()))
                     .await?;
-                aliases.insert(id, vec![DEFAULT_COLLECTION_NAME.into()]);
+                aliases = store.list_all_aliases().await?;
             }
 
             // add existing collections
-            for collection in store.collections().await {
-                let collection_aliases = aliases.remove(&collection).into_iter().flatten();
-                let path = collection_path(&collection).unwrap();
-
-                let collection_id = Arc::new(collection);
+            for collection_id in store.collections().await {
+                let collection_aliases = aliases.remove(&collection_id).into_iter().flatten();
+                let path = collection_path(&collection_id);
 
                 let secrets: Vec<_> = store
-                    .list_secrets(&*collection_id)
+                    .list_secrets(&collection_id)
                     .await?
                     .into_iter()
                     .map(|id| Item {
                         store: store.clone(),
                         auth_gate: auth_gate.clone(),
-                        id: Arc::new(id),
+                        id,
                         collection_id: collection_id.clone(),
                         last_access: Default::default(),
                         notify_on_access,
@@ -101,9 +104,8 @@ impl Service<'static> {
 
                 // add the collection secrets
                 for secret in &secrets {
-                    if let Some(path) = secret_path(&*collection_id, &*secret.id) {
-                        object_server.at(path, secret.clone()).await?;
-                    }
+                    let path = secret_path(&collection_id, &secret.id);
+                    object_server.at(path, secret.clone()).await?;
                 }
 
                 let c = Collection {
@@ -121,7 +123,7 @@ impl Service<'static> {
                     }
                     // add the secrets under the alias
                     for secret in &secrets {
-                        if let Some(path) = secret_alias_path(&alias, &*secret.id) {
+                        if let Some(path) = secret_alias_path(&alias, &secret.id) {
                             object_server.at(path, secret.clone()).await?;
                         }
                     }
@@ -141,9 +143,9 @@ impl Service<'static> {
         })
     }
 
-    fn make_collection(&self, name: String) -> Collection<'static> {
+    fn make_collection(&self, id: CollectionId) -> Collection<'static> {
         Collection {
-            id: Arc::new(name),
+            id,
             store: clone_box(self.store.as_ref()),
             auth_gate: self.auth_gate.clone(),
             notify_on_access: self.notify_on_access,
@@ -241,7 +243,7 @@ impl Service<'static> {
         let alias = if alias == "" { None } else { Some(alias) };
 
         let id = self.store.create_collection(label, alias.clone()).await?;
-        let collection_path = collection_path(&id).unwrap();
+        let collection_path = collection_path(&id);
 
         debug!("Creating collection {id}");
 
@@ -282,14 +284,11 @@ impl Service<'static> {
         let caller = header.sender();
         let (mut unlocked, mut locked) = (vec![], vec![]);
         for (collection, secrets) in items {
-            let collection = Arc::new(collection);
             for secret in secrets {
-                let Some(path) = secret_path(&*collection, &secret) else {
-                    continue;
-                };
+                let path = secret_path(&collection, &secret);
                 let target = Target::Item {
                     collection: collection.clone(),
-                    item: Arc::new(secret),
+                    item: secret,
                 };
                 // items count as unlocked only for the client holding the grant
                 if caller.is_some_and(|c| self.grants.covers(c, &[target])) {
@@ -462,11 +461,9 @@ impl Service<'static> {
     async fn read_alias(&'_ self, name: String) -> Result<ObjectPath<'_>> {
         let alias = slugify(&name);
 
-        if let Some(target) = collection_path(self.store.get_alias(Arc::new(alias)).await?) {
-            Ok(target)
-        } else {
-            Ok(EMPTY_PATH)
-        }
+        Ok(collection_path(
+            &self.store.get_alias(Arc::new(alias)).await?,
+        ))
     }
 
     async fn set_alias(
@@ -477,7 +474,8 @@ impl Service<'static> {
     ) -> Result<()> {
         let alias = Arc::new(slugify(&name));
 
-        let alias_path = alias_path(&alias).unwrap();
+        let alias_path =
+            alias_path(&alias).ok_or_else(|| Error::InvalidRequest("invalid alias".into()))?;
 
         let collection = collection.as_ref();
 
@@ -489,7 +487,7 @@ impl Service<'static> {
             let secrets = self.store.list_secrets(&old_target).await?;
 
             for secret in secrets {
-                if let Some(path) = secret_alias_path(&*alias, &secret) {
+                if let Some(path) = secret_alias_path(&alias, &secret) {
                     try_interface(object_server.remove::<Item, _>(&path).await)?;
                 }
             }
@@ -504,27 +502,22 @@ impl Service<'static> {
                 .get()
                 .await
                 .to_owned();
+            // the id of the resolved collection, never text taken from the path
+            let collection_id = collection_interface.id.clone();
             object_server.at(&alias_path, collection_interface).await?;
 
-            // get just the ID
-            let collection_id = collection
-                .strip_prefix("/org/freedesktop/secrets/collection/")
-                .map(|s| s.to_string());
-
-            if let Some(id) = &collection_id {
-                // add secrets under this alias
-                for secret in self.store.list_secrets(&id).await? {
-                    if let Some(path) = secret_alias_path(&*alias, &secret) {
-                        if let Some(item) =
-                            try_interface(object_server.interface::<_, Item>(&path).await)?
-                        {
-                            object_server.at(&path, item.get().await.to_owned()).await?;
-                        }
+            // add secrets under this alias
+            for secret in self.store.list_secrets(&collection_id).await? {
+                if let Some(path) = secret_alias_path(&alias, &secret) {
+                    if let Some(item) =
+                        try_interface(object_server.interface::<_, Item>(&path).await)?
+                    {
+                        object_server.at(&path, item.get().await.to_owned()).await?;
                     }
                 }
             }
 
-            collection_id
+            Some(collection_id)
         };
         // save this persistently
         self.store.set_alias(alias, target_collection_id).await?;
@@ -537,7 +530,7 @@ impl Service<'static> {
             .collections()
             .await
             .into_iter()
-            .filter_map(collection_path)
+            .map(|id| collection_path(&id))
             .collect()
     }
 

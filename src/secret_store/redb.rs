@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt::Debug, fs::Metadata, io, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use nanoid::nanoid;
+use log::warn;
 use redb::{
     Database, MultimapTableDefinition, ReadableMultimapTable, ReadableTable, TableDefinition,
 };
@@ -11,7 +11,10 @@ use crate::{
     error::{raise_nonexistent_table, IntoResult, OptionNoneNotFound, Result},
     key_store::SecureKey,
     pass::PasswordStore,
-    secret_store::{redb_imps::RedbHashMap, slugify, SecretStore, NANOID_ALPHABET, PASS_SUBDIR},
+    secret_store::{
+        get_collection_dir, get_secret_path, redb_imps::RedbHashMap, CollectionId, SecretId,
+        SecretStore, PASS_SUBDIR,
+    },
 };
 
 // Collection tables
@@ -33,6 +36,15 @@ const ALIASES_TABLE_REVERSE: MultimapTableDefinition<&str, &str> =
 const ATTRIBUTES_DB: &'static str = "attributes.redb";
 
 type RedbResult<T> = std::result::Result<T, redb::Error>;
+
+/// An alias target read from the database. Older versions stored any label
+/// here; such a target never became a usable collection, so it counts as absent.
+fn parse_alias_target(target: &str) -> Option<CollectionId> {
+    CollectionId::parse(target)
+        .inspect_err(|_| warn!("Ignoring alias to unusable collection id {target:?}"))
+        .ok()
+}
+
 /// open a db contained within the given PasswordStore
 async fn open_db(pass: &PasswordStore, path: impl AsRef<Path>) -> Result<Database> {
     let db_file = pass.open_file(path).await?.into_std().await;
@@ -43,7 +55,7 @@ async fn open_db(pass: &PasswordStore, path: impl AsRef<Path>) -> Result<Databas
 
 /// search a collection for the given attributes
 /// returns a vec of secret IDs
-pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Result<Vec<String>> {
+pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Result<Vec<SecretId>> {
     if attrs.len() == 0 {
         return Ok(vec![]);
     };
@@ -66,7 +78,7 @@ pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Resu
         .into_result()?;
 
     // filter the items from there
-    Ok(initial_matches
+    initial_matches
         .map(|r| -> RedbResult<_> {
             let secret_id_guard = r?;
             let secret_id = secret_id_guard.value();
@@ -85,28 +97,37 @@ pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Resu
             }
         })
         .filter_map(|item| item.transpose())
-        .collect::<RedbResult<Vec<_>>>()?)
+        .collect::<RedbResult<Vec<String>>>()?
+        .iter()
+        .map(|id| SecretId::parse(id))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
 pub struct RedbSecretStore<'a> {
     pub pass: &'a PasswordStore,
-    collection_dbs: Arc<RwLock<HashMap<String, Database>>>,
+    collection_dbs: Arc<RwLock<HashMap<CollectionId, Database>>>,
     db: Arc<Database>,
 }
 
 impl<'a> RedbSecretStore<'a> {
-    async fn get_current_collections(pass: &PasswordStore) -> Result<HashMap<String, Database>> {
+    async fn get_current_collections(
+        pass: &PasswordStore,
+    ) -> Result<HashMap<CollectionId, Database>> {
         let mut collections = HashMap::new();
 
-        for (_, id) in pass
+        for (_, name) in pass
             .list_items(PASS_SUBDIR)
             .await?
             .into_iter()
             .filter(|(file_type, _)| file_type.is_dir())
         {
+            let Ok(id) = CollectionId::parse(&name) else {
+                warn!("Ignoring directory {name:?}: not a collection id");
+                continue;
+            };
             // make the DB for this collection
-            let db_path = Path::new(PASS_SUBDIR).join(&id).join(ATTRIBUTES_DB);
+            let db_path = get_collection_dir(&id).join(ATTRIBUTES_DB);
             let db = open_db(&pass, db_path).await?;
             collections.insert(id, db);
         }
@@ -135,7 +156,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         self.pass
     }
 
-    async fn get_label(&self, collection_id: Arc<String>) -> Result<String> {
+    async fn get_label(&self, collection_id: CollectionId) -> Result<String> {
         let db = self.db.clone();
         spawn_blocking(move || {
             let tx = db.begin_read().into_result()?;
@@ -151,7 +172,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         .unwrap()
     }
 
-    async fn set_label(&self, collection_id: Arc<String>, label: String) -> Result {
+    async fn set_label(&self, collection_id: CollectionId, label: String) -> Result {
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             let tx = db.begin_write()?;
@@ -166,7 +187,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     /// returns a hashmap of collection id to vec of aliases
-    async fn list_all_aliases(&self) -> Result<HashMap<String, Vec<String>>> {
+    async fn list_all_aliases(&self) -> Result<HashMap<CollectionId, Vec<String>>> {
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> Result<_> {
             // open the aliases table
@@ -180,11 +201,15 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
                 .into_result()?
                 .map(|i| {
                     let (target, aliases) = i?;
+                    let Some(target) = parse_alias_target(target.value()) else {
+                        return Ok(None);
+                    };
                     let aliases = aliases
                         .map(|a| RedbResult::Ok(a?.value().to_owned()))
                         .collect::<RedbResult<Vec<_>>>()?;
-                    Ok((target.value().to_owned(), aliases))
+                    Ok(Some((target, aliases)))
                 })
+                .filter_map(|entry| entry.transpose())
                 .collect::<RedbResult<_>>()?)
         })
         .await
@@ -192,7 +217,10 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     /// list the aliases that point to a collection
-    async fn list_aliases_for_collection(&self, collection_id: Arc<String>) -> Result<Vec<String>> {
+    async fn list_aliases_for_collection(
+        &self,
+        collection_id: CollectionId,
+    ) -> Result<Vec<String>> {
         let db = self.db.clone();
         spawn_blocking(move || -> Result<_> {
             let tx = db.begin_read().into_result()?;
@@ -211,25 +239,20 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         .unwrap()
     }
 
-    async fn get_alias(&self, alias: Arc<String>) -> Result<String> {
+    async fn get_alias(&self, alias: Arc<String>) -> Result<CollectionId> {
         let db = self.db.clone();
         spawn_blocking(move || {
             // open the aliases table
             let tx = db.begin_read().into_result()?;
             let table = raise_nonexistent_table!(tx.open_table(ALIASES_TABLE));
-            let target = table
-                .get(alias.as_str())
-                .into_result()?
-                .into_not_found()?
-                .value()
-                .to_owned();
-            Ok(target)
+            let target = table.get(alias.as_str()).into_result()?.into_not_found()?;
+            parse_alias_target(target.value()).into_not_found()
         })
         .await
         .unwrap()
     }
 
-    async fn set_alias(&self, alias: Arc<String>, target: Option<String>) -> Result {
+    async fn set_alias(&self, alias: Arc<String>, target: Option<CollectionId>) -> Result {
         let db = self.db.clone();
         Ok(spawn_blocking(move || -> RedbResult<_> {
             // open the aliases table
@@ -258,23 +281,18 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         .unwrap()?)
     }
 
-    async fn collections(&self) -> Vec<String> {
-        self.collection_dbs
-            .read()
-            .await
-            .keys()
-            .map(|a| a.to_owned())
-            .collect()
+    async fn collections(&self) -> Vec<CollectionId> {
+        self.collection_dbs.read().await.keys().cloned().collect()
     }
 
     /// create a collection, with an optional label and alias
-    /// returns the created collection name
+    /// returns the id of the collection, which is generated: the label is only data
     /// if `label` is `None`, the collection will be called "Untitled Collection"
     async fn create_collection(
         &self,
         label: Option<String>,
         alias: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<CollectionId> {
         // I assume aliases are case sensitive
 
         let db = self.db.clone();
@@ -291,35 +309,29 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
                 .map(Cow::Owned)
                 .unwrap_or("Untitled Collection".into());
 
-            // an existing alias - we return the existing collection it points to and don't creaet a new one
-            let existing_id = if let Some(alias) = alias.as_ref() {
-                if let Some(collection_id) = aliases.get(alias.as_str())? {
-                    let id = collection_id.value();
-
-                    // update the label if we were given one or there isn't one already
-                    // in the 2nd case, it just becomes Untitled Collection
-                    if had_provided_label || labels.get(id)?.is_none() {
-                        labels.insert(id, label.as_ref())?;
-                    }
-
-                    Some(id.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
+            // an existing alias - we return the existing collection it points to and don't create a new one
+            let existing_id = match alias.as_ref() {
+                Some(alias) => aliases
+                    .get(alias.as_str())?
+                    .and_then(|target| parse_alias_target(target.value())),
+                None => None,
             };
 
             // if we couldn't find an existing ID, make a new collection
             let id = if let Some(id) = existing_id {
+                // update the label if we were given one or there isn't one already
+                // in the 2nd case, it just becomes Untitled Collection
+                if had_provided_label || labels.get(id.as_str())?.is_none() {
+                    labels.insert(id.as_str(), label.as_ref())?;
+                }
+
                 id
             } else {
-                // use a unique ID if it already exists. otherwise, just use the id they specified
-                let label_key_exists = collection_dbs.blocking_read().contains_key(label.as_ref());
-                let id = if label_key_exists {
-                    format!("{}_{}", slugify(&label), nanoid!(4, &NANOID_ALPHABET))
-                } else {
-                    label.clone().into_owned()
+                let id = {
+                    let existing = collection_dbs.blocking_read();
+                    std::iter::repeat_with(|| CollectionId::generate(&label))
+                        .find(|id| !existing.contains_key(id))
+                        .expect("repeat_with never ends")
                 };
 
                 // set the label and alias
@@ -350,11 +362,10 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         if !collections.contains_key(&collection_id) {
             // we need to actually create this collection
 
-            let mut collection_path = Path::new(PASS_SUBDIR).join(&collection_id);
-            self.pass.make_dir(&collection_path).await?;
+            let collection_dir = get_collection_dir(&collection_id);
+            self.pass.make_dir(&collection_dir).await?;
 
-            collection_path.push(ATTRIBUTES_DB);
-            let db = open_db(&self.pass, collection_path).await?;
+            let db = open_db(&self.pass, collection_dir.join(ATTRIBUTES_DB)).await?;
 
             collections.insert(collection_id.clone(), db);
         }
@@ -363,12 +374,13 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     /// delete a collection and all its secrets
-    async fn delete_collection(&self, collection_id: Arc<String>) -> Result {
+    async fn delete_collection(&self, collection_id: CollectionId) -> Result {
         // remove it from the collection db map
-        self.collection_dbs.write().await.remove(&*collection_id);
+        self.collection_dbs.write().await.remove(&collection_id);
         // remove the dir
-        let collection_path = Path::new(PASS_SUBDIR).join(&*collection_id);
-        self.pass.remove_dir(collection_path).await?;
+        self.pass
+            .remove_dir(get_collection_dir(&collection_id))
+            .await?;
 
         let db = self.db.clone();
 
@@ -407,7 +419,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     async fn search_all_collections(
         &self,
         attributes: HashMap<String, String>,
-    ) -> Result<HashMap<String, Vec<String>>> {
+    ) -> Result<HashMap<CollectionId, Vec<SecretId>>> {
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || -> Result<_> {
             let cols = collections.blocking_read();
@@ -425,13 +437,13 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     /// search the specific collection for secrets matching the given attributes
     async fn search_collection(
         &self,
-        collection_id: Arc<String>,
+        collection_id: CollectionId,
         attributes: Arc<HashMap<String, String>>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<SecretId>> {
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || {
             let cols = collections.blocking_read();
-            let db = cols.get(collection_id.as_ref()).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
             Ok(search_collection(&attributes, db)?)
         })
         .await
@@ -439,30 +451,24 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     /// get the filesystem metadata for this collection
-    async fn stat_collection(&self, collection_id: &str) -> Result<Metadata> {
+    async fn stat_collection(&self, collection_id: &CollectionId) -> Result<Metadata> {
         // just use the attributes db file rather than actually calculating the last modified date
-        let collection_path = Path::new(PASS_SUBDIR)
-            .join(&collection_id)
-            .join(ATTRIBUTES_DB);
+        let collection_path = get_collection_dir(collection_id).join(ATTRIBUTES_DB);
         Ok(self.pass.stat_file(collection_path).await?)
     }
 
-    async fn list_secrets(&self, collection_id: &str) -> Result<Vec<String>> {
-        let collection_path = Path::new(PASS_SUBDIR).join(&collection_id);
-
+    async fn list_secrets(&self, collection_id: &CollectionId) -> Result<Vec<SecretId>> {
         Ok(self
             .pass
-            .list_items(collection_path)
+            .list_items(get_collection_dir(collection_id))
             .await?
             .into_iter()
-            .filter_map(|(file_type, mut name)| {
-                if file_type.is_file() && name.ends_with(".gpg") {
-                    // remove the ".gpg"
-                    name.truncate(name.len() - 4);
-                    Some(name)
-                } else {
-                    None
-                }
+            .filter(|(file_type, _)| file_type.is_file())
+            .filter_map(|(_, name)| {
+                let stem = name.strip_suffix(".gpg")?;
+                SecretId::parse(stem)
+                    .inspect_err(|_| warn!("Ignoring file {name:?}: not a secret id"))
+                    .ok()
             })
             .collect())
     }
@@ -471,22 +477,22 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     /// if can_prompt is true, a gpg prompt may show
     async fn read_secret(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         can_prompt: bool,
     ) -> Result<Vec<u8>> {
-        let secret_path = Path::new(PASS_SUBDIR).join(collection_id).join(secret_id);
+        let secret_path = get_secret_path(collection_id, secret_id);
 
         Ok(self.pass.read_password(secret_path, can_prompt).await?)
     }
 
     async fn read_secret_with_key(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         key: &SecureKey,
     ) -> Result<Vec<u8>> {
-        let secret_path = Path::new(PASS_SUBDIR).join(collection_id).join(secret_id);
+        let secret_path = get_secret_path(collection_id, secret_id);
 
         Ok(self.pass.read_password_with_key(secret_path, key).await?)
     }
@@ -494,14 +500,14 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     /// read the attributes for the given secret
     async fn read_secret_attrs(
         &self,
-        collection_id: Arc<String>,
-        secret_id: Arc<String>,
+        collection_id: CollectionId,
+        secret_id: SecretId,
     ) -> Result<HashMap<String, String>> {
         // delete the attributes
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || {
             let cols = collections.blocking_read();
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
             let tx = db.begin_read().into_result()?;
             let attributes_table_reverse =
                 raise_nonexistent_table!(tx.open_table(ATTRIBUTES_TABLE_REVERSE));
@@ -523,10 +529,8 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     }
 
     /// remove a secret and its attributes
-    async fn delete_secret(&self, collection_id: Arc<String>, secret_id: Arc<String>) -> Result {
-        let secret_path = Path::new(PASS_SUBDIR)
-            .join(&*collection_id)
-            .join(&*secret_id);
+    async fn delete_secret(&self, collection_id: CollectionId, secret_id: SecretId) -> Result {
+        let secret_path = get_secret_path(&collection_id, &secret_id);
 
         // delete the password
         self.pass.delete_password(secret_path).await?;
@@ -535,7 +539,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || -> Result<()> {
             let cols = collections.blocking_read();
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
 
             let tx = db.begin_write().into_result()?;
             let mut attributes_table = tx.open_multimap_table(ATTRIBUTES_TABLE).into_result()?;
@@ -567,10 +571,12 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         Ok(())
     }
 
-    async fn stat_secret(&self, collection_id: &str, secret_id: &str) -> Result<Metadata> {
-        let secret_path = Path::new(PASS_SUBDIR)
-            .join(&*collection_id)
-            .join(&format!("{secret_id}.gpg"));
+    async fn stat_secret(
+        &self,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
+    ) -> Result<Metadata> {
+        let secret_path = get_collection_dir(collection_id).join(format!("{secret_id}.gpg"));
 
         Ok(self.pass.stat_file(secret_path).await?)
     }
@@ -579,21 +585,18 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     /// returns the secret ID
     async fn create_secret(
         &self,
-        collection_id: Arc<String>,
+        collection_id: CollectionId,
         label: Option<String>,
         secret: Vec<u8>,
         attributes: Arc<HashMap<String, String>>,
         key: &SecureKey,
-    ) -> Result<String> {
-        let collection_dir = Path::new(PASS_SUBDIR).join(&*collection_id);
-
-        let secret_id = if let Some(label) = &label {
-            format!("{}_{}", slugify(&label), nanoid!(4, &NANOID_ALPHABET))
-        } else {
-            nanoid!(8, &NANOID_ALPHABET)
+    ) -> Result<SecretId> {
+        let secret_id = match &label {
+            Some(label) => SecretId::generate(label),
+            None => SecretId::random(),
         };
 
-        let secret_path = collection_dir.join(&*secret_id);
+        let secret_path = get_secret_path(&collection_id, &secret_id);
 
         // write the password
         self.pass
@@ -606,7 +609,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
             let cols = collections.blocking_read();
 
             // get the db or return an error
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
 
             let tx = db.begin_write().into_result()?;
             let mut attributes_table = tx.open_multimap_table(ATTRIBUTES_TABLE).into_result()?;
@@ -649,14 +652,12 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
     async fn set_secret(
         &self,
-        collection_id: &str,
-        secret_id: &str,
+        collection_id: &CollectionId,
+        secret_id: &SecretId,
         value: Vec<u8>,
         key: &SecureKey,
     ) -> Result {
-        let collection_dir = Path::new(PASS_SUBDIR).join(&*collection_id);
-
-        let secret_path = collection_dir.join(&*secret_id);
+        let secret_path = get_secret_path(collection_id, secret_id);
 
         // write the password
         self.pass
@@ -668,8 +669,8 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
     async fn set_secret_label(
         &self,
-        collection_id: Arc<String>,
-        secret_id: Arc<String>,
+        collection_id: CollectionId,
+        secret_id: SecretId,
         label: String,
     ) -> Result {
         // write the attributes
@@ -678,7 +679,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
             let cols = collections.blocking_read();
 
             // get the db or return an error
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
 
             let tx = db.begin_write().into_result()?;
             let mut labels_table = tx.open_table(LABELS_TABLE).into_result()?;
@@ -698,15 +699,15 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 
     async fn get_secret_label(
         &self,
-        collection_id: Arc<String>,
-        secret_id: Arc<String>,
+        collection_id: CollectionId,
+        secret_id: SecretId,
     ) -> Result<String> {
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || {
             let cols = collections.blocking_read();
 
             // get the db or return an error
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
 
             let tx = db.begin_read().into_result()?;
             let labels_table = raise_nonexistent_table!(tx.open_table(LABELS_TABLE));
@@ -727,14 +728,14 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     /// read the attributes for the given secret
     async fn set_secret_attrs(
         &self,
-        collection_id: Arc<String>,
-        secret_id: Arc<String>,
+        collection_id: CollectionId,
+        secret_id: SecretId,
         attrs: HashMap<String, String>,
     ) -> Result {
         let collections = self.collection_dbs.clone();
         spawn_blocking(move || {
             let cols = collections.blocking_read();
-            let db = cols.get(&*collection_id).into_not_found()?;
+            let db = cols.get(&collection_id).into_not_found()?;
             let tx = db.begin_write().into_result()?;
             let mut attributes_table = tx.open_multimap_table(ATTRIBUTES_TABLE).into_result()?;
             let mut attributes_table_reverse =
@@ -773,5 +774,165 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
         })
         .await
         .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        key_store::generate_random_secret_key,
+        test_support::{hostile_names, TempDir},
+    };
+
+    fn password_store(dir: &TempDir) -> PasswordStore {
+        PasswordStore::from_env(Some(dir.path().join("store")), "test".into()).unwrap()
+    }
+
+    /// Everything the store wrote is `store/secret-service/<entry>`.
+    fn entries(dir: &TempDir) -> Vec<String> {
+        let names = |path: &Path| -> Vec<String> {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(names(dir.path()), ["store"]);
+        assert_eq!(names(&dir.path().join("store")), [PASS_SUBDIR]);
+        names(&dir.path().join("store").join(PASS_SUBDIR))
+    }
+
+    /// Point an alias at a raw target, as versions without id validation did.
+    fn insert_raw_alias(store: &RedbSecretStore, alias: &str, target: &str) {
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(ALIASES_TABLE)
+            .unwrap()
+            .insert(alias, target)
+            .unwrap();
+        tx.open_multimap_table(ALIASES_TABLE_REVERSE)
+            .unwrap()
+            .insert(target, alias)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn collection_labels_never_become_paths() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let absolute = dir.path().join("absolute").display().to_string();
+        let labels: Vec<_> = hostile_names().into_iter().chain([absolute]).collect();
+
+        for label in &labels {
+            let id = store
+                .create_collection(Some(label.clone()), None)
+                .await
+                .unwrap();
+            assert_eq!(&store.get_label(id).await.unwrap(), label);
+        }
+
+        let entries = entries(&dir);
+        assert_eq!(entries.len(), labels.len() + 1);
+        for entry in entries.iter().filter(|e| *e != "collections.redb") {
+            assert!(CollectionId::parse(entry).is_ok(), "{entry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_labels_and_attributes_never_become_paths() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let key = generate_random_secret_key().unwrap();
+        let collection = store
+            .create_collection(Some("Login".into()), None)
+            .await
+            .unwrap();
+
+        // each secret costs two gpg runs, so only the distinct kinds of input
+        for label in ["../../x", "/absolute", "nul\0byte", &"a".repeat(1_000)] {
+            let attributes = HashMap::from([(label.to_string(), label.to_string())]);
+            let id = store
+                .create_secret(
+                    collection.clone(),
+                    Some(label.into()),
+                    b"value".to_vec(),
+                    Arc::new(attributes.clone()),
+                    &key,
+                )
+                .await
+                .unwrap();
+            store
+                .set_secret_attrs(collection.clone(), id.clone(), attributes.clone())
+                .await
+                .unwrap();
+            store
+                .set_secret_label(collection.clone(), id.clone(), label.into())
+                .await
+                .unwrap();
+            assert!(store.list_secrets(&collection).await.unwrap().contains(&id));
+            assert_eq!(
+                store
+                    .read_secret_with_key(&collection, &id, &key)
+                    .await
+                    .unwrap(),
+                b"value"
+            );
+            store.delete_secret(collection.clone(), id).await.unwrap();
+        }
+
+        assert_eq!(entries(&dir).len(), 2);
+        assert!(store.list_secrets(&collection).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn existing_collections_stay_readable() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let root = dir.path().join("store").join(PASS_SUBDIR);
+        // names as created from plain labels by earlier versions
+        for name in ["Default", "login", "my_keyring_aB3_"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("token_x1Y2.gpg"), "").unwrap();
+            std::fs::write(root.join(name).join("not an id.gpg"), "").unwrap();
+        }
+        std::fs::create_dir(root.join("not an id")).unwrap();
+
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let mut collections = store.collections().await;
+        collections.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            collections.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            ["Default", "login", "my_keyring_aB3_"]
+        );
+        for collection in &collections {
+            assert_eq!(
+                store.list_secrets(collection).await.unwrap(),
+                [SecretId::parse("token_x1Y2").unwrap()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_aliases_to_unusable_ids_are_replaced() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+
+        for (i, target) in hostile_names().iter().enumerate() {
+            let alias = format!("alias{i}");
+            insert_raw_alias(&store, &alias, target);
+            assert!(store.list_all_aliases().await.unwrap().is_empty());
+            assert!(store.get_alias(Arc::new(alias.clone())).await.is_err());
+
+            let id = store
+                .create_collection(None, Some(alias.clone()))
+                .await
+                .unwrap();
+            assert_eq!(store.get_alias(Arc::new(alias)).await.unwrap(), id);
+            store.delete_collection(id).await.unwrap();
+        }
+        assert_eq!(entries(&dir), ["collections.redb"]);
     }
 }

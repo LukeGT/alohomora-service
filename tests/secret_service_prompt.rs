@@ -250,6 +250,15 @@ struct Harness {
 impl Harness {
     /// `None` (with a SKIPPED message) if a required tool is missing.
     async fn start(timeout_secs: u64, approve_after: Option<Duration>) -> Option<Self> {
+        Self::start_with_store(timeout_secs, approve_after, |_| ()).await
+    }
+
+    /// Like `start`, with `prepare` filling the password store directory first.
+    async fn start_with_store(
+        timeout_secs: u64,
+        approve_after: Option<Duration>,
+        prepare: impl FnOnce(&Path),
+    ) -> Option<Self> {
         let root = match root() {
             Ok(root) => root,
             Err(reason) => {
@@ -261,6 +270,7 @@ impl Harness {
         let device = device(root).await;
         let dir = root.join(nanoid::nanoid!(8));
         std::fs::create_dir_all(dir.join("pass")).unwrap();
+        prepare(&dir.join("pass"));
         let (bus, address) = BusDaemon::start(&dir);
 
         let gate = AuthGate::new(&test_config(timeout_secs), device.local_key.clone());
@@ -922,4 +932,121 @@ async fn collection_delete_needs_phone_approval() {
         unlocked.is_empty() && locked.is_empty(),
         "collection is gone"
     );
+}
+
+async fn create_collection(conn: &Connection, label: &str, alias: &str) -> zbus::Result<String> {
+    let properties = HashMap::from([(
+        "org.freedesktop.Secret.Collection.Label",
+        Value::from(label),
+    )]);
+    let body = (properties, alias);
+    let reply = call(conn, BASE_PATH, SERVICE_IFACE, "CreateCollection", &body);
+    // a handler that panics never replies
+    let (path, _): (OwnedObjectPath, OwnedObjectPath) =
+        tokio::time::timeout(Duration::from_secs(20), reply)
+            .await
+            .expect("CreateCollection replies")?;
+    Ok(path.to_string())
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caller_strings_never_become_store_paths() {
+    let Some(h) = Harness::start(60, Some(Duration::from_millis(200))).await else {
+        return;
+    };
+    let client = h.client().await;
+    let outside = dir_names(&h.dir);
+    let absolute = h.dir.join("absolute").display().to_string();
+    let long = "a".repeat(5_000);
+    // NUL cannot be sent in a D-Bus string; the store tests cover it
+    let names = [
+        "",
+        "..",
+        "../../x",
+        "a/b",
+        &absolute,
+        "\u{ff0e}\u{ff0e}\u{ff0f}x",
+        "with space",
+        &long,
+    ];
+
+    let prefix = "/org/freedesktop/secrets/collection/";
+    for name in names {
+        let path = create_collection(&client, name, name).await.unwrap();
+        let id = path.strip_prefix(prefix).unwrap();
+        assert!(h.dir.join("pass/secret-service").join(id).is_dir());
+        assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+
+        // aliases: names are slugs, and an empty one is refused
+        let set: zbus::Result<()> = call(
+            &client,
+            BASE_PATH,
+            SERVICE_IFACE,
+            "SetAlias",
+            &(name, OwnedObjectPath::try_from(path.as_str()).unwrap()),
+        )
+        .await;
+        let has_slug = name.contains(|c: char| c.is_ascii_alphanumeric());
+        assert_eq!(set.is_ok(), has_slug, "{name:?}: {set:?}");
+    }
+
+    // only paths of existing collections can be alias targets
+    for target in ["/etc", "/org/freedesktop/secrets/collection/a/b"] {
+        let set: zbus::Result<()> = call(
+            &client,
+            BASE_PATH,
+            SERVICE_IFACE,
+            "SetAlias",
+            &("target", OwnedObjectPath::try_from(target).unwrap()),
+        )
+        .await;
+        assert!(set.is_err(), "{target}");
+    }
+
+    // item labels and attributes (approved)
+    let item = h.store("../../x", "password").await;
+    assert_eq!(
+        parent_path(parent_path(&item)),
+        prefix.trim_end_matches('/')
+    );
+
+    assert_eq!(dir_names(&h.dir), outside);
+    assert_eq!(dir_names(&h.dir.join("pass")), ["secret-service"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_with_existing_and_unusable_collection_directories() {
+    let Some(h) = Harness::start_with_store(60, None, |pass| {
+        for name in ["login", "with space"] {
+            std::fs::create_dir_all(pass.join("secret-service").join(name)).unwrap();
+        }
+    })
+    .await
+    else {
+        return;
+    };
+    let client = h.client().await;
+    let (collections,): (OwnedValue,) = call(
+        &client,
+        BASE_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(SERVICE_IFACE, "Collections"),
+    )
+    .await
+    .unwrap();
+    let collections = Vec::<OwnedObjectPath>::try_from(collections).unwrap();
+    assert_eq!(collections.len(), 2, "login and the default collection");
+    assert!(collections
+        .iter()
+        .any(|c| c.as_str() == "/org/freedesktop/secrets/collection/login"));
 }
