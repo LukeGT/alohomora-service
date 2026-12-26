@@ -861,6 +861,7 @@ mod tests {
             internal_port: 12345,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 
@@ -897,6 +898,7 @@ mod tests {
             internal_port: 12345,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 
@@ -1044,6 +1046,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: true,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
         let token = "alohomora-testtoken1-1234567890";
@@ -1077,6 +1080,7 @@ mod tests {
             internal_port: 12345,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 

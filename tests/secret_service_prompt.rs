@@ -113,6 +113,7 @@ fn test_config(timeout_secs: u64) -> AppConfig {
         internal_port: 19969,
         web_service_url: "http://127.0.0.1:9".into(),
         use_relay: false,
+        bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
         authorization_timeout: Duration::from_secs(timeout_secs),
     }
 }

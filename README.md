@@ -56,6 +56,15 @@ The subcommand is optional; ommitting it defaults to `run-service`.
 
 Set `ALOHOMORA_AUTH_TIMEOUT_SECS` (integer seconds, 1-3600, default 60) to control how long the service waits for a mobile approval before failing the request. Invalid values abort startup with a configuration error.
 
+### Listening address
+
+The service has a plain HTTP server on `ALOHOMORA_INTERNAL_PORT` (default 19969). `ALOHOMORA_BIND_ADDRESS` (an IP address) sets where it listens. The default depends on the mode:
+
+- **Relay mode** (the default, `alohomora.app`): `127.0.0.1`. The service fetches phone answers from the relay itself, so only local tools such as `alohomora-unlock` connect.
+- **Direct mode** (`ALOHOMORA_RELAY=false` or a custom `ALOHOMORA_DOMAIN`): `0.0.0.0`, because the phone's HTTPS requests arrive through a TLS proxy that may be on another host. If the proxy runs on this host, set `ALOHOMORA_BIND_ADDRESS=127.0.0.1`. `alohomora-setup` uses the same address in this mode, so set it there too.
+
+The local tools connect to `127.0.0.1` by default; if you bind to an address that does not include it, pass them `--server`. Invalid values abort startup with a configuration error.
+
 ### Unlocking and prompts
 
 Reading a secret needs a phone approval, which can take far longer than the 25 second timeout libsecret (GDBus) applies to a single D-Bus method call. Items and collections are therefore reported as locked and approval goes through the standard Secret Service prompt flow:

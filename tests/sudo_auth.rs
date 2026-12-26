@@ -63,6 +63,7 @@ async fn approval_is_reported_only_after_a_device_approves() {
         internal_port: 0,
         web_service_url: "http://127.0.0.1:9".into(),
         use_relay: false,
+        bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
         authorization_timeout: Duration::from_secs(30),
     };
     let socket_dir = private_dir(0o700);

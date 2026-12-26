@@ -52,6 +52,7 @@ async fn local_device_register_unlock_round_trip() {
         internal_port: 19969,
         web_service_url: format!("http://{mock_addr}"),
         use_relay: false,
+        bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
         authorization_timeout: std::time::Duration::from_secs(60),
     };
     let common::RegisteredDevice {
