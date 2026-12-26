@@ -78,7 +78,7 @@ pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Resu
         .into_result()?;
 
     // filter the items from there
-    initial_matches
+    let matches = initial_matches
         .map(|r| -> RedbResult<_> {
             let secret_id_guard = r?;
             let secret_id = secret_id_guard.value();
@@ -97,10 +97,16 @@ pub fn search_collection(attrs: &HashMap<String, String>, db: &Database) -> Resu
             }
         })
         .filter_map(|item| item.transpose())
-        .collect::<RedbResult<Vec<String>>>()?
+        .collect::<RedbResult<Vec<String>>>()?;
+
+    Ok(matches
         .iter()
-        .map(|id| SecretId::parse(id))
-        .collect()
+        .filter_map(|id| {
+            SecretId::parse(id)
+                .inspect_err(|_| warn!("Ignoring item {id:?}: not a secret id"))
+                .ok()
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone)]
@@ -912,6 +918,47 @@ mod tests {
                 [SecretId::parse("token_x1Y2").unwrap()]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_skips_unusable_item_ids() {
+        let dir = TempDir::new();
+        let pass = password_store(&dir);
+        let store = RedbSecretStore::new(&pass).await.unwrap();
+        let collection = store
+            .create_collection(Some("Login".into()), None)
+            .await
+            .unwrap();
+        let usable = "token_x1Y2";
+        {
+            let collections = store.collection_dbs.read().await;
+            let tx = collections[&collection].begin_write().unwrap();
+            {
+                let mut attributes = tx.open_multimap_table(ATTRIBUTES_TABLE).unwrap();
+                let mut reverse = tx.open_table(ATTRIBUTES_TABLE_REVERSE).unwrap();
+                for id in hostile_names().iter().map(String::as_str).chain([usable]) {
+                    attributes.insert(("service", "x"), id).unwrap();
+                    reverse
+                        .insert(id, HashMap::from([("service", "x")]))
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let query = HashMap::from([("service".to_string(), "x".to_string())]);
+        let expected = vec![SecretId::parse(usable).unwrap()];
+        assert_eq!(
+            store
+                .search_collection(collection.clone(), Arc::new(query.clone()))
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            store.search_all_collections(query).await.unwrap(),
+            HashMap::from([(collection, expected)])
+        );
     }
 
     #[tokio::test]
