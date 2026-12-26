@@ -1,0 +1,15 @@
+# PROTOTYPE (AGT-362). Throw-away code, never installed or shipped.
+[package]
+name = "sudo-input-prototype"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: the service's build and CI do not include it.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
