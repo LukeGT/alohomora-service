@@ -60,4 +60,10 @@ Older installs kept it in the user's home. `ALOHOMORA_MIGRATE_STORE_FROM` names 
 
 Once there is a store at the new location, the old one is ignored.
 
+If the old store is missing, the service refuses to start with an empty one, since the user could have moved the old one away. `install.sh` creates an empty store on a host without a `local_key.bin`. After `alohomora-setup --clear`, run it again, or create the directory yourself:
+
+```sh
+sudo install -d -m 0700 /var/lib/alohomora-service/{password-store,password-store/secret-service}
+```
+
 If the store cannot be migrated or opened, the service logs `The secret store is unavailable` with the reason and does not claim `org.freedesktop.secrets`, but keeps answering sudo approvals. Fix the problem and restart it.

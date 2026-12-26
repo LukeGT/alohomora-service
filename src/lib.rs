@@ -7,6 +7,7 @@ use jiff::{
 };
 use log::{debug, error, info};
 use pass::PasswordStore;
+use tokio::task::JoinError;
 use zbus::{zvariant::Optional, Connection};
 
 use crate::{
@@ -78,6 +79,25 @@ async fn serve_secret_service(
     Ok(connection)
 }
 
+/// Fail only if a restart by systemd can help. Restarting does not repair the
+/// store, but would keep interrupting sudo approval.
+fn keep_sudo_running(
+    served: std::result::Result<Result<Connection>, JoinError>,
+) -> Result<Option<Connection>> {
+    let reason = match served {
+        Ok(Ok(connection)) => return Ok(Some(connection)),
+        // The session bus may not be there yet.
+        Ok(Err(err @ Error::DbusError(_))) => return Err(err),
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => err.to_string(),
+    };
+    error!(
+        "The secret store is unavailable; only sudo approval is running. \
+         Fix the problem and restart the service. {reason}"
+    );
+    Ok(None)
+}
+
 pub async fn run(args: CliArgs) -> Result {
     match args.subcommand {
         None | Some(CliSubcommand::RunService(_)) => {
@@ -102,26 +122,15 @@ pub async fn run(args: CliArgs) -> Result {
                 std::path::Path::new(sudo_auth::SOCKET_PATH),
             )?;
 
-            let _connection = match serve_secret_service(
+            // In its own task, so that a panic does not take sudo approval down either.
+            let served = tokio::spawn(serve_secret_service(
                 pass,
                 auth_gate,
                 args.forget_password_on_lock,
                 args.notify_on_access,
-            )
-            .await
-            {
-                // Exit, so that systemd retries until the session bus is there.
-                Err(err @ Error::DbusError(_)) => return Err(err),
-                // Retrying does not repair the store, but would keep interrupting sudo approval.
-                Err(err) => {
-                    error!(
-                        "The secret store is unavailable; only sudo approval is running. \
-                     Fix the problem and restart the service. {err}"
-                    );
-                    None
-                }
-                Ok(connection) => Some(connection),
-            };
+            ))
+            .await;
+            let _connection = keep_sudo_running(served)?;
 
             loop {
                 std::future::pending::<()>().await;
@@ -223,5 +232,34 @@ pub async fn run(args: CliArgs) -> Result {
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth_gate::tests::test_gate, test_support::TempDir};
+    use secure_types::SecureString;
+
+    #[tokio::test]
+    async fn an_unprotected_store_is_refused_without_stopping_the_service() {
+        // the temp directory is below the world-writable /tmp
+        let dir = TempDir::new();
+        let store = dir.path().join("password-store");
+        let pass = Box::leak(Box::new(
+            PasswordStore::from_env(Some(store.clone()), SecureString::from("x")).unwrap(),
+        ));
+        let served = tokio::spawn(serve_secret_service(pass, test_gate(), false, false)).await;
+        assert!(matches!(served, Ok(Err(Error::InvalidState(_)))));
+        assert!(!store.exists());
+        assert!(keep_sudo_running(served).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_bus_errors_stop_the_service() {
+        let panicked = tokio::spawn(async { panic!("broken store") }).await;
+        assert!(keep_sudo_running(panicked).unwrap().is_none());
+        let bus_error = Error::DbusError(zbus::Error::InvalidReply);
+        assert!(keep_sudo_running(Ok(Err(bus_error))).is_err());
     }
 }

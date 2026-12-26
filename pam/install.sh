@@ -56,16 +56,23 @@ UNIT="${PREFIX}/etc/systemd/system/alohomora-service.service"
 if [[ -L "${UNIT}" ]] || ! cmp -s "${REPO_DIR}/systemd/alohomora-service.service" "${UNIT}"; then service_changed=1; fi
 for binary in "${BINARIES[@]}"; do put 0755 "${BIN_DIR}/${binary}" "${LIB_DIR}/${binary}"; done
 put 0644 "${REPO_DIR}/systemd/alohomora-service.service" "${UNIT}"
-install -d -m 0700 "${owner[@]}" "${PREFIX}/var/lib/alohomora-service"
-install -d -m 0700 "${owner[@]}" "${PREFIX}/var/lib/alohomora-service/gnupg"
+STATE_DIR="${PREFIX}/var/lib/alohomora-service"
+install -d -m 0700 "${owner[@]}" "${STATE_DIR}" "${STATE_DIR}/gnupg"
+# Without a local key no older secret could be decrypted, so start with an empty store. Otherwise the
+# service must find the older one, and refuses to start empty if it cannot.
+if [[ ! -e "${STATE_DIR}/local_key.bin" ]]; then
+    install -d -m 0700 "${owner[@]}" "${STATE_DIR}/password-store" "${STATE_DIR}/password-store/secret-service"
+fi
 
+was_active=0
 # Restart before PAM changes: the new helper needs the daemon's socket. During the restart sudo
 # falls back to the password on a terminal and fails without one.
 if [[ -z "${PREFIX}" ]]; then
     systemctl daemon-reload
+    if systemctl is-active --quiet alohomora-service; then was_active=1; fi
     # An enablement link from an older install still points into the checkout.
     if systemctl is-enabled --quiet alohomora-service; then systemctl reenable --quiet alohomora-service; fi
-    if [[ "${service_changed}" -eq 1 ]] && systemctl is-active --quiet alohomora-service; then
+    if [[ "${service_changed}" -eq 1 ]] && [[ "${was_active}" -eq 1 ]]; then
         echo "Restarting alohomora-service..."
         systemctl restart alohomora-service
     fi
@@ -100,11 +107,14 @@ if [[ "${SERVICE_ONLY}" -eq 0 ]]; then
 fi
 
 if [[ -z "${PREFIX}" ]]; then
-    # The service creates or migrates the store as it starts, and stays up for sudo if it cannot.
-    STORE=/var/lib/alohomora-service/password-store/secret-service
-    if systemctl is-active --quiet alohomora-service; then
-        for _ in {1..30}; do [[ ! -d "${STORE}" ]] || break; sleep 1; done
-        [[ -d "${STORE}" ]] || { echo "Error: no secret store at ${STORE}; see journalctl -u alohomora-service" >&2; exit 1; }
+    # The service stays up for sudo if it cannot open the store, but then does not take the bus name.
+    secrets_served() {
+        busctl --address="$(sed -n 's/^Environment="DBUS_SESSION_BUS_ADDRESS=\(.*\)"$/\1/p' "${UNIT}")" \
+            status org.freedesktop.secrets >/dev/null 2>&1
+    }
+    if [[ "${was_active}" -eq 1 ]]; then
+        for _ in {1..30}; do ! secrets_served || break; sleep 1; done
+        secrets_served || { echo "Error: the secret store is unavailable; see journalctl -u alohomora-service" >&2; exit 1; }
     fi
     check_args=(); [[ "${SERVICE_ONLY}" -eq 0 ]] || check_args=(--service-only)
     "${SCRIPT_DIR}/check.sh" "${check_args[@]+"${check_args[@]}"}"

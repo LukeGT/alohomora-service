@@ -71,10 +71,16 @@ fn prepare_within(trusted_root: &Path, directory: &Path, migrate_from: Option<&P
         return Ok(());
     }
 
-    let Some((old_parent, old)) = open_old_store(old_root)? else {
-        info!("No older secret store at {}", old_store.display());
-        return Ok(());
-    };
+    // The user can hide the old store, so a missing one must not silently become an empty one.
+    let (old_parent, old) = open_old_store(old_root).map_err(|err| {
+        refused(
+            &old_store,
+            format!(
+                "{err}. To start with an empty store instead, create {} as root with mode 0700",
+                store.display()
+            ),
+        )
+    })?;
     migrate(&old, &old_store, directory)?;
     info!(
         "Migrated the secret store from {} to {}",
@@ -165,30 +171,18 @@ fn open_dir_at(dir: &File, name: impl AsRef<Path>) -> io::Result<File> {
 }
 
 /// Open the old password store directory and the secret store in it, without
-/// following any symlink. `None` if either does not exist. A missing parent is
-/// an error: it may just not be mounted.
-fn open_old_store(old_root: &Path) -> Result<Option<(File, File)>> {
-    let (parent, name) = old_root
+/// following any symlink.
+fn open_old_store(old_root: &Path) -> io::Result<(File, File)> {
+    let relative = old_root
         .strip_prefix("/")
-        .ok()
-        .and_then(|relative| Some((relative.parent()?, relative.file_name()?)))
-        .ok_or_else(|| refused(old_root, "it must be an absolute path to a directory"))?;
-    let parent_dir = parent
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "not an absolute path"))?;
+    let root = relative
         .components()
         .try_fold(File::open("/")?, |dir, component| {
             open_dir_at(&dir, component)
-        })
-        .map_err(|err| refused(old_root, format!("cannot open its parent directory: {err}")))?;
-    let open = || -> io::Result<_> {
-        let root = open_dir_at(&parent_dir, name)?;
-        let store = open_dir_at(&root, PASS_SUBDIR)?;
-        Ok((root, store))
-    };
-    match open() {
-        Ok(dirs) => Ok(Some(dirs)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(refused(&old_root.join(PASS_SUBDIR), err)),
-    }
+        })?;
+    let store = open_dir_at(&root, PASS_SUBDIR)?;
+    Ok((root, store))
 }
 
 /// Copy the old store beside its final place, then rename it into place, so an
@@ -473,19 +467,25 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_an_old_store_starts_empty() {
+    fn a_missing_old_store_only_becomes_an_empty_one_on_request() {
         let host = Host::new();
-        fs::remove_dir_all(host.old("")).unwrap();
-        host.prepare().unwrap();
-        fs::remove_dir_all(host.at("home/user/.password-store")).unwrap();
-        host.prepare().unwrap();
-        assert!(names(host.at(PASSWORD_STORE)).is_empty());
-        assert_eq!(mode(&host.at(PASSWORD_STORE)), 0o700);
+        for path in [
+            "home/user/.password-store/secret-service",
+            "home/user/.password-store",
+            "home/user",
+        ] {
+            let hidden = host.at("hidden");
+            fs::rename(host.at(path), &hidden).unwrap();
+            let error = host.prepare().unwrap_err().to_string();
+            assert!(error.contains("start with an empty store"), "{error}");
+            assert!(names(host.at(PASSWORD_STORE)).is_empty());
+            fs::rename(&hidden, host.at(path)).unwrap();
+        }
 
-        // an unmounted home must not look like a host without an old store
         fs::remove_dir_all(host.at("home/user")).unwrap();
-        let error = host.prepare().unwrap_err().to_string();
-        assert!(error.contains("parent directory"), "{error}");
+        host.mkdir(&format!("{PASSWORD_STORE}/secret-service"));
+        host.prepare().unwrap();
+        assert!(names(host.new_store("")).is_empty());
     }
 
     #[test]
