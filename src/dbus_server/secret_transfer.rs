@@ -138,9 +138,12 @@ impl DhIetf1024Sha256Aes128CbcPkcs7Transfer {
 impl SessionTransfer for DhIetf1024Sha256Aes128CbcPkcs7Transfer {
     fn decrypt(&self, secret: Secret) -> Result<Vec<u8>> {
         // client provides the IV
-        let iv = GenericArray::from_slice(&secret.parameters[..]);
+        let iv: [u8; 16] = secret
+            .parameters
+            .try_into()
+            .map_err(|_| Error::InvalidRequest("the secret's IV must be 16 bytes".into()))?;
 
-        Ok(Aes128CbcDec::new(&self.shared_key, &iv)
+        Ok(Aes128CbcDec::new(&self.shared_key, &iv.into())
             .decrypt_padded_vec_mut::<Pkcs7>(&secret.value[..])
             .map_err(|_| Error::EncryptionError("AES Unpad Error"))?)
     }
@@ -166,6 +169,24 @@ impl SessionTransfer for DhIetf1024Sha256Aes128CbcPkcs7Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dh_decrypt_refuses_an_iv_of_the_wrong_length() {
+        let transfer = DhIetf1024Sha256Aes128CbcPkcs7Transfer::new(&[2]).unwrap();
+        let encrypt = || {
+            let session = OwnedObjectPath::try_from("/session").unwrap();
+            transfer.encrypt(b"value".to_vec(), session).unwrap()
+        };
+        assert_eq!(transfer.decrypt(encrypt()).unwrap(), b"value");
+        for len in [0, 1, 15, 17, 32] {
+            let secret = Secret {
+                parameters: vec![0; len],
+                ..encrypt()
+            };
+            let result = transfer.decrypt(secret);
+            assert!(matches!(result, Err(Error::InvalidRequest(_))), "{len}");
+        }
+    }
 
     #[test]
     fn pad_preserves_full_width_value() {

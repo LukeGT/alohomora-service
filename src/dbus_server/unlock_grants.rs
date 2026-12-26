@@ -25,7 +25,10 @@ use tokio::{
 };
 use zbus::names::{OwnedUniqueName, UniqueName};
 
-use crate::key_store::SecureKey;
+use crate::{
+    key_store::SecureKey,
+    secret_store::{CollectionId, SecretId},
+};
 
 /// How long an unclaimed approval is kept before its key is discarded. Only
 /// needs to cover the client's follow-up call after `Prompt.Completed`.
@@ -35,10 +38,10 @@ pub const GRANT_CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
 /// `/collection/<id>/x` are the same target.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
-    Collection(Arc<String>),
+    Collection(CollectionId),
     Item {
-        collection: Arc<String>,
-        item: Arc<String>,
+        collection: CollectionId,
+        item: SecretId,
     },
 }
 
@@ -226,13 +229,13 @@ mod tests {
     }
 
     fn col(c: &str) -> Target {
-        Target::Collection(Arc::new(c.into()))
+        Target::Collection(CollectionId::parse(c).unwrap())
     }
 
     fn item(c: &str, i: &str) -> Target {
         Target::Item {
-            collection: Arc::new(c.into()),
-            item: Arc::new(i.into()),
+            collection: CollectionId::parse(c).unwrap(),
+            item: SecretId::parse(i).unwrap(),
         }
     }
 

@@ -2,21 +2,23 @@ use std::{fmt::Display, io, time::SystemTime};
 
 use zbus::zvariant::ObjectPath;
 
+use crate::secret_store::{CollectionId, SecretId};
+
 pub const EMPTY_PATH: ObjectPath = ObjectPath::from_static_str_unchecked("/");
 
-pub fn collection_path<T: Display>(collection_id: T) -> Option<ObjectPath<'static>> {
+pub fn collection_path(collection_id: &CollectionId) -> ObjectPath<'static> {
     ObjectPath::try_from(format!(
         "/org/freedesktop/secrets/collection/{collection_id}"
     ))
-    .ok()
+    .expect("ids are valid path elements")
 }
-pub fn secret_path<T: Display>(collection_id: T, secret_id: T) -> Option<ObjectPath<'static>> {
+pub fn secret_path(collection_id: &CollectionId, secret_id: &SecretId) -> ObjectPath<'static> {
     ObjectPath::try_from(format!(
         "/org/freedesktop/secrets/collection/{collection_id}/{secret_id}"
     ))
-    .ok()
+    .expect("ids are valid path elements")
 }
-pub fn secret_alias_path<T: Display>(alias: T, secret_id: T) -> Option<ObjectPath<'static>> {
+pub fn secret_alias_path(alias: &str, secret_id: &SecretId) -> Option<ObjectPath<'static>> {
     ObjectPath::try_from(format!(
         "/org/freedesktop/secrets/aliases/{alias}/{secret_id}"
     ))

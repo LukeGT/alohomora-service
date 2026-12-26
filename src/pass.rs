@@ -4,7 +4,7 @@ use std::{
     env, fmt,
     fs::{FileType, Metadata},
     io::{self, ErrorKind},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
 };
 use tokio::{
@@ -80,8 +80,22 @@ impl PasswordStore {
         })
     }
 
-    fn get_full_secret_path(&self, path: impl AsRef<Path>) -> PathBuf {
-        let mut path = self.directory.join(path);
+    /// Resolve a path relative to the store. Anything that could lead outside
+    /// (absolute, `..`) or names the store itself is refused; symlinks are not checked.
+    fn resolve(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        let path = path.as_ref();
+        let is_inside = path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+        if is_inside && !path.as_os_str().is_empty() {
+            Ok(self.directory.join(path))
+        } else {
+            Err(Error::InvalidRequest("path outside the store".into()))
+        }
+    }
+
+    fn get_full_secret_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        let mut path = self.resolve(path)?;
 
         // add .gpg to the end if necessary
         if !path.ends_with(".gpg") {
@@ -89,7 +103,7 @@ impl PasswordStore {
             os_str.push(".gpg");
         };
 
-        path
+        Ok(path)
     }
 
     fn make_gpg_process(&self) -> Command {
@@ -215,7 +229,7 @@ impl PasswordStore {
         path: impl AsRef<Path>,
         passphrase: &SecureString,
     ) -> Result<Vec<u8>> {
-        let contents = read(self.get_full_secret_path(path)).await?;
+        let contents = read(self.get_full_secret_path(path)?).await?;
         self.decrypt_with_passphrase(&contents, passphrase).await
     }
 
@@ -258,7 +272,7 @@ impl PasswordStore {
         value: Vec<u8>,
         key: &SecureKey,
     ) -> Result {
-        let full_path = self.get_full_secret_path(path);
+        let full_path = self.get_full_secret_path(path)?;
         let dir = full_path.parent().expect("path is a file");
         self.ensure_dirs(dir).await?;
 
@@ -286,7 +300,7 @@ impl PasswordStore {
     }
 
     pub async fn delete_password(&self, path: impl AsRef<Path>) -> Result {
-        let full_path = self.get_full_secret_path(path);
+        let full_path = self.get_full_secret_path(path)?;
         match remove_file(full_path).await {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -298,7 +312,7 @@ impl PasswordStore {
 
     /// list the file and directories inside a parent directory
     pub async fn list_items(&self, dir: impl AsRef<Path>) -> Result<Vec<(FileType, String)>> {
-        let dir = self.directory.join(dir);
+        let dir = self.resolve(dir)?;
         self.ensure_dirs(&dir).await?;
 
         let mut dir_items = read_dir(dir).await?;
@@ -316,7 +330,7 @@ impl PasswordStore {
 
     /// open a file for writing
     pub async fn open_file(&self, file_path: impl AsRef<Path>) -> Result<File> {
-        let path = self.directory.join(file_path);
+        let path = self.resolve(file_path)?;
         self.ensure_dirs(path.parent().expect("path is not a file"))
             .await?;
 
@@ -331,7 +345,7 @@ impl PasswordStore {
 
     /// get metadata on a file
     pub async fn stat_file(&self, file_path: impl AsRef<Path>) -> Result<Metadata> {
-        let path = self.directory.join(file_path);
+        let path = self.resolve(file_path)?;
         self.ensure_dirs(path.parent().expect("path is not a file"))
             .await?;
 
@@ -340,12 +354,12 @@ impl PasswordStore {
 
     /// make a dir and all its parents
     pub async fn make_dir(&self, dir: impl AsRef<Path>) -> Result {
-        self.ensure_dirs(self.directory.join(dir)).await
+        self.ensure_dirs(self.resolve(dir)?).await
     }
 
     /// recursively remove a dir
     pub async fn remove_dir(&self, dir: impl AsRef<Path>) -> Result {
-        Ok(remove_dir_all(self.directory.join(dir)).await?)
+        Ok(remove_dir_all(self.resolve(dir)?).await?)
     }
 
     /// make gpg-agent forget the cached password for the keys associated with the given collections
@@ -357,7 +371,7 @@ impl PasswordStore {
         let mut gpg_ids = HashSet::new();
 
         for dir in collection_dirs {
-            gpg_ids.extend(self.get_gpg_ids(self.directory.join(dir)).await?);
+            gpg_ids.extend(self.get_gpg_ids(self.resolve(dir)?).await?);
         }
 
         // get the keygrip for each key
@@ -454,6 +468,7 @@ impl PasswordStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use secure_types::SecureArray;
 
     #[tokio::test]
@@ -488,5 +503,43 @@ mod tests {
 
         // Cleanup
         let _ = remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_store_are_refused() {
+        let dir = TempDir::new();
+        let root = dir.path().join("store");
+        let store = PasswordStore::from_env(Some(root.clone()), "unused".into()).unwrap();
+        let mut key_bytes = [42u8; 32];
+        let key = SecureArray::from_slice_mut(&mut key_bytes).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), "").unwrap();
+
+        for path in ["../outside", "a/../../outside", outside.to_str().unwrap()] {
+            let file = Path::new(path).join("file");
+            assert!(store.resolve(path).is_err(), "{path}");
+            assert!(store.list_items(path).await.is_err(), "{path}");
+            assert!(store.open_file(&file).await.is_err(), "{path}");
+            assert!(store.stat_file(&file).await.is_err(), "{path}");
+            assert!(store.make_dir(&file).await.is_err(), "{path}");
+            assert!(store.remove_dir(path).await.is_err(), "{path}");
+            assert!(store.delete_password(&file).await.is_err(), "{path}");
+            assert!(store.read_password(&file, false).await.is_err(), "{path}");
+            assert!(store
+                .write_password_with_key(&file, vec![], &key)
+                .await
+                .is_err());
+            assert!(store
+                .gpg_forget_cached_password(HashSet::from([path]))
+                .await
+                .is_err());
+        }
+
+        assert!(outside.join("file").is_file());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!root.exists(), "nothing was created");
+        assert!(store.resolve("").is_err());
+        assert_eq!(store.resolve("a/b").unwrap(), root.join("a/b"));
     }
 }

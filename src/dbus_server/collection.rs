@@ -14,7 +14,7 @@ use crate::{
     auth_gate::AuthGate,
     dbus_server::secret_transfer::Secret,
     error::{Error, Result},
-    secret_store::SecretStore,
+    secret_store::{CollectionId, SecretId, SecretStore},
 };
 
 use super::{
@@ -30,7 +30,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub struct Collection<'a> {
     pub store: Box<dyn SecretStore<'a> + Send + Sync>,
-    pub id: Arc<String>,
+    pub id: CollectionId,
     pub auth_gate: AuthGate,
     pub notify_on_access: bool,
     pub grants: UnlockGrants,
@@ -41,9 +41,9 @@ impl<'a> Collection<'a> {
         Target::Collection(self.id.clone())
     }
 
-    fn make_item(&self, id: String) -> Item<'a> {
+    fn make_item(&self, id: SecretId) -> Item<'a> {
         Item {
-            id: Arc::new(id),
+            id,
             collection_id: self.id.clone(),
             store: clone_box(self.store.as_ref()),
             auth_gate: self.auth_gate.clone(),
@@ -72,12 +72,12 @@ impl<'a> Collection<'a> {
     /// emit signal on collection and all aliases
     pub async fn broadcast_collection_signal<'b, 'c>(
         store: &(dyn SecretStore<'c> + Send + Sync),
-        collection_id: Arc<String>,
+        collection_id: CollectionId,
         connection: &Connection,
         name: &str,
         data_path: ObjectPath<'b>,
     ) -> Result {
-        let collection_path = collection_path(&collection_id).unwrap();
+        let collection_path = collection_path(&collection_id);
         trace!(
             "Broadcasting signal {} on {} and all aliases for {}",
             name,
@@ -157,27 +157,25 @@ impl Collection<'static> {
             access_info.as_ref(),
         )
         .await?;
-        let secrets = self.store.list_secrets(&*self.id).await?;
+        let secrets = self.store.list_secrets(&self.id).await?;
 
         // remove this collection from the object server
-        if let Some(path) = collection_path(&*self.id) {
-            try_interface(object_server.remove::<Self, _>(&path).await)?;
+        let path = collection_path(&self.id);
+        try_interface(object_server.remove::<Self, _>(&path).await)?;
 
-            // emit the collection deleted event
-            connection
-                .emit_signal(
-                    Option::<String>::None,
-                    "/org/freedesktop/secrets",
-                    "org.freedesktop.Secret.Service",
-                    "CollectionDeleted",
-                    &(path,),
-                )
-                .await?;
-        }
+        // emit the collection deleted event
+        connection
+            .emit_signal(
+                Option::<String>::None,
+                "/org/freedesktop/secrets",
+                "org.freedesktop.Secret.Service",
+                "CollectionDeleted",
+                &(path,),
+            )
+            .await?;
         for secret in &secrets {
-            if let Some(path) = secret_path(&*self.id, secret) {
-                try_interface(object_server.remove::<Item, _>(path).await)?;
-            }
+            let path = secret_path(&self.id, secret);
+            try_interface(object_server.remove::<Item, _>(path).await)?;
         }
         // remove all aliases
         for alias in self
@@ -211,7 +209,7 @@ impl Collection<'static> {
             .await?;
         let paths = items
             .into_iter()
-            .filter_map(|item| secret_path(&*self.id, &item))
+            .map(|item| secret_path(&self.id, &item))
             .collect();
 
         Ok(paths)
@@ -261,10 +259,10 @@ impl Collection<'static> {
                 .store
                 .search_collection(self.id.clone(), attrs.clone())
                 .await?;
-            if let Some(secret_id) = matching_secret.into_iter().nth(0).map(Arc::new) {
+            if let Some(secret_id) = matching_secret.into_iter().next() {
                 // update the secret/label
                 self.store
-                    .set_secret(&*self.id, &*secret_id, secret_value, &secret_key)
+                    .set_secret(&self.id, &secret_id, secret_value, &secret_key)
                     .await?;
                 if let Some(label) = label {
                     self.store
@@ -272,7 +270,7 @@ impl Collection<'static> {
                         .await?;
                 }
 
-                let path = secret_path(&*self.id, &*secret_id).unwrap();
+                let path = secret_path(&self.id, &secret_id);
 
                 // fire signal
                 self.broadcast_self_signal(connection, "ItemChanged", path.clone())
@@ -291,7 +289,7 @@ impl Collection<'static> {
                 .await?
         };
 
-        let path = secret_path(&*self.id, &secret_id).unwrap();
+        let path = secret_path(&self.id, &secret_id);
         let item = self.make_item(secret_id);
 
         // add to all aliases too
@@ -300,7 +298,7 @@ impl Collection<'static> {
             .list_aliases_for_collection(self.id.clone())
             .await?
         {
-            if let Some(path) = secret_alias_path(&alias, &*item.id) {
+            if let Some(path) = secret_alias_path(&alias, &item.id) {
                 object_server.at(&path, item.clone()).await?;
             }
         }
@@ -319,11 +317,11 @@ impl Collection<'static> {
     async fn items(&'_ self) -> fdo::Result<Vec<ObjectPath<'_>>> {
         Ok(self
             .store
-            .list_secrets(&*self.id)
+            .list_secrets(&self.id)
             .await?
             .into_iter()
             // get the full path of the secret
-            .filter_map(|id| secret_path(&*self.id, &id))
+            .map(|id| secret_path(&self.id, &id))
             .collect())
     }
 
