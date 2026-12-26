@@ -3,10 +3,11 @@
 //!
 //! This file holds a single test because it changes process-wide environment variables.
 
+mod common;
+
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use pass_secret_service::{
@@ -19,29 +20,17 @@ struct TestRoot(PathBuf);
 
 impl Drop for TestRoot {
     fn drop(&mut self) {
-        let _ = Command::new("gpgconf")
-            .args(["--kill", "gpg-agent"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = std::fs::remove_dir_all(&self.0);
+        common::remove_gpg_root(&self.0);
     }
-}
-
-fn find_on_path(tool: &str) -> PathBuf {
-    let paths = std::env::var_os("PATH").expect("PATH is set");
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(tool))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("{tool} is required"))
 }
 
 /// Write a `gpg` to `bin_dir` that logs its argv and environment, then runs the real one.
 fn write_recording_gpg(bin_dir: &Path, log: &Path) {
+    let real_gpg = common::find_on_path("gpg").expect("gpg is required");
     let script = format!(
         "#!/bin/sh\n{{ echo INVOCATION; printf '%s\\n' \"$@\"; env; }} >> '{}'\nexec '{}' \"$@\"\n",
         log.display(),
-        find_on_path("gpg").display(),
+        real_gpg.display(),
     );
     std::fs::create_dir(bin_dir).unwrap();
     let gpg = bin_dir.join("gpg");
@@ -53,9 +42,7 @@ fn write_recording_gpg(bin_dir: &Path, log: &Path) {
 async fn passphrases_never_reach_gpg_argv_or_environment() {
     let root =
         TestRoot(std::env::temp_dir().join(format!("alohomora-gpg-test-{}", std::process::id())));
-    let gpg_home = root.0.join("gnupg");
-    std::fs::create_dir_all(&gpg_home).unwrap();
-    std::fs::set_permissions(&gpg_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    common::create_gpg_home(&root.0);
 
     let log = root.0.join("gpg.log");
     let bin_dir = root.0.join("bin");
@@ -63,7 +50,6 @@ async fn passphrases_never_reach_gpg_argv_or_environment() {
     let old_path = std::env::var_os("PATH").unwrap();
     let paths = std::iter::once(bin_dir).chain(std::env::split_paths(&old_path));
     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-    std::env::set_var("GNUPGHOME", &gpg_home);
 
     let local_key = generate_random_secret_key().unwrap();
     let secret_key = generate_random_secret_key().unwrap();
