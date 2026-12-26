@@ -13,7 +13,7 @@ use crate::{
     auth_gate::AuthGate,
     cli::{CliSubcommand, LastAccessorSubcommand},
     dbus_server::{service::DEFAULT_COLLECTION_NAME, SecretAccessor},
-    error::Result,
+    error::{Error, Result},
 };
 
 pub mod auth_gate;
@@ -29,6 +29,7 @@ pub mod pass;
 pub mod process_cmdline;
 pub mod process_tree;
 pub mod secret_store;
+pub mod store_location;
 pub mod sudo_auth;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -36,6 +37,46 @@ pub(crate) mod test_support;
 // Constants from the spec
 const WELL_KNOWN_NAME: &'static str = "org.freedesktop.secrets";
 const BASE_PATH: &'static str = "/org/freedesktop/secrets";
+
+/// Prepare the store and serve it on the session bus, for as long as the
+/// returned connection is kept.
+async fn serve_secret_service(
+    pass: &'static PasswordStore,
+    auth_gate: AuthGate,
+    forget_password_on_lock: bool,
+    notify_on_access: bool,
+) -> Result<Connection> {
+    let directory = pass.directory.clone();
+    let migrate_from = store_location::migration_source();
+    tokio::task::spawn_blocking(move || {
+        store_location::prepare(&directory, migrate_from.as_deref())
+    })
+    .await
+    .map_err(std::io::Error::from)??;
+
+    let connection = Connection::session().await?;
+
+    info!(
+        "D-Bus session connection established. Unique name: {}",
+        connection.unique_name().map(|s| s.as_str()).unwrap_or("?")
+    );
+
+    let service = Service::init(
+        connection.clone(),
+        pass,
+        auth_gate,
+        forget_password_on_lock,
+        notify_on_access,
+    )
+    .await?;
+
+    connection.object_server().at(BASE_PATH, service).await?;
+
+    connection.request_name(WELL_KNOWN_NAME).await?;
+
+    info!("Acquired well-known name: `{}`", WELL_KNOWN_NAME);
+    Ok(connection)
+}
 
 pub async fn run(args: CliArgs) -> Result {
     match args.subcommand {
@@ -61,27 +102,26 @@ pub async fn run(args: CliArgs) -> Result {
                 std::path::Path::new(sudo_auth::SOCKET_PATH),
             )?;
 
-            let connection = Connection::session().await?;
-
-            info!(
-                "D-Bus session connection established. Unique name: {}",
-                connection.unique_name().map(|s| s.as_str()).unwrap_or("?")
-            );
-
-            let service = Service::init(
-                connection.clone(),
+            let _connection = match serve_secret_service(
                 pass,
                 auth_gate,
                 args.forget_password_on_lock,
                 args.notify_on_access,
             )
-            .await?;
-
-            connection.object_server().at(BASE_PATH, service).await?;
-
-            connection.request_name(WELL_KNOWN_NAME).await?;
-
-            info!("Acquired well-known name: `{}`", WELL_KNOWN_NAME);
+            .await
+            {
+                // Exit, so that systemd retries until the session bus is there.
+                Err(err @ Error::DbusError(_)) => return Err(err),
+                // Retrying does not repair the store, but would keep interrupting sudo approval.
+                Err(err) => {
+                    error!(
+                        "The secret store is unavailable; only sudo approval is running. \
+                     Fix the problem and restart the service. {err}"
+                    );
+                    None
+                }
+                Ok(connection) => Some(connection),
+            };
 
             loop {
                 std::future::pending::<()>().await;

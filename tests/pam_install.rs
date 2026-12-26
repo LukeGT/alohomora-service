@@ -129,6 +129,16 @@ fn check_fails_on_links_writable_files_and_writable_parents() {
     )
     .unwrap();
     assert!(failures(&check(&prefix)).contains("does not run"));
+
+    fs::write(
+        &unit,
+        text.replace(
+            "PASSWORD_STORE_DIR=/var/lib/alohomora-service",
+            "PASSWORD_STORE_DIR=/home/u",
+        ),
+    )
+    .unwrap();
+    assert!(failures(&check(&prefix)).contains("keeps the secret store in a user-writable home"));
 }
 
 #[test]

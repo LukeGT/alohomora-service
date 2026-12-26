@@ -53,6 +53,7 @@ Root runs these files, so a user-writable copy would be root without a tap. Henc
 - `./pam/check.sh` (no root needed) fails if any file, or any directory above one, is a symlink, not root-owned, or group/world-writable. Run it after any host change.
 - The approval never crosses the session bus. The user owns that bus's daemon and socket and could answer `org.freedesktop.secrets` themselves, so the helper talks to `/run/alohomora/sudo-auth.sock`, in a 0700 root directory.
 - The service's `GNUPGHOME` and `HOME` are under `/var/lib/alohomora-service`: root's `gpg` obeys `gpg.conf`, which can name a program to run.
+- The secret store is under `/var/lib/alohomora-service` too, so the user cannot redirect root's reads and writes; see [`systemd/README.md`](../systemd/README.md#secret-store-location).
 - The helper fixes `PATH`, ignores `BASH_ENV`, and drops to the user before writing to a caller-chosen stderr.
 
 ## Password fallback

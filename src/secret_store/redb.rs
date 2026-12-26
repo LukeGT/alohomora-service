@@ -33,7 +33,8 @@ const ALIASES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("aliases
 const ALIASES_TABLE_REVERSE: MultimapTableDefinition<&str, &str> =
     MultimapTableDefinition::new("aliases_reverse");
 
-const ATTRIBUTES_DB: &'static str = "attributes.redb";
+pub(crate) const ATTRIBUTES_DB: &'static str = "attributes.redb";
+pub(crate) const COLLECTIONS_DB: &'static str = "collections.redb";
 
 type RedbResult<T> = std::result::Result<T, redb::Error>;
 
@@ -147,7 +148,7 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
     async fn new(pass: &'a PasswordStore) -> Result<Self> {
         let collections = Self::get_current_collections(pass).await?;
 
-        let db = open_db(&pass, &format!("{PASS_SUBDIR}/collections.redb")).await?;
+        let db = open_db(&pass, &format!("{PASS_SUBDIR}/{COLLECTIONS_DB}")).await?;
 
         let store = Self {
             pass,

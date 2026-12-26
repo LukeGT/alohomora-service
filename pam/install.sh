@@ -100,6 +100,12 @@ if [[ "${SERVICE_ONLY}" -eq 0 ]]; then
 fi
 
 if [[ -z "${PREFIX}" ]]; then
+    # The service creates or migrates the store as it starts, and stays up for sudo if it cannot.
+    STORE=/var/lib/alohomora-service/password-store/secret-service
+    if systemctl is-active --quiet alohomora-service; then
+        for _ in {1..30}; do [[ ! -d "${STORE}" ]] || break; sleep 1; done
+        [[ -d "${STORE}" ]] || { echo "Error: no secret store at ${STORE}; see journalctl -u alohomora-service" >&2; exit 1; }
+    fi
     check_args=(); [[ "${SERVICE_ONLY}" -eq 0 ]] || check_args=(--service-only)
     "${SCRIPT_DIR}/check.sh" "${check_args[@]+"${check_args[@]}"}"
 fi
