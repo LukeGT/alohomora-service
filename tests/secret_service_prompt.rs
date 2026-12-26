@@ -51,25 +51,9 @@ static DEVICE: OnceCell<common::RegisteredDevice> = OnceCell::const_new();
 /// Run the harness-based tests one at a time.
 static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
 
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
-}
-
 extern "C" fn cleanup_root() {
     if let Some(Ok(root)) = ROOT.get() {
-        let _ = StdCommand::new("gpgconf")
-            .args(["--kill", "gpg-agent"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        // the exiting gpg-agent may still be deleting its sockets: retry
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(root).is_ok() || !root.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        common::remove_gpg_root(root);
     }
 }
 
@@ -77,17 +61,16 @@ extern "C" fn cleanup_root() {
 /// it; `Err` names the missing tool.
 fn root() -> Result<&'static Path, String> {
     ROOT.get_or_init(|| {
-        if let Some(tool) = REQUIRED_TOOLS.iter().find(|t| !on_path(t)) {
+        if let Some(tool) = REQUIRED_TOOLS
+            .iter()
+            .find(|t| common::find_on_path(t).is_none())
+        {
             return Err(format!("`{tool}` is not installed"));
         }
         let root = std::env::temp_dir().join(format!("alhm-prompt-{}", nanoid::nanoid!(8)));
-        let gnupg = root.join("gnupg");
         std::fs::create_dir_all(root.join("keys")).unwrap();
-        std::fs::create_dir_all(&gnupg).unwrap();
-        std::fs::set_permissions(&gnupg, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        common::create_gpg_home(&root);
         std::env::set_var("ALOHOMORA_KEY_DIR", root.join("keys"));
-        std::env::set_var("GNUPGHOME", &gnupg);
         std::env::set_var("HOME", &root);
         // never reach a real push service, even by accident
         std::env::set_var("ALOHOMORA_NOTIFICATION_URL", "http://127.0.0.1:9/");
@@ -113,6 +96,7 @@ fn test_config(timeout_secs: u64) -> AppConfig {
         internal_port: 19969,
         web_service_url: "http://127.0.0.1:9".into(),
         use_relay: false,
+        bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
         authorization_timeout: Duration::from_secs(timeout_secs),
     }
 }

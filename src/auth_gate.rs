@@ -879,6 +879,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 
@@ -950,6 +951,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
         AuthGate::new(&config, local_key)
@@ -1097,6 +1099,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
         let auth_gate = AuthGate::new(&config, local_key.clone());
@@ -1136,6 +1139,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: Duration::from_secs(3600),
         };
         let auth_gate = AuthGate::new(&config, local_key);

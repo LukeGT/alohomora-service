@@ -54,7 +54,7 @@ pub async fn run(args: CliArgs) -> Result {
                 args.password_store_dir.map(|d| d.into()),
                 symmetric_gpg_passphrase,
             )?));
-            let _http_server = http_server::spawn(config, auth_gate.clone()).await?;
+            let (_http_server, _addr) = http_server::spawn(config, auth_gate.clone()).await?;
             // Before the session bus: sudo approval must not depend on it.
             let _sudo_auth = sudo_auth::spawn(
                 auth_gate.clone(),
