@@ -1,6 +1,8 @@
-use pass_secret_service::{auth_gate::AuthGate, config, http_server, key_store};
+use pass_secret_service::{config, http_server, key_store};
 use std::io::{self, Write};
 use std::process::ExitCode;
+
+use pass_secret_service::key_rotation::{self, service::ServiceUnit, Outcome, Rotation};
 
 #[derive(argh::FromArgs)]
 /// Setup tool for alohomora-service
@@ -8,6 +10,14 @@ struct SetupArgs {
     /// clear existing setup state and secret store files
     #[argh(switch, long = "clear")]
     clear: bool,
+
+    /// replace the encryption keys and re-encrypt everything with new ones; stop alohomora-service first
+    #[argh(switch, long = "rotate-keys")]
+    rotate_keys: bool,
+
+    /// with --rotate-keys: only check that everything can be decrypted, and list it
+    #[argh(switch, long = "dry-run")]
+    dry_run: bool,
 
     /// friendly name for this Alohomora service
     #[argh(option, long = "name")]
@@ -30,11 +40,56 @@ fn confirm_clear() -> bool {
     false
 }
 
+async fn rotate_keys(dry_run: bool) -> pass_secret_service::error::Result {
+    let invalid = |message: &str| pass_secret_service::error::Error::InvalidRequest(message.into());
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(invalid("--rotate-keys must be run as root"));
+    }
+    let unit = ServiceUnit::query().await?;
+    unit.require_same_settings(|name| std::env::var(name).ok())?;
+
+    let config = config::AppConfig::from_env()?;
+    let approve = |local_key| async move {
+        println!("Please approve the request on an existing device to unlock the master key...");
+        http_server::request_secret_key_once(&config, &local_key).await
+    };
+    let rotation = Rotation {
+        key_dir: key_store::get_key_dir(),
+        checkpoint: &|_| {},
+    };
+    if dry_run {
+        let files = rotation.check(approve).await?;
+        println!("All {} files can be decrypted and rotated:", files.len());
+        for file in files {
+            println!("  {}", file.display());
+        }
+        return Ok(());
+    }
+
+    unit.require_stopped()?;
+    match rotation.rotate(approve).await? {
+        Outcome::Rotated(files) => println!("Rotated the keys of {} files.", files.len()),
+        Outcome::Erased => {
+            println!("The previous rotation was complete; erased the old copies it left.")
+        }
+    }
+    println!(
+        "Now start alohomora-service.\n\n{}",
+        key_rotation::StaleCopies
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: SetupArgs = argh::from_env();
+
+    if (args.dry_run && !args.rotate_keys) || (args.clear && args.rotate_keys) {
+        eprintln!("--dry-run needs --rotate-keys, which cannot be combined with --clear.");
+        return ExitCode::FAILURE;
+    }
 
     if args.clear {
         if !confirm_clear() {
@@ -53,6 +108,25 @@ async fn main() -> ExitCode {
             }
         }
     }
+
+    if args.rotate_keys {
+        return match rotate_keys(args.dry_run).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Key rotation: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // Held until setup ends, so that the keys are not rotated during a pairing.
+    let _keys_in_use = match key_rotation::use_keys(&key_store::get_key_dir()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let config = match config::AppConfig::from_env() {
         Ok(c) => c,
@@ -89,29 +163,10 @@ async fn main() -> ExitCode {
         }
     } else {
         println!("Existing paired device(s) found. Please approve the authentication request on an existing device to unlock the secret key for pairing...");
-        let auth_gate = AuthGate::new(&config, local_key.clone());
-        let temp_http_server = if !config.use_relay {
-            match http_server::spawn(config.clone(), auth_gate.clone()).await {
-                Ok((handle, _addr)) => Some(handle),
-                Err(e) => {
-                    eprintln!("Error starting authentication server: {}", e);
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            None
-        };
-
-        let secret_key_res = auth_gate.request_secret_key(None, &[]).await;
-        if let Some(handle) = temp_http_server {
-            handle.abort();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-
-        match secret_key_res {
+        match http_server::request_secret_key_once(&config, &local_key).await {
             Ok(k) => k,
-            Err(_) => {
-                eprintln!("Failed to authenticate with existing device. Aborting setup so existing secret key is not lost.");
+            Err(e) => {
+                eprintln!("Failed to authenticate with existing device ({e}). Aborting setup so existing secret key is not lost.");
                 return ExitCode::FAILURE;
             }
         }
@@ -196,4 +251,19 @@ async fn main() -> ExitCode {
     let _ = rx.await;
     println!("Registration successful! Setup completed successfully.");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argh::FromArgs;
+
+    #[test]
+    fn rotation_flags_are_off_unless_given() {
+        let parse = |args: &[&str]| SetupArgs::from_args(&["alohomora-setup"], args).unwrap();
+        let none = parse(&[]);
+        assert!(!none.rotate_keys && !none.dry_run);
+        let dry_run = parse(&["--rotate-keys", "--dry-run"]);
+        assert!(dry_run.rotate_keys && dry_run.dry_run);
+    }
 }

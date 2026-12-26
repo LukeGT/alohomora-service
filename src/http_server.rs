@@ -183,6 +183,27 @@ pub async fn spawn(config: AppConfig, auth_gate: AuthGate) -> Result<(JoinHandle
     Ok((handle, addr))
 }
 
+/// Get the master key from outside the daemon, by asking a registered device to approve.
+pub async fn request_secret_key_once(
+    config: &AppConfig,
+    local_key: &key_store::SecureKey,
+) -> Result<key_store::SecureKey> {
+    let auth_gate = AuthGate::new(config, local_key.clone());
+    // With the relay, the gate collects the response itself.
+    let server = if config.use_relay {
+        None
+    } else {
+        Some(spawn(config.clone(), auth_gate.clone()).await?.0)
+    };
+
+    let secret_key = auth_gate.request_secret_key(None, &[]).await;
+    if let Some(server) = server {
+        server.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    secret_key
+}
+
 pub fn router(auth_gate: AuthGate) -> Router {
     Router::new()
         .route("/alohomora/authenticate", post(authenticate))

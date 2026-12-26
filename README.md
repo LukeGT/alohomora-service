@@ -33,7 +33,7 @@ The repository builds these programs:
 | Binary | Purpose |
 | --- | --- |
 | `pass-secret-service` | The daemon. It still has the upstream name. |
-| `alohomora-setup` | Pairs a phone or other device. |
+| `alohomora-setup` | Pairs a phone or other device, and [rotates the keys](#rotating-the-keys). |
 | `alohomora-local-device` | Registers a password-protected local device for emergencies. |
 | `alohomora-unlock` | Approves a waiting request with that local device. |
 | `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
@@ -232,6 +232,68 @@ device-keys/local/<device uuid>/private_key.enc.json           # used by alohomo
 
 - Treat the password like a root credential. Anyone who can read the key directory and knows the password can approve requests, and a weak password can be guessed offline.
 - Approvals from a local device are logged with the device, the requesting user and the process. No secrets are logged.
+
+## Rotating the keys
+
+If the encryption keys may have been exposed, replace them with `alohomora-setup --rotate-keys`.
+It generates a new local key and master key, and encrypts these again:
+
+- every secret in the store
+- each device's registration and its copy of the master key
+- `local_key.bin`
+
+Devices stay paired, because their own keys do not change.
+Unused pairing codes stop working.
+
+### Before you start
+
+- **Open a root shell and keep it open until you have finished.** While the service is stopped, `sudo` cannot ask your phone, and only works with a password on a terminal.
+- **Have a paired phone at hand.** It must approve each run, including a dry run. With the relay, `alohomora-unlock` cannot approve this.
+- **Use the same settings as the service.** The command compares `ALOHOMORA_KEY_DIR`, `PASSWORD_STORE_DIR`, `PASSWORD_STORE_GPG_OPTS`, `GNUPGHOME` and `HOME` with the systemd unit. If one differs, it stops and prints the right value.
+
+### Steps
+
+Run these in the root shell.
+The values are those of the supplied unit.
+
+```sh
+export HOME=/var/lib/alohomora-service GNUPGHOME=/var/lib/alohomora-service/gnupg
+export PASSWORD_STORE_DIR=/home/ubuntu/.password-store ALOHOMORA_AUTH_TIMEOUT_SECS=300
+
+# 1. Check that everything can be decrypted. This changes nothing. With the relay, the service can keep running.
+/usr/local/lib/alohomora/alohomora-setup --rotate-keys --dry-run
+
+# 2. Stop the service, and back up the keys and the store together: neither is of use without the other.
+systemctl stop alohomora-service
+(umask 077; tar -cpf /root/alohomora-before-rotation.tar /var/lib/alohomora-service "$PASSWORD_STORE_DIR/secret-service")
+
+# 3. Rotate, then start the service again.
+/usr/local/lib/alohomora/alohomora-setup --rotate-keys
+systemctl start alohomora-service
+```
+
+Then, in another terminal, check that `sudo` and reading a secret both work.
+
+### Afterwards
+
+Anyone with the old keys can still read copies made before the rotation.
+Once everything works, destroy those copies, including the backup from step 2.
+The command prints a list of places to look.
+Never restore only the key directory or only the store from an old copy, because the other half would no longer match.
+
+The old keys could also have been used to read the secrets themselves, so consider changing the most sensitive ones where they are used.
+
+### If it is interrupted
+
+Run the same command again. Nothing is lost at any point:
+
+| Interrupted | State | Running it again |
+| --- | --- | --- |
+| while the new copies are written and checked | The old keys are in use, and the service can start. | starts from the beginning |
+| while files are being exchanged | The service refuses to start, because old and new files are mixed. Stop it first, so that systemd stops retrying. | completes the exchange, without an approval |
+| while old copies are erased | The new keys are in use, and the service can start. | erases the rest, without an approval |
+
+Old files are overwritten before they are removed, but an SSD or a copy-on-write filesystem may keep their data.
 
 ## Fork and credits
 
