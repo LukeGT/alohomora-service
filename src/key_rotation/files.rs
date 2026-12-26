@@ -122,13 +122,7 @@ pub fn replace(
     let (dir, name) = open_parent(root, relative)?;
     let target = entry(&dir, name);
     let temp = entry(&dir, TEMP_NAME);
-    found(fs::remove_file(&temp))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    file.write_all(contents)?;
+    let file = create_temp(&temp, contents)?;
     let created = file.metadata()?;
     if (created.uid(), created.gid()) != (attributes.uid, attributes.gid) {
         fchown(&file, Some(attributes.uid), Some(attributes.gid))?;
@@ -142,6 +136,25 @@ pub fn replace(
     fs::rename(&temp, &target)?;
     dir.sync_all()?;
     replaced.map_or(Ok(()), |file| overwrite(&file))
+}
+
+/// A new private file at `path`, instead of what an interrupted run left there. Not synced yet.
+fn create_temp(path: &Path, contents: &[u8]) -> io::Result<File> {
+    found(fs::remove_file(path))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents)?;
+    Ok(file)
+}
+
+/// Create or replace a file in a directory only root can enter. The directory still needs `sync_dir`.
+pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let temp = path.with_file_name(TEMP_NAME);
+    create_temp(&temp, contents)?.sync_all()?;
+    fs::rename(temp, path)
 }
 
 /// Make an earlier `replace` durable that may have been interrupted before it was.

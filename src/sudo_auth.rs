@@ -37,7 +37,7 @@ pub const APPROVED: &[u8] = b"APPROVED\n";
 /// command being run under sudo rather than this helper.
 const CALLER_NAME: &str = "sudo-auth";
 
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 

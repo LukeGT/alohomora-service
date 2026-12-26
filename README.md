@@ -43,7 +43,7 @@ The repository builds these programs:
 - **The phone approves requests; it does not protect secrets from someone who controls the host.** Do not rely on Alohomora against an attacker with root access.
 - **The relay can read request details.** An approval request names the requesting process, its command line and the secrets it asks for. These are not end-to-end encrypted.
 - **The app and the relay are not published yet.** Until they are, the only approver you can set up from public code is the [local device](#local-device-for-emergencies).
-- **The systemd unit assumes user `ubuntu` with uid 1000.** Edit `DBUS_SESSION_BUS_ADDRESS` and `PASSWORD_STORE_DIR` in [`systemd/alohomora-service.service`](systemd/alohomora-service.service) for any other user before installing it. One daemon serves one user.
+- **The systemd unit assumes user `ubuntu` with uid 1000.** Edit `DBUS_SESSION_BUS_ADDRESS` in [`systemd/alohomora-service.service`](systemd/alohomora-service.service) for any other user before installing it. One daemon serves one user.
 - **The `sudo` integration assumes Debian or Ubuntu, and user `ubuntu`.** The PAM file includes Debian's `common-auth` files, and the sudoers file names `ubuntu`. See the warning below.
 - **The daemon runs as root**, on a system with systemd. It is not a normal per-user session service.
 - `secret-tool clear` does not work.
@@ -128,7 +128,9 @@ A paired phone keeps the domain and port it was paired with, so pair it again af
 
 An invalid port, bind address or timeout stops the daemon from starting.
 
-The daemon also reads `PASSWORD_STORE_DIR` (default `$HOME/.password-store`), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
+The daemon also reads `PASSWORD_STORE_DIR` (default `password-store` in `ALOHOMORA_KEY_DIR`; see [Secret store location](systemd/README.md#secret-store-location)), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
+
+If the daemon logs `The secret store is unavailable`, see [Repairing a refused store](systemd/README.md#repairing-a-refused-store).
 
 ### Listening address
 
@@ -245,55 +247,105 @@ It generates a new local key and master key, and encrypts these again:
 Devices stay paired, because their own keys do not change.
 Unused pairing codes stop working.
 
+> [!WARNING]
+> If a step fails, never try to repair it with `alohomora-setup` without `--rotate-keys`.
+> It can overwrite a key that could still have been recovered.
+
 ### Before you start
 
-- **Open a root shell and keep it open until you have finished.** While the service is stopped, `sudo` cannot ask your phone, and only works with a password on a terminal.
-- **Have a paired phone at hand.** It must approve each run, including a dry run. With the relay, `alohomora-unlock` cannot approve this.
-- **Use the same settings as the service.** The command compares `ALOHOMORA_KEY_DIR`, `PASSWORD_STORE_DIR`, `PASSWORD_STORE_GPG_OPTS`, `GNUPGHOME` and `HOME` with the systemd unit. If one differs, it stops and prints the right value.
+1. **Deploy this version of the service first**, and let any upgrade finish. On a host with the `/opt/alohomora-upgrade` scripts, `upgrade.sh status` must say `idle`. The command refuses to run during an upgrade.
+2. **Test the password fallback.** Run `sudo -k; sudo true` in a terminal, press Enter, and type your Linux password. While the service is stopped, this is the only way `sudo` works.
+3. **Open two root shells** and keep both open until you have finished.
+4. **Have a paired phone at hand.** It must approve each run, including a dry run. With the relay, `alohomora-unlock` cannot approve this.
+5. **Close Chrome, and anything else that uses secrets or `sudo`**, such as scripts and agents.
 
 ### Steps
 
-Run these in the root shell.
-The values are those of the supplied unit.
+Run these in one of the root shells.
 
-```sh
-export HOME=/var/lib/alohomora-service GNUPGHOME=/var/lib/alohomora-service/gnupg
-export PASSWORD_STORE_DIR=/home/ubuntu/.password-store ALOHOMORA_AUTH_TIMEOUT_SECS=300
+1. Use the same settings as the service. This takes them from its unit, and works if no value contains a space:
 
-# 1. Check that everything can be decrypted. This changes nothing. With the relay, the service can keep running.
-/usr/local/lib/alohomora/alohomora-setup --rotate-keys --dry-run
+   ```sh
+   export $(systemctl show --property=Environment --value alohomora-service)
+   ```
 
-# 2. Stop the service, and back up the keys and the store together: neither is of use without the other.
-systemctl stop alohomora-service
-(umask 077; tar -cpf /root/alohomora-before-rotation.tar /var/lib/alohomora-service "$PASSWORD_STORE_DIR/secret-service")
+   The command compares the ones that matter with the unit. If one differs, it stops and prints the right value.
 
-# 3. Rotate, then start the service again.
-/usr/local/lib/alohomora/alohomora-setup --rotate-keys
-systemctl start alohomora-service
-```
+2. Check that everything can be decrypted. This changes nothing, and with the relay the service can keep running:
 
-Then, in another terminal, check that `sudo` and reading a secret both work.
+   ```sh
+   /usr/local/lib/alohomora/alohomora-setup --rotate-keys --dry-run
+   ```
+
+   If it lists files that cannot be decrypted, deal with every one of them and repeat this step. A rotation refuses to start until then.
+
+3. Rotate. Each command runs only if the one before it succeeded:
+
+   ```sh
+   systemctl stop alohomora-service &&
+   /usr/local/lib/alohomora/alohomora-setup --rotate-keys --backup /root/alohomora-before-rotation.tar &&
+   systemctl start alohomora-service
+   ```
+
+   The command makes sure that the service has stopped. It then copies the key directory and the store together into the backup, compares that with the originals, and only then rotates.
+
+   If it says that nothing was changed, you can start the service again and carry on with the old keys.
+   If it says that the rotation is not complete, solve the problem it names and run the same three commands again.
+
+4. In another terminal, check all of these: `sudo` with the phone, `secret-tool lookup` for a secret you know, Chrome, and `sudo` approved with `alohomora-unlock` if you have a local device.
 
 ### Afterwards
 
 Anyone with the old keys can still read copies made before the rotation.
-Once everything works, destroy those copies, including the backup from step 2.
+Once all the checks pass, destroy those copies, including the backup from step 3.
 The command prints a list of places to look.
-Never restore only the key directory or only the store from an old copy, because the other half would no longer match.
 
 The old keys could also have been used to read the secrets themselves, so consider changing the most sensitive ones where they are used.
 
 ### If it is interrupted
 
-Run the same command again. Nothing is lost at any point:
+Run the same commands again. Nothing is lost at any point:
 
 | Interrupted | State | Running it again |
 | --- | --- | --- |
-| while the new copies are written and checked | The old keys are in use, and the service can start. | starts from the beginning |
-| while files are being exchanged | The service refuses to start, because old and new files are mixed. Stop it first, so that systemd stops retrying. | completes the exchange, without an approval |
+| while the new copies are written and checked | The old keys are in use, and the service can start. | starts from the beginning, and needs another file name for the backup |
+| while files are being exchanged | The service refuses to start, because old and new files are mixed. | completes the exchange, without an approval |
 | while old copies are erased | The new keys are in use, and the service can start. | erases the rest, without an approval |
 
 Old files are overwritten before they are removed, but an SSD or a copy-on-write filesystem may keep their data.
+
+### Going back to the backup
+
+The backup only works as a whole: the old keys do not open the new store, or the other way round.
+Never extract it over existing files, and never restore only the keys or only the store.
+Move everything aside first:
+
+```sh
+systemctl stop alohomora-service &&
+mv /var/lib/alohomora-service /root/alohomora-set-aside &&
+tar -xpf /root/alohomora-before-rotation.tar -C / &&
+systemctl start alohomora-service
+```
+
+If your store is not inside `/var/lib/alohomora-service`, move its `secret-service` directory aside too, before the `tar` command.
+Secrets saved since the rotation are only in what you moved aside.
+
+A rotation also adds a line to `/var/lib/alohomora-service/retired-local-keys`: the SHA-256 of the `local_key.bin` it replaced.
+Backup tools can use it to recognise a copy of the key directory that no longer fits the store.
+
+### Secrets in the old format
+
+Versions from before 21 October 2026 encrypted secrets with the local key only.
+The service cannot read such a secret, and after a rotation nothing could.
+The dry run names each one as `<collection>/<id>.gpg`.
+To see its value, run this as root with the settings from step 1. It prints the secret on the terminal:
+
+```sh
+(systemd-creds decrypt --name=local_key.bin /var/lib/alohomora-service/local_key.bin - | od -An -v -tx1 | tr -d ' \n'
+ echo; cat '<file>') | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --no-symkey-cache --decrypt
+```
+
+Then save the value again under a new name if you still need it, and move the file out of the store.
 
 ## Fork and credits
 

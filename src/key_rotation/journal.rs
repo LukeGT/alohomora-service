@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     files::{self, Attributes},
-    Step,
+    upgrade, Step,
 };
 use crate::{
     error::{Error, Result},
@@ -94,29 +94,32 @@ pub struct Journal {
     pub entries: Vec<Entry>,
 }
 
-fn in_use(key_dir: &Path, operation: libc::c_int) -> Result<Option<File>> {
-    let dir = File::open(key_dir)?;
-    if unsafe { libc::flock(dir.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
-        return Ok(Some(dir));
+/// Whether the lock was free. It is released when `file` is closed.
+pub fn try_lock(file: &File, operation: libc::c_int) -> std::io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+        return Ok(true);
     }
     let err = std::io::Error::last_os_error();
     if err.kind() == ErrorKind::WouldBlock {
-        Ok(None)
+        Ok(false)
     } else {
-        Err(err.into())
+        Err(err)
     }
 }
 
 /// Keep the keys from being rotated for as long as the returned lock is held.
 /// Fails if they are being rotated, or a rotation was interrupted half-way.
 pub fn use_keys(key_dir: &Path) -> Result<Option<File>> {
-    let lock = match in_use(key_dir, libc::LOCK_SH) {
+    let lock = match File::open(key_dir) {
         // Not set up yet, so there is nothing to rotate.
-        Err(Error::IoError(err)) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        lock => lock?.ok_or_else(|| {
-            Error::InvalidState("the keys are being rotated; try again when that is done".into())
-        })?,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        dir => dir?,
     };
+    if !try_lock(&lock, libc::LOCK_SH)? {
+        return Err(Error::InvalidState(
+            "the keys are being rotated; try again when that is done".into(),
+        ));
+    }
     match Phase::read(key_dir)? {
         Phase::Idle | Phase::Preparing => {}
         Phase::Switching => {
@@ -137,11 +140,14 @@ pub fn use_keys(key_dir: &Path) -> Result<Option<File>> {
 
 /// Exclude the service, the setup tool and other rotations.
 pub fn lock_for_rotation(key_dir: &Path) -> Result<File> {
-    in_use(key_dir, libc::LOCK_EX)?.ok_or_else(|| {
-        Error::InvalidState(
+    let lock = File::open(key_dir)?;
+    if try_lock(&lock, libc::LOCK_EX)? {
+        Ok(lock)
+    } else {
+        Err(Error::InvalidState(
             "the keys are in use by alohomora-service or alohomora-setup; stop it first".into(),
-        )
-    })
+        ))
+    }
 }
 
 /// The new and old copies while they are being written.
@@ -199,6 +205,12 @@ pub fn switch(key_dir: &Path, checkpoint: &(dyn Fn(Step) + Sync)) -> Result<Jour
         Area::Store => journal.store_dir.as_path(),
     };
 
+    // Before anything is replaced: from here on, older backups no longer fit.
+    for entry in &journal.entries {
+        if entry.area == Area::Keys && entry.path == Path::new(LOCAL_KEY_FILE) {
+            upgrade::retire_local_key(key_dir, &entry.old_sha256)?;
+        }
+    }
     for entry in &journal.entries {
         checkpoint(Step::Switch);
         switch_entry(&dir, root(entry.area), entry, checkpoint)

@@ -31,11 +31,19 @@ use crate::{
 use files::Attributes;
 use journal::{Area, Entry, Journal, Phase, Preparation};
 
+mod backup;
 mod files;
 mod journal;
 pub mod service;
+pub mod upgrade;
 
 pub use journal::use_keys;
+
+/// Written by versions from before the master key also encrypted secrets.
+const SINGLE_LAYER: &str = "\
+old single-layer format, encrypted with the local key only. The service cannot read it either, and \
+rotating would lose it for good. Recover its value or discard it first; see \"Secrets in the old \
+format\" in the README";
 
 type Plaintext = Zeroizing<Vec<u8>>;
 
@@ -58,6 +66,8 @@ pub enum Step {
 /// A rotation of the keys in one key directory.
 pub struct Rotation<'a> {
     pub key_dir: PathBuf,
+    /// See [`upgrade::UPGRADE_DIR`].
+    pub upgrade_dir: PathBuf,
     /// Called at each step.
     pub checkpoint: &'a (dyn Fn(Step) + Sync),
 }
@@ -156,9 +166,13 @@ impl Keys {
                 key_store::decrypt_aes256_gcm(&self.local, encrypted)?
                     .unlock_slice(|plaintext| Zeroizing::new(plaintext.to_vec()))
             }
-            Content::Secret => {
-                Zeroizing::new(self.store.decrypt_with_key(encrypted, &self.master).await?)
-            }
+            Content::Secret => match self.store.decrypt_with_key(encrypted, &self.master).await {
+                Ok(value) => Zeroizing::new(value),
+                Err(_) if self.store.has_single_layer(encrypted).await => {
+                    return Err(Error::InvalidState(SINGLE_LAYER.into()))
+                }
+                Err(err) => return Err(err),
+            },
         };
         match self.held_key(content) {
             Some(key) if key != plaintext => Err(Error::InvalidState(
@@ -182,18 +196,20 @@ impl Keys {
 
 impl Rotation<'_> {
     /// Rotate the keys, or complete a rotation that was interrupted. `approve`
-    /// gets the master key from a registered device, given the local key; it is
-    /// not called if the interrupted rotation needs no keys.
-    pub async fn rotate<F, Fut>(&self, approve: F) -> Result<Outcome>
+    /// gets the master key from a registered device, given the local key. The
+    /// old keys and store are first copied to the new file `backup`. Neither
+    /// happens if the interrupted rotation only has to be completed.
+    pub async fn rotate<F, Fut>(&self, backup: &Path, approve: F) -> Result<Outcome>
     where
         F: FnOnce(SecureKey) -> Fut,
         Fut: Future<Output = Result<SecureKey>>,
     {
+        let _no_upgrade = upgrade::exclude(&self.upgrade_dir)?;
         let _lock = journal::lock_for_rotation(&self.key_dir)?;
         match Phase::read(&self.key_dir)? {
             Phase::Switching => return self.complete(),
             Phase::Erasing => {
-                journal::erase_old_copies(&self.key_dir)?;
+                journal::erase_old_copies(&self.key_dir).map_err(incomplete)?;
                 return Ok(Outcome::Erased);
             }
             Phase::Preparing => journal::discard_preparation(&self.key_dir)?,
@@ -201,7 +217,16 @@ impl Rotation<'_> {
         }
 
         let (old, live) = self.unlock(approve).await?;
+        backup::create(
+            backup,
+            &self.key_dir,
+            &old.store.directory.join(PASS_SUBDIR),
+        )?;
         if let Err(err) = self.prepare(&old, &live).await {
+            // The commit itself may be what failed, after it took effect.
+            if Phase::read(&self.key_dir)? == Phase::Switching {
+                return Err(incomplete(err));
+            }
             // Still on the old keys. If this fails too, the next run does it.
             journal::discard_preparation(&self.key_dir)?;
             return Err(err);
@@ -216,6 +241,7 @@ impl Rotation<'_> {
         F: FnOnce(SecureKey) -> Fut,
         Fut: Future<Output = Result<SecureKey>>,
     {
+        let _no_upgrade = upgrade::exclude(&self.upgrade_dir)?;
         let _lock = use_keys(&self.key_dir)?;
         let (_, live) = self.unlock(approve).await?;
         Ok(live.into_iter().map(|file| file.full_path).collect())
@@ -319,8 +345,7 @@ impl Rotation<'_> {
 
             (self.checkpoint)(Step::Verify);
             let written = fs::read(&copy)?;
-            let decrypted = new.decrypt(file.content, &copy, &written).await?;
-            if written != encrypted || decrypted != plaintext {
+            if new.decrypt(file.content, &copy, &written).await? != plaintext {
                 return Err(Error::InvalidState(format!(
                     "nothing was changed, because the new copy of {} is not correct",
                     file.full_path.display()
@@ -330,7 +355,7 @@ impl Rotation<'_> {
                 area: file.area,
                 path: file.path.clone(),
                 old_sha256: files::sha256_hex(&file.encrypted),
-                new_sha256: files::sha256_hex(&encrypted),
+                new_sha256: files::sha256_hex(&written),
                 attributes: file.attributes.clone(),
             });
         }
@@ -358,12 +383,7 @@ impl Rotation<'_> {
                 journal::erase_old_copies(&self.key_dir)?;
                 Ok(journal)
             })
-            .map_err(|err| {
-                Error::InvalidState(format!(
-                    "the rotation is not complete, but nothing is lost. Solve this problem, then \
-                     run this command again to complete it (no approval needed): {err}"
-                ))
-            })?;
+            .map_err(incomplete)?;
         Ok(Outcome::Rotated(
             journal
                 .entries
@@ -375,6 +395,15 @@ impl Rotation<'_> {
                 .collect(),
         ))
     }
+}
+
+/// Every failure after the commit is reported like this, because the service
+/// may not start and the way out is always the same.
+fn incomplete(err: Error) -> Error {
+    Error::InvalidState(format!(
+        "the rotation is not complete, but nothing is lost. Do not run any other setup command. \
+         Solve this problem, then run this command again to complete it (no approval needed): {err}"
+    ))
 }
 
 /// The entries of a directory in a fixed order; none if it does not exist.
@@ -421,11 +450,11 @@ impl fmt::Display for StaleCopies {
         f.write_str(
             "\
 Copies made before this rotation can still be decrypted with the old keys, and restoring one
-would mix old and new keys. Once approvals and secrets work, destroy these yourself if they exist:
+would mix old and new keys. Restore the backup only as the README describes. Once approvals and secrets work, destroy these yourself if they exist:
   - /var/backups/alohomora-upgrade: upgrade backups of the key directory
   - /opt/alohomora-upgrade/previous: older programs, which may expose the new keys if rolled back to
   - /root/cred-recovery, and any disk image, snapshot or copied home directory of a host migration
-  - any backup of the key directory or the store, including the one you made before this rotation
+  - the backup this command made, and any other backup of the key directory or the store
   - an older store that is no longer used, such as ~/.password-store/secret-service after a move
 ",
         )

@@ -1,5 +1,11 @@
-use pass_secret_service::{config, http_server, key_store};
+use pass_secret_service::{
+    config,
+    error::{Error, Result},
+    http_server, key_store, pass, store_location,
+};
+use std::fmt::Display;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pass_secret_service::key_rotation::{self, service::ServiceUnit, Outcome, Rotation};
@@ -19,9 +25,44 @@ struct SetupArgs {
     #[argh(switch, long = "dry-run")]
     dry_run: bool,
 
+    /// with --rotate-keys: the new file to back up the old keys and secrets to before anything changes
+    #[argh(option, long = "backup")]
+    backup: Option<PathBuf>,
+
     /// friendly name for this Alohomora service
     #[argh(option, long = "name")]
     pub name: Option<String>,
+
+    /// report whether the secret store in this older password store directory can be migrated, without changing anything
+    #[argh(option, long = "check-store-migration")]
+    check_store_migration: Option<PathBuf>,
+
+    /// check that the secret store in this password store directory is complete and has secrets, without changing anything
+    #[argh(option, long = "check-store")]
+    check_store: Option<PathBuf>,
+}
+
+impl SetupArgs {
+    fn are_consistent(&self) -> bool {
+        if self.rotate_keys {
+            self.dry_run != self.backup.is_some() && !self.clear
+        } else {
+            !self.dry_run && self.backup.is_none()
+        }
+    }
+}
+
+fn report(result: Result<impl Display>) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn confirm_clear() -> bool {
@@ -40,10 +81,12 @@ fn confirm_clear() -> bool {
     false
 }
 
-async fn rotate_keys(dry_run: bool) -> pass_secret_service::error::Result {
-    let invalid = |message: &str| pass_secret_service::error::Error::InvalidRequest(message.into());
+/// `backup` is `None` for a dry run.
+async fn rotate_keys(backup: Option<&Path>) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
-        return Err(invalid("--rotate-keys must be run as root"));
+        return Err(Error::InvalidRequest(
+            "--rotate-keys must be run as root".into(),
+        ));
     }
     let unit = ServiceUnit::query().await?;
     unit.require_same_settings(|name| std::env::var(name).ok())?;
@@ -55,19 +98,20 @@ async fn rotate_keys(dry_run: bool) -> pass_secret_service::error::Result {
     };
     let rotation = Rotation {
         key_dir: key_store::get_key_dir(),
+        upgrade_dir: key_rotation::upgrade::UPGRADE_DIR.into(),
         checkpoint: &|_| {},
     };
-    if dry_run {
+    let Some(backup) = backup else {
         let files = rotation.check(approve).await?;
         println!("All {} files can be decrypted and rotated:", files.len());
         for file in files {
             println!("  {}", file.display());
         }
         return Ok(());
-    }
+    };
 
     unit.require_stopped()?;
-    match rotation.rotate(approve).await? {
+    match rotation.rotate(backup, approve).await? {
         Outcome::Rotated(files) => println!("Rotated the keys of {} files.", files.len()),
         Outcome::Erased => {
             println!("The previous rotation was complete; erased the old copies it left.")
@@ -86,9 +130,22 @@ async fn main() -> ExitCode {
 
     let args: SetupArgs = argh::from_env();
 
-    if (args.dry_run && !args.rotate_keys) || (args.clear && args.rotate_keys) {
-        eprintln!("--dry-run needs --rotate-keys, which cannot be combined with --clear.");
+    if !args.are_consistent() {
+        eprintln!(
+            "--rotate-keys needs either --dry-run or --backup <file>, and none of these can be \
+             combined with --clear."
+        );
         return ExitCode::FAILURE;
+    }
+
+    if let Some(old_root) = args.check_store_migration {
+        return report(store_location::check_migration(
+            &pass::default_directory(),
+            &old_root,
+        ));
+    }
+    if let Some(root) = args.check_store {
+        return report(store_location::check_store(&root));
     }
 
     if args.clear {
@@ -110,7 +167,7 @@ async fn main() -> ExitCode {
     }
 
     if args.rotate_keys {
-        return match rotate_keys(args.dry_run).await {
+        return match rotate_keys(args.backup.as_deref()).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Key rotation: {e}");
@@ -154,6 +211,11 @@ async fn main() -> ExitCode {
     };
 
     let secret_key = if !has_devices {
+        // No existing secret can be decrypted with a new key, so this is the time to start empty.
+        if let Err(e) = store_location::initialize(&pass::default_directory()) {
+            eprintln!("Error creating the secret store: {e}");
+            return ExitCode::FAILURE;
+        }
         match key_store::generate_random_secret_key() {
             Ok(k) => k,
             Err(e) => {
@@ -259,11 +321,20 @@ mod tests {
     use argh::FromArgs;
 
     #[test]
-    fn rotation_flags_are_off_unless_given() {
-        let parse = |args: &[&str]| SetupArgs::from_args(&["alohomora-setup"], args).unwrap();
-        let none = parse(&[]);
-        assert!(!none.rotate_keys && !none.dry_run);
-        let dry_run = parse(&["--rotate-keys", "--dry-run"]);
-        assert!(dry_run.rotate_keys && dry_run.dry_run);
+    fn a_rotation_is_either_a_dry_run_or_has_a_backup() {
+        let accepted = |args: &[&str]| {
+            SetupArgs::from_args(&["alohomora-setup"], args)
+                .unwrap()
+                .are_consistent()
+        };
+        assert!(accepted(&[]));
+        assert!(accepted(&["--clear"]));
+        assert!(accepted(&["--rotate-keys", "--dry-run"]));
+        assert!(accepted(&["--rotate-keys", "--backup", "/b"]));
+        assert!(!accepted(&["--rotate-keys"]));
+        assert!(!accepted(&["--rotate-keys", "--dry-run", "--backup", "/b"]));
+        assert!(!accepted(&["--rotate-keys", "--dry-run", "--clear"]));
+        assert!(!accepted(&["--dry-run"]));
+        assert!(!accepted(&["--backup", "/b"]));
     }
 }

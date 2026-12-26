@@ -736,13 +736,7 @@ pub async fn clear_secret_store() -> Result {
         tokio::fs::remove_dir_all(&key_dir).await?;
     }
 
-    let pass_dir = std::env::var("PASSWORD_STORE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").expect("$HOME must be set");
-            std::path::Path::new(&home).join(".password-store")
-        });
-    let secret_service_dir = pass_dir.join("secret-service");
+    let secret_service_dir = crate::pass::default_directory().join("secret-service");
     if secret_service_dir.exists() {
         log::info!(
             "Deleting secret-service directory from password store: {:?}",

@@ -716,7 +716,7 @@ fn optional_string(value: Option<&String>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rand::rngs::OsRng;
     use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
@@ -942,7 +942,7 @@ mod tests {
         assert!(replay_result.is_err());
     }
 
-    fn test_gate() -> AuthGate {
+    pub(crate) fn test_gate() -> AuthGate {
         let mut raw_local_key = [17u8; 32];
         let local_key = SecureKey::from_slice_mut(&mut raw_local_key).unwrap();
         let config = AppConfig {
