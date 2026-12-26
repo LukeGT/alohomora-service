@@ -17,7 +17,12 @@ Alohomora requires root privileges to access `/var/lib/alohomora-service` and de
    - By default, user session buses reject connections from UID 0 (`root`).
    - This file allows root to authenticate to the user session bus so `pass-secret-service` can acquire `org.freedesktop.secrets`.
 
+`pass-secret-service.service` and `org.freedesktop.secrets.service` are the upstream project's user-service files. Alohomora does not use them, so do not install them.
+
 ## Setup Instructions
+
+The unit assumes user `ubuntu` with uid 1000. For any other user, edit `DBUS_SESSION_BUS_ADDRESS` and `PASSWORD_STORE_DIR` in it first.
+Step 1 replaces any `/etc/dbus-1/session-local.conf` you already have, so merge the files by hand if there is one.
 
 1. Install the D-Bus session override:
    ```sh

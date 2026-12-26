@@ -1,7 +1,12 @@
+# Alohomora, a modified version of pass-secret-service by Siddhant Kameswar and contributors
+# (https://github.com/grimsteel/pass-secret-service). Modified since 2026-05-30; see README.md.
 [package]
 name = "pass-secret-service"
 version = "0.7.0"
 edition = "2021"
+description = "Alohomora: a Secret Service (org.freedesktop.secrets) daemon with phone approval, forked from grimsteel/pass-secret-service"
+repository = "https://github.com/LukeGT/alohomora-service"
+license = "GPL-3.0-only"
 
 [lib]
 name = "pass_secret_service"

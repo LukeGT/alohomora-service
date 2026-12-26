@@ -1,60 +1,149 @@
-# Pass Secret Service
+# Alohomora
 
-![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/grimsteel/pass-secret-service/release.yml?style=for-the-badge&logo=github)
+Alohomora is a Linux [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest/) (`org.freedesktop.secrets`) daemon that asks your phone to approve each request before it releases a secret.
+It can also ask your phone to approve `sudo`.
 
-Implementation of [`org.freedesktop.secrets`](https://specifications.freedesktop.org/secret-service-spec/latest/) using [`pass`](https://www.passwordstore.org/)
+> **Modified version.**
+> This is a fork of [grimsteel/pass-secret-service](https://github.com/grimsteel/pass-secret-service), modified by [LukeGT](https://github.com/LukeGT) since 30 May 2026.
+> It is not the upstream project and is not endorsed by its authors.
+> See [Fork and credits](#fork-and-credits).
 
-Secrets are stored in GPG files under `~/.password-store/secret-service`. Attributes are not encrypted.
+> **Status.**
+> This is a personal project, built for one machine and still changing.
+> The security model is being reworked, and there has been no independent audit.
+> Read [Known limitations](#known-limitations) before using it.
 
-## Installation
+## How it works
 
-[![AUR Badge](https://img.shields.io/aur/version/pass-secret-service-bin?style=for-the-badge&logo=archlinux&label=AUR:%20BIN)](https://aur.archlinux.org/packages/pass-secret-service-bin)
+There are three parts:
 
-[![AUR Badge](https://img.shields.io/aur/version/pass-secret-service-git?style=for-the-badge&logo=archlinux&label=AUR:%20GIT)](https://aur.archlinux.org/packages/pass-secret-service-git)
+- **The daemon** (this repository, in Rust) serves the Secret Service API on the user's D-Bus session bus, stores the secrets, and holds each request until it is approved or times out.
+- **The Android app** shows what is asking and what for, and lets you approve it. It will be published separately as `alohomora-app`, under Apache-2.0.
+- **The relay** passes requests and responses between the daemon and the app, and sends the push notifications. The default is `https://alohomora.app`. Its code will be published separately as `alohomora-web-service`, under Apache-2.0.
 
-There are prebuilt binaries for `x86_64-unknown-linux-gnu` on the Releases page.
+Applications such as Chrome and `secret-tool` use the standard Secret Service API and need no changes, apart from the cases in [Unlocking and prompts](#unlocking-and-prompts).
 
-### Building from source
+Secrets are encrypted with `gpg` (symmetric AES-256) and stored in `secret-service/` inside the password store directory.
+The layout comes from [`pass`](https://www.passwordstore.org/), but the files are not encrypted to your `pass` GPG key, so `pass` cannot read them.
+Secret labels and attributes are **not** encrypted.
+The daemon's own key is stored encrypted by `systemd-creds`.
 
-Does not require any additional dependencies to build (uses a pure-rust D-Bus implementation)
+The repository builds these programs:
+
+| Binary | Purpose |
+| --- | --- |
+| `pass-secret-service` | The daemon. It still has the upstream name. |
+| `alohomora-setup` | Pairs a phone or other device. |
+| `alohomora-local-device` | Registers a password-protected local device for emergencies. |
+| `alohomora-unlock` | Approves a waiting request with that local device. |
+| `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
+
+## Known limitations
+
+- **The phone approves requests; it does not protect secrets from someone who controls the host.** Do not rely on Alohomora against an attacker with root access.
+- **The relay can read request details.** An approval request names the requesting process, its command line and the secrets it asks for. These are not end-to-end encrypted.
+- **The app and the relay are not published yet.** Until they are, the only approver you can set up from public code is the [local device](#local-device-for-emergencies).
+- **The systemd unit assumes user `ubuntu` with uid 1000.** Edit `DBUS_SESSION_BUS_ADDRESS` and `PASSWORD_STORE_DIR` in [`systemd/alohomora-service.service`](systemd/alohomora-service.service) for any other user before installing it. One daemon serves one user.
+- **The `sudo` integration assumes Debian or Ubuntu, and user `ubuntu`.** The PAM file includes Debian's `common-auth` files, and the sudoers file names `ubuntu`. See the warning below.
+- **The daemon runs as root**, on a system with systemd. It is not a normal per-user session service.
+- `secret-tool clear` does not work.
+- Error names on D-Bus still start with `me.grimsteel.PassSecretService`.
+
+## Requirements
+
+- Linux with systemd, including `systemd-creds`
+- A D-Bus session bus for the user
+- `gpg` (GnuPG 2). The `pass` program itself is not needed.
+- To build: a stable Rust toolchain and a C compiler
+
+CI tests on Ubuntu 24.04, on x86-64 and arm64.
+
+## Build and test
 
 ```sh
+git clone https://github.com/LukeGT/alohomora-service.git
+cd alohomora-service
 cargo build --release
 ```
 
-Systemd service templates, D-Bus session configuration, and setup guides are located in the [`systemd`](systemd/) directory. See [`systemd/README.md`](systemd/README.md) for root service configuration and desktop session bus integration.
+The binaries are written to `target/release/`.
+
+These are the checks CI runs:
+
+```sh
+cargo test --all-targets
+cargo clippy --all-targets
+cargo fmt --check
+shellcheck pam/*.sh pam/sudo-alohomora-auth
+```
+
+The Secret Service tests need `dbus-daemon`, `gpg`, `gpgconf` and `secret-tool` on the `PATH`, and are skipped without them.
+
+## Install
+
+There are no prebuilt releases or distribution packages of Alohomora.
+The `pass-secret-service` packages in the AUR install the upstream project, not this one.
+
+1. Build it, and edit the systemd unit if your user is not `ubuntu` with uid 1000.
+2. Follow [`systemd/README.md`](systemd/README.md) to let root connect to the user's session bus, install the service, pair a device and start it. This uses `pam/install.sh --service-only`, which leaves `sudo` alone.
+3. Optionally, add `sudo` approval. Read the warning first.
+
+Only one program can own `org.freedesktop.secrets`, so stop any other provider, such as GNOME Keyring or KWallet.
+
+### Warning: `pam/install.sh` can lock you out of `sudo`
+
+> [!WARNING]
+> Without `--service-only`, `pam/install.sh` **replaces `/etc/pam.d/sudo` and `/etc/sudoers.d/90-cloud-init-users`**.
+> The new sudoers file gives `sudo` to the user `ubuntu` only, and requires a password or a phone approval.
+> You can lose `sudo` access if:
+>
+> - your user is not `ubuntu` and got its rights from that sudoers file
+> - your user has no password and phone approval fails
+> - your system has no `/etc/pam.d/common-auth` (anything not based on Debian)
+>
+> Before running it, read the script and the files it installs, edit them for your system, and set a password for your user.
+> Keep a separate root shell open until you have tested `sudo` in a new terminal.
+
+The script saves the original files with the suffix `.orig`, and `sudo ./pam/uninstall.sh` restores them.
+See [`pam/README.md`](pam/README.md) for details.
+
+## Configuration
+
+Set these environment variables in the systemd unit.
+Give `alohomora-setup` the same values.
+A paired phone keeps the domain and port it was paired with, so pair it again after changing those.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ALOHOMORA_AUTH_TIMEOUT_SECS` | `60` | How long to wait for an approval, in seconds, from 1 to 3600. The supplied unit sets 3600. |
+| `ALOHOMORA_KEY_DIR` | `/var/lib/alohomora-service` | Where keys and device registrations are kept. |
+| `ALOHOMORA_WEB_SERVICE_URL` | `https://alohomora.app` | Base URL of the relay. |
+| `ALOHOMORA_NOTIFICATION_URL` | `<ALOHOMORA_WEB_SERVICE_URL>/send-notification` | Where push notification requests are sent. |
+| `ALOHOMORA_RELAY` | on if `ALOHOMORA_DOMAIN` is `alohomora.app`, otherwise off | `true` or `1` collects responses from the relay. Any other value turns that off, and the phone must then reach the daemon directly. |
+| `ALOHOMORA_DOMAIN` | `alohomora.app` | Host name the phone sends responses to. |
+| `ALOHOMORA_EXTERNAL_PORT` | `443` | Port the phone sends responses to. |
+| `ALOHOMORA_INTERNAL_PORT` | `19969` | Port the daemon's HTTP server listens on. Block it in your firewall unless the phone connects directly. |
+| `ALOHOMORA_SERVICE_NAME` | asks during setup | Name shown on the phone for this host. Used only when the host's identity is first created; `alohomora-setup --name` overrides it. |
+
+An invalid port or timeout stops the daemon from starting.
+
+The daemon also reads `PASSWORD_STORE_DIR` (default `$HOME/.password-store`), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
 
 ## Usage
 
 ```
 Usage: pass-secret-service [-d <path>] [-f] [-n] [-V] [--log-level <log-level>] [<command>] [<args>]
-
-Background daemon for pass-secret-service: An implementation of org.freedesktop.secrets using pass
-
-Options:
-  -d, --path        location of the password store. Will fall back to
-                    $PASSWORD_STORE_DIR, or $HOME/.password-store if not set.
-  -f, --forget-password-on-lock
-                    make gpg-agent forget the cached key password when any
-                    collection is locked
-  -n, --notify-on-access
-                    send a desktop notification via org.freedesktop.Notifications
-                    whenever a secret is accessed
-  -V, --version     print the current version
-  --log-level       log level (overridden by $RUST_LOG environment variable)
-                    uses env_logger syntax
-  --help, help      display usage information
-
-Commands:
-  run-service       Run the secret-service provider
-  last-accessor     Retrieve the last application to access the specified secret
 ```
 
-The subcommand is optional; ommitting it defaults to `run-service`.
+| Option | Meaning |
+| --- | --- |
+| `-d`, `--path` | Location of the password store. Overrides `PASSWORD_STORE_DIR`. |
+| `-n`, `--notify-on-access` | Send a desktop notification each time a secret is read, with its label and the program, PID and UID that read it. |
+| `-f`, `--forget-password-on-lock` | Inherited from upstream. It clears cached `pass` GPG key passwords, which this fork does not use. |
+| `--log-level` | Log level, in `env_logger` syntax. `RUST_LOG` overrides it. |
+| `-V`, `--version` | Print the version. |
 
-### Authorization timeout
-
-Set `ALOHOMORA_AUTH_TIMEOUT_SECS` (integer seconds, 1-3600, default 60) to control how long the service waits for a mobile approval before failing the request. Invalid values abort startup with a configuration error.
+The command is `run-service` (the default) or `last-accessor`.
 
 ### Unlocking and prompts
 
@@ -66,76 +155,38 @@ Reading a secret needs a phone approval, which can take far longer than the 25 s
 4. `Prompt.Completed(dismissed, ao)` is emitted when the request is approved (`dismissed = false`) or when it fails (`dismissed = true`, empty result): it times out after `ALOHOMORA_AUTH_TIMEOUT_SECS`, or immediately if no device could be notified. There is no explicit deny: declining on the phone just lets the request time out. `Prompt.Dismiss` cancels the pending request, and so does the client disconnecting (for example, pressing Enter in the sudo hook to use a password instead).
 5. An approval becomes a **single-use grant** for that connection's unique name and the approved objects. A collection grant covers its items, so `Unlock(item)` after `Unlock(collection)` returns without another prompt. The first `GetSecrets`, `Item.GetSecret`, `CreateItem` or `SetSecret` covered by the grant consumes it; the next read needs a new approval. A grant that nobody claims is discarded after 10 seconds. Grants are also dropped when their client disconnects, and any `Lock` call (from any client) on an overlapping item or collection revokes them.
 
-`Item.Locked` and `Collection.Locked` are now `true` by default. They are `false` only while some connection holds an unclaimed grant for the object, because property getters cannot tell who is asking. `SearchItems` reports items as unlocked only for the caller holding the grant.
+`Item.Locked` and `Collection.Locked` are `true` by default. They are `false` only while some connection holds an unclaimed grant for the object, because property getters cannot tell who is asking. `SearchItems` reports items as unlocked only for the caller holding the grant.
 
 What this means for clients:
 
-- libsecret (`secret-tool lookup`/`store`, Chrome) unlocks automatically and works as before, now with no 25 second limit on approval.
-- `secret-tool search` without `--unlock` lists only the attributes of locked items and no longer prints secrets.
+- libsecret (`secret-tool lookup`/`store`, Chrome) unlocks automatically, with no 25 second limit on approval.
+- `secret-tool search` without `--unlock` lists only the attributes of locked items, not their secrets.
 - Clients that check `Locked` themselves must call `Unlock` first. Python `secretstorage`, for example, raises `LockedException` from `Item.get_secret()` and `Collection.create_item()` unless the item or collection was unlocked (as the `keyring` package does) just before.
 - Clients that skip `Unlock` and call `GetSecrets`/`GetSecret`/`CreateItem`/`SetSecret` directly still work: the call blocks until the phone approval arrives, so it is limited by the client's method-call timeout (25 seconds for libsecret). The pending request is cancelled if the client disconnects.
 - Deleting an item or collection (`Item.Delete`, `Collection.Delete`) always needs its own phone approval, which an unlock grant never satisfies; a denied or timed-out approval fails with `AccessDenied` and nothing is removed. `secret-tool clear` does not work, because it deletes items found via `SearchItems`, which returns them locked and does not ask the phone.
 
-### Access notifications (`--notify-on-access`)
+### Last program to read a secret
 
-Pass `-n` / `--notify-on-access` to send a desktop notification via `org.freedesktop.Notifications` every time a secret value is read. Each notification includes the secret label, the accessing application name, its PID, and UID.
+The daemon remembers, in memory only, which program last read each secret.
+Run this as the desktop user, with the secret's ID from `secret-tool search`:
 
 ```sh
-pass-secret-service -n
-pass-secret-service run-service --notify-on-access
+/usr/local/lib/alohomora/pass-secret-service last-accessor <id> [-C <collection>] [-A <alias>]
 ```
 
-With systemd D-Bus activation, this can be configured with a drop in:
-```sh
-systemctl --user edit pass-secret-service.service
-```
+Without `-C` or `-A` it looks in the `default` collection.
 
-```toml
-[Service]
-ExecStart=
-ExecStart=/usr/bin/pass-secret-service -n
-```
+## Local device for emergencies
 
-### Getting the last secret accessor (#20)
-
-The service stores information about the last accessor for each secret in memory.
-
-Whenever a process requests a secret (not attributes/other metadata), the PID, UID, and program name are stored.
-
-These can be retrieved with the `last-accessor` subcommand with the secret ID:
-
-```
-Usage: pass-secret-service last-accessor <id> [-C <collection>] [-A <alias>]
-
-Retrieve the last application to access the specified secret
-
-Positional Arguments:
-  id                the secret ID. use `secret-tool search` to find
-
-Options:
-  -C, --collection  the collection of the secret. Takes precedence over --alias
-  -A, --alias       the collection alias of the secret. `default` if neither
-                    this nor --collection is given.
-  --help, help      display usage information
-```
-
-**Example output**:
-```
-[INFO  pass_secret_service] The last access of collection/default/abcd123 was 15m 41s ago:
-[INFO  pass_secret_service]   User: 1000
-[INFO  pass_secret_service]   Program: gh (PID 123456)
-[INFO  pass_secret_service]   Timestamp: Sun, 1 Jan 2026 01:23:45
-```
-
-## Local (virtual) device for emergency unlock
-
-If your phone is unavailable you can register a password-protected *local device*. It uses exactly the same protocol as the Android app (RSA-2048 key, `ALHM1` challenge, `ALHR1` response) but the challenge is delivered over loopback HTTP instead of a push notification.
+If your phone is unavailable, you can approve requests with a password-protected *local device*.
+It uses the same protocol as the Android app, but runs on the host and is reached over loopback HTTP instead of a push notification.
+`pam/install.sh` installs the commands below in `/usr/local/lib/alohomora`, and they must run as root to reach the key directory.
 
 ### Registering
 
-Registration reuses Safe Pairing, so it needs approval from an existing device first (or is the very first device):
+An existing device must approve the registration, unless this is the first device.
 
-1. Run `alohomora-setup`; once any existing device approved, it prints the QR code and a ready-to-paste `alohomora-local-device register ...` command (terminal only, never logged; it contains the short-lived pairing token) and waits for a registration.
+1. Run `alohomora-setup`; once an existing device has approved, it prints the QR code and a ready-to-paste `alohomora-local-device register ...` command (terminal only, never logged; it contains the short-lived pairing token) and waits for a registration.
 2. In another terminal on the same host (with access to the key directory), paste that command, i.e.:
 
    ```sh
@@ -146,31 +197,54 @@ Registration reuses Safe Pairing, so it needs approval from an existing device f
 
    In relay mode the setup server binds a random free loopback port (the command printed by `alohomora-setup` already carries it), so the running service can stay up and keep approving `sudo` while you register. Without the relay it uses the internal port so a phone can reach it.
 
-### Unlocking
+### Approving a request
 
-When a secret access is pending (the service waits up to 60 seconds), run:
+While a request is waiting, run:
 
 ```sh
 alohomora-unlock
 ```
 
-Enter the password; the private key is decrypted in memory only, used to answer the pending challenge, then zeroized. Options: `--device-uuid`, `--server`, `--wait <seconds>` (default 30, how long to wait for a request to appear).
+Enter the password.
+Options: `--device-uuid`, `--server`, and `--wait <seconds>` (default 30), which is how long to wait for a request to appear.
 
-### Storage layout
+### Storage and security
 
-Under the key directory (`ALOHOMORA_KEY_DIR`, default `/var/lib/alohomora-service`):
+The device is stored under the key directory:
 
 ```
-device-keys/local/<device uuid>/enc_device_registration.json   # daemon side, like Android devices
-device-keys/local/<device uuid>/enc_secret_key.bin             # daemon side, like Android devices
-device-keys/local/<device uuid>/private_key.enc.json           # CLI side, mode 0600
+device-keys/local/<device uuid>/enc_device_registration.json   # used by the daemon
+device-keys/local/<device uuid>/enc_secret_key.bin             # used by the daemon
+device-keys/local/<device uuid>/private_key.enc.json           # used by alohomora-unlock, mode 0600
 ```
 
-`private_key.enc.json` is versioned JSON holding the Argon2id parameters (m=64 MiB, t=3, p=1 by default), a random 16-byte salt and the AES-256-GCM encrypted PKCS#8 private key. Parameters read back from the file are bounds-checked.
+`private_key.enc.json` holds the device's private key, encrypted with AES-256-GCM using a key derived from the password with Argon2id (64 MiB, 3 passes, by default).
 
-### Security notes
+- Treat the password like a root credential. Anyone who can read the key directory and knows the password can approve requests, and a weak password can be guessed offline.
+- Approvals from a local device are logged with the device, the requesting user and the process. No secrets are logged.
 
-- Local unlocks are logged at `info` (device uuid/name, request uuid, requesting uid/user/pid/process); no secrets are logged and no notification is sent.
-- Pending local challenges are kept in memory only and removed on completion or timeout. `GET /alohomora/local/challenges` is served only when the TCP peer is loopback **and** no `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or `Via` header is present. Challenges are encrypted to the device key, so reading them without the password is useless.
-- There is no unauthenticated registration route; registration needs the one-time pairing token.
-- Anyone who can read the key directory and knows the password can unlock secrets, so treat the password like a root credential. A weak password makes an offline attack on `private_key.enc.json` feasible (Argon2id only slows it down).
+## Fork and credits
+
+Alohomora is a modified version of [pass-secret-service](https://github.com/grimsteel/pass-secret-service) by Siddhant Kameswar ([grimsteel](https://github.com/grimsteel)), who wrote the original Secret Service implementation that this project is built on.
+Jalil David Salamé Messina, Timothy Johnson, Kal42, Jaakko Sirén and l5y also contributed to the upstream code included here.
+
+The fork was made on 30 May 2026 from upstream commit [`c781717`](https://github.com/grimsteel/pass-secret-service/commit/c781717), shortly after upstream version 0.7.0.
+All changes since then are part of this fork, and the git history records the author and date of each one.
+The main changes are:
+
+- approval of secret reads, writes and deletions, and of `sudo`, from a paired device
+- symmetric encryption in place of encryption to the user's `pass` GPG key
+- running as a root system service instead of a user service
+- the setup, local device and `sudo` programs
+
+Version tags up to `v0.7.0` are upstream's.
+Please report problems with this fork [here](https://github.com/LukeGT/alohomora-service/issues), not to upstream.
+
+## Licence
+
+GNU General Public License, version 3. See [`LICENSE`](LICENSE).
+
+Copyright in the original code remains with the upstream authors named above.
+Copyright in the modifications belongs to their authors, as recorded in the git history.
+
+This program comes with no warranty, to the extent permitted by law.

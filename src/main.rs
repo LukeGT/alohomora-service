@@ -1,3 +1,9 @@
+//! Alohomora daemon.
+//!
+//! This is a modified version of pass-secret-service by Siddhant Kameswar and contributors
+//! (<https://github.com/grimsteel/pass-secret-service>), modified since 2026-05-30.
+//! Licensed under the GNU General Public License, version 3; see `LICENSE` and `README.md`.
+
 use pass_secret_service::{cli, run};
 use std::process::ExitCode;
 
