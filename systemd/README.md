@@ -58,7 +58,7 @@ The store is `/var/lib/alohomora-service/password-store/secret-service`. Every d
 
 Older installs kept the store in the user's home. `ALOHOMORA_MIGRATE_STORE_FROM` names that password store directory. If there is no store at the new location when the service starts, it copies the old one:
 
-- It follows no symlinks. Databases, collections and secrets must be regular files and directories that only root can write to, and the databases must open. Otherwise nothing is copied. Entries that are not part of a store are left out with a warning.
+- It follows no symlinks. Databases, collections and secrets must be regular files and directories that only root can write to, the databases must open, every known collection must be there, and there must be at least one secret. Otherwise nothing is copied. Entries that are not part of a store are left out with a warning.
 - The copy is renamed into place once it is complete, so an interrupted one starts again from scratch.
 - The old store is left unchanged, and ignored from then on.
 

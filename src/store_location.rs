@@ -26,7 +26,7 @@ use redb::{backends::InMemoryBackend, Database, StorageBackend};
 use crate::{
     error::{Error, IntoResult, Result},
     secret_store::{
-        redb::{ATTRIBUTES_DB, COLLECTIONS_DB},
+        redb::{referenced_collections, ATTRIBUTES_DB, COLLECTIONS_DB},
         CollectionId, SecretId, PASS_SUBDIR,
     },
     sudo_auth::effective_uid,
@@ -61,22 +61,32 @@ pub fn check_migration(directory: &Path, old_root: &Path) -> Result<MigrationChe
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MigrationCheck {
-    AlreadyInPlace,
-    Ready { collections: usize, secrets: usize },
+    AlreadyInPlace(StoreSummary),
+    Ready(StoreSummary),
 }
 
 impl fmt::Display for MigrationCheck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AlreadyInPlace => f.write_str("The store is already in place"),
-            Self::Ready {
-                collections,
-                secrets,
-            } => write!(
-                f,
-                "The store can be migrated: {collections} collection(s), {secrets} secret(s)"
-            ),
+            Self::AlreadyInPlace(summary) => write!(f, "The store is already in place: {summary}"),
+            Self::Ready(summary) => write!(f, "The store can be migrated: {summary}"),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoreSummary {
+    collections: usize,
+    secrets: usize,
+}
+
+impl fmt::Display for StoreSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} collection(s), {} secret(s)",
+            self.collections, self.secrets
+        )
     }
 }
 
@@ -107,7 +117,7 @@ impl Protection<'static> {
 impl Protection<'_> {
     fn prepare(&self, directory: &Path, migrate_from: Option<&Path>) -> Result {
         let store = directory.join(PASS_SUBDIR);
-        if self.find_store(&store)? {
+        if self.find_store(&store, InUse::Refuse)?.is_some() {
             return Ok(());
         }
         let old_root = migrate_from.ok_or_else(|| {
@@ -120,9 +130,8 @@ impl Protection<'_> {
         let old = self.read_old_store(old_root, InUse::Refuse)?;
         self.create_store(directory, &old)?;
         info!(
-            "Copied {} collection(s) and {} secret(s) from {} to {}. The old store is no longer used",
-            old.collections.len(),
-            old.secret_count(),
+            "Copied {} from {} to {}. The old store is no longer used",
+            old.summary(),
             old_root.join(PASS_SUBDIR).display(),
             store.display()
         );
@@ -130,7 +139,8 @@ impl Protection<'_> {
     }
 
     fn initialize(&self, directory: &Path) -> Result {
-        if self.find_store(&directory.join(PASS_SUBDIR))? {
+        let store = directory.join(PASS_SUBDIR);
+        if self.find_store(&store, InUse::SkipDatabaseCheck)?.is_some() {
             return Ok(());
         }
         let backend = MemoryDatabase::default();
@@ -147,36 +157,22 @@ impl Protection<'_> {
     }
 
     fn check_migration(&self, directory: &Path, old_root: &Path) -> Result<MigrationCheck> {
-        if self.find_store(&directory.join(PASS_SUBDIR))? {
-            return Ok(MigrationCheck::AlreadyInPlace);
+        let in_use = InUse::SkipDatabaseCheck;
+        if let Some(store) = self.find_store(&directory.join(PASS_SUBDIR), in_use)? {
+            return Ok(MigrationCheck::AlreadyInPlace(store.summary()));
         }
-        let old = self.read_old_store(old_root, InUse::SkipDatabaseCheck)?;
-        Ok(MigrationCheck::Ready {
-            collections: old.collections.len(),
-            secrets: old.secret_count(),
-        })
+        let old = self.read_old_store(old_root, in_use)?;
+        Ok(MigrationCheck::Ready(old.summary()))
     }
 
-    /// Whether there is a store, after checking the path to it. A directory
-    /// without the database would be opened as an empty store, so it is refused.
-    fn find_store(&self, store: &Path) -> Result<bool> {
+    /// The store that is already there, after checking it and the path to it.
+    fn find_store(&self, store: &Path, in_use: InUse) -> Result<Option<StoreContents>> {
         self.verify_path(store)?;
         if !store.try_exists()? {
-            return Ok(false);
+            return Ok(None);
         }
-        let database = store.join(COLLECTIONS_DB);
-        let mut start = Vec::new();
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&database)
-            .and_then(|file| file.take(REDB_MAGIC.len() as u64).read_to_end(&mut start))
-            .map_err(|err| refused(&database, err))?;
-        if start == REDB_MAGIC {
-            Ok(true)
-        } else {
-            Err(refused(&database, "it is not a database"))
-        }
+        self.read_store(&File::open(store)?, store, in_use)
+            .map(Some)
     }
 
     /// Every existing component of `path` must be a real directory that only
@@ -266,6 +262,11 @@ impl Protection<'_> {
         let path = old_root.join(PASS_SUBDIR);
         let store = open_old_store(old_root).map_err(|err| refused(&path, err))?;
         self.read_store(&store, &path, in_use)
+            .and_then(|contents| match contents.secret_count() {
+                // What an older version creates when it finds no store.
+                0 => Err(refused(&path, "it has no secrets")),
+                _ => Ok(contents),
+            })
             .map_err(|err| match err {
                 Error::InvalidState(reason) => {
                     Error::InvalidState(format!("cannot migrate the old secret store: {reason}"))
@@ -274,7 +275,8 @@ impl Protection<'_> {
             })
     }
 
-    /// Read a store that others may have tampered with. Files that the store
+    /// Read a complete store that others may have tampered with, since redb turns
+    /// a missing or damaged database into an empty one. Files that the store
     /// uses must be real files that only the owner could have written, otherwise
     /// the whole store is refused. Anything else is left out.
     fn read_store(&self, store: &File, path: &Path, in_use: InUse) -> Result<StoreContents> {
@@ -293,12 +295,16 @@ impl Protection<'_> {
                 _ => warn!("Leaving out {path:?}: not part of the secret store"),
             }
         }
-        // The service always creates a default collection.
-        if collections.is_empty() {
-            return Err(refused(path, "it has no collections"));
+        let (collections_db, database) = self.read_database(store, path, COLLECTIONS_DB, in_use)?;
+        if let Some(database) = database {
+            for id in referenced_collections(&database)? {
+                if !collections.iter().any(|collection| collection.id == id) {
+                    return Err(refused(path, format!("the collection {id} is missing")));
+                }
+            }
         }
         Ok(StoreContents {
-            collections_db: self.read_file(store, path, COLLECTIONS_DB, in_use)?,
+            collections_db,
             collections,
         })
     }
@@ -311,7 +317,7 @@ impl Protection<'_> {
         in_use: InUse,
     ) -> Result<CollectionContents> {
         self.require_protected(dir, path)?;
-        let mut files = vec![self.read_file(dir, path, ATTRIBUTES_DB, in_use)?];
+        let mut files = vec![self.read_database(dir, path, ATTRIBUTES_DB, in_use)?.0];
         for (name, file_type) in list(dir)? {
             if name == ATTRIBUTES_DB {
                 continue;
@@ -321,7 +327,7 @@ impl Protection<'_> {
                     .strip_suffix(SECRET_EXTENSION)
                     .is_some_and(|id| SecretId::parse(id).is_ok());
             if is_secret {
-                files.push(self.read_file(dir, path, &name, in_use)?);
+                files.push(self.read_file(dir, path, &name, in_use)?.0);
             } else {
                 let path = path.join(&name);
                 warn!("Leaving out {path:?}: not part of the secret store");
@@ -334,13 +340,35 @@ impl Protection<'_> {
         })
     }
 
+    /// The database is `None` if it is in use and thus not checked.
+    fn read_database(
+        &self,
+        dir: &File,
+        dir_path: &Path,
+        name: &str,
+        in_use: InUse,
+    ) -> Result<(StoredFile, Option<Database>)> {
+        let (file, locked) = self.read_file(dir, dir_path, name, in_use)?;
+        let database = locked
+            .then(|| file.open_database())
+            .transpose()
+            .map_err(|err| {
+                refused(
+                    &dir_path.join(name),
+                    format!("it is not a usable database: {err}"),
+                )
+            })?;
+        Ok((file, database))
+    }
+
+    /// The file, and whether no other process was using it.
     fn read_file(
         &self,
         dir: &File,
         dir_path: &Path,
         name: &str,
         in_use: InUse,
-    ) -> Result<StoredFile> {
+    ) -> Result<(StoredFile, bool)> {
         let path = dir_path.join(name);
         let mut file = OpenOptions::new()
             .read(true)
@@ -366,12 +394,7 @@ impl Protection<'_> {
             contents,
             modified: meta.modified()?,
         };
-        if [COLLECTIONS_DB, ATTRIBUTES_DB].contains(&name) && locked {
-            stored
-                .verify_database()
-                .map_err(|err| refused(&path, format!("it is not a usable database: {err}")))?;
-        }
-        Ok(stored)
+        Ok((stored, locked))
     }
 
     fn require_protected(&self, file: &File, path: &Path) -> Result {
@@ -395,6 +418,13 @@ struct StoreContents {
 }
 
 impl StoreContents {
+    fn summary(&self) -> StoreSummary {
+        StoreSummary {
+            collections: self.collections.len(),
+            secrets: self.secret_count(),
+        }
+    }
+
     fn secret_count(&self) -> usize {
         self.collections
             .iter()
@@ -418,16 +448,14 @@ struct StoredFile {
 
 impl StoredFile {
     /// Open a copy, since opening a database can repair and thus change it.
-    fn verify_database(&self) -> Result {
+    fn open_database(&self) -> Result<Database> {
         if !self.contents.starts_with(REDB_MAGIC) {
             return Err(Error::InvalidState("it is not a redb file".into()));
         }
         let backend = MemoryDatabase::default();
         backend.set_len(self.contents.len() as u64)?;
         backend.write(0, &self.contents)?;
-        let tx = open_database(backend)?.begin_read().into_result()?;
-        tx.list_tables().into_result()?;
-        Ok(())
+        open_database(backend)
     }
 
     fn write_to(&self, dir: &Path) -> Result {
@@ -531,7 +559,7 @@ fn list(dir: &File) -> io::Result<Vec<(String, FileType)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{secret_store::redb::tests::label_collection, test_support::TempDir};
     use std::{
         fs::Permissions,
         os::unix::{
@@ -544,10 +572,11 @@ mod tests {
     const PASSWORD_STORE: &str = "var/lib/alohomora-service/password-store";
     const OLD_PASSWORD_STORE: &str = "home/user/.password-store";
     const SECRET: &str = "login_a1/chrome_x_1.gpg";
-    const READY: MigrationCheck = MigrationCheck::Ready {
+    const SUMMARY: StoreSummary = StoreSummary {
         collections: 1,
         secrets: 1,
     };
+    const READY: MigrationCheck = MigrationCheck::Ready(SUMMARY);
 
     /// A stand-in for the host's `/`, with a user's home holding an old store.
     struct Host {
@@ -563,7 +592,10 @@ mod tests {
             host.mkdir("var/lib/alohomora-service");
             host.mkdir(&format!("{OLD_PASSWORD_STORE}/secret-service/login_a1"));
             for file in [COLLECTIONS_DB, "login_a1/attributes.redb"] {
-                drop(Database::create(host.old(file)).unwrap());
+                let database = Database::create(host.old(file)).unwrap();
+                if file == COLLECTIONS_DB {
+                    label_collection(&database, "login_a1");
+                }
                 chmod(&host.old(file), 0o600);
             }
             host.write(SECRET, "ciphertext");
@@ -682,7 +714,10 @@ mod tests {
         fs::remove_dir_all(host.at(OLD_PASSWORD_STORE)).unwrap();
         symlink("/etc", host.at(OLD_PASSWORD_STORE)).unwrap();
         host.prepare().unwrap();
-        assert_eq!(host.check().unwrap(), MigrationCheck::AlreadyInPlace);
+        assert_eq!(
+            host.check().unwrap(),
+            MigrationCheck::AlreadyInPlace(SUMMARY)
+        );
         assert_eq!(read(host.new_store(SECRET)), "newer");
     }
 
@@ -716,37 +751,92 @@ mod tests {
         }
     }
 
+    /// Ways a store can lose what it needs, and what the error mentions.
+    fn damage() -> Vec<(&'static str, fn(&Path))> {
+        fn drop_collection(store: &Path) {
+            fs::remove_dir_all(store.join("login_a1")).unwrap();
+        }
+        fn replace(path: PathBuf, contents: &str) {
+            fs::write(&path, contents).unwrap();
+        }
+        const ATTRIBUTES: &str = "login_a1/attributes.redb";
+        vec![
+            ("login_a1 is missing", drop_collection),
+            (ATTRIBUTES, |s| fs::remove_file(s.join(ATTRIBUTES)).unwrap()),
+            (ATTRIBUTES, |s| replace(s.join(ATTRIBUTES), "")),
+            (ATTRIBUTES, |s| replace(s.join(ATTRIBUTES), "garbage")),
+            (ATTRIBUTES, |s| replace(s.join(ATTRIBUTES), "redb\x1A\n")),
+            (COLLECTIONS_DB, |s| {
+                fs::remove_file(s.join(COLLECTIONS_DB)).unwrap()
+            }),
+            (COLLECTIONS_DB, |s| replace(s.join(COLLECTIONS_DB), "")),
+            (COLLECTIONS_DB, |s| {
+                replace(s.join(COLLECTIONS_DB), "garbage")
+            }),
+        ]
+    }
+
+    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = vec![];
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(self::files(&path));
+            } else {
+                files.push((path.clone(), fs::read(path).unwrap()));
+            }
+        }
+        files.sort();
+        files
+    }
+
     #[test]
     fn incomplete_old_stores_are_refused() {
-        let host = Host::new();
-        fs::remove_dir_all(host.old("login_a1")).unwrap();
-        assert!(host.refusal().contains("no collections"));
-        fs::remove_file(host.old(COLLECTIONS_DB)).unwrap();
-        assert!(host.refusal().contains("no collections"));
-
-        for file in [COLLECTIONS_DB, "login_a1/attributes.redb"] {
-            for contents in [None, Some(""), Some("not a database"), Some("redb\x1A\n")] {
-                let host = Host::new();
-                match contents {
-                    None => fs::remove_file(host.old(file)).unwrap(),
-                    Some(contents) => host.write(file, contents),
-                }
-                assert!(host.refusal().contains(file), "{file} {contents:?}");
-            }
+        for (mentioned, damage) in damage() {
+            let host = Host::new();
+            damage(&host.old(""));
+            let error = host.refusal();
+            assert!(error.contains(mentioned), "{mentioned}: {error}");
         }
     }
 
     #[test]
-    fn an_incomplete_new_store_is_refused() {
-        for contents in [None, Some(""), Some("not a database")] {
+    fn an_old_store_without_secrets_is_refused() {
+        let host = Host::new();
+        fs::remove_file(host.old(SECRET)).unwrap();
+        assert!(host.refusal().contains("no secrets"));
+    }
+
+    #[test]
+    fn an_incomplete_store_in_use_is_refused_and_not_touched() {
+        for (mentioned, damage) in damage() {
             let host = Host::new();
-            host.mkdir(&format!("{PASSWORD_STORE}/secret-service"));
-            if let Some(contents) = contents {
-                fs::write(host.new_store(COLLECTIONS_DB), contents).unwrap();
+            host.prepare().unwrap();
+            damage(&host.new_store(""));
+            let before = files(&host.new_store(""));
+            for error in [host.prepare().err(), host.check().err()] {
+                let error = error.expect(mentioned).to_string();
+                assert!(error.contains(mentioned), "{mentioned}: {error}");
             }
-            assert!(host.prepare().is_err());
-            assert!(host.check().is_err());
+            assert_eq!(files(&host.new_store("")), before);
         }
+
+        let host = Host::new();
+        host.mkdir(&format!("{PASSWORD_STORE}/secret-service"));
+        assert!(host.prepare().is_err());
+        assert!(host
+            .protection()
+            .initialize(&host.at(PASSWORD_STORE))
+            .is_err());
+    }
+
+    #[test]
+    fn a_store_may_lose_all_its_secrets_after_the_move() {
+        let host = Host::new();
+        host.prepare().unwrap();
+        fs::remove_file(host.new_store(SECRET)).unwrap();
+        host.prepare().unwrap();
+        assert!(!host.new_store(SECRET).exists());
     }
 
     #[tokio::test]
@@ -906,7 +996,9 @@ mod tests {
             host.write(file, "x");
         }
         fs::create_dir(host.old("login_a1/nested")).unwrap();
-        let _socket = UnixListener::bind(host.old("login_a1/socket.gpg")).unwrap();
+        // bound at a short path: socket paths have a length limit
+        let _socket = UnixListener::bind(host.at("s")).unwrap();
+        fs::rename(host.at("s"), host.old("login_a1/socket.gpg")).unwrap();
 
         assert_eq!(host.check().unwrap(), READY);
         host.prepare().unwrap();

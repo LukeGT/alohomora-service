@@ -1,9 +1,18 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Debug, fs::Metadata, io, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    fs::Metadata,
+    io,
+    path::Path,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use log::warn;
 use redb::{
-    Database, MultimapTableDefinition, ReadableMultimapTable, ReadableTable, TableDefinition,
+    Database, MultimapTableDefinition, ReadTransaction, ReadableMultimapTable, ReadableTable,
+    TableDefinition,
 };
 use tokio::{sync::RwLock, task::spawn_blocking};
 
@@ -44,6 +53,35 @@ fn parse_alias_target(target: &str) -> Option<CollectionId> {
     CollectionId::parse(target)
         .inspect_err(|_| warn!("Ignoring alias to unusable collection id {target:?}"))
         .ok()
+}
+
+/// Convert every row; a table that does not exist yet has none.
+fn read_table<T>(
+    tx: &ReadTransaction,
+    table: TableDefinition<&str, &str>,
+    convert: impl Fn(&str, &str) -> T,
+) -> Result<Vec<T>> {
+    let table = raise_nonexistent_table!(tx.open_table(table), Ok(vec![]));
+    Ok(table
+        .iter()
+        .into_result()?
+        .map(|row| {
+            let (key, value) = row?;
+            Ok(convert(key.value(), value.value()))
+        })
+        .collect::<RedbResult<_>>()?)
+}
+
+/// The collections that have a label or an alias.
+pub(crate) fn referenced_collections(db: &Database) -> Result<HashSet<CollectionId>> {
+    let tx = db.begin_read().into_result()?;
+    let labelled = read_table(&tx, LABELS_TABLE, |id, _label| id.to_owned())?;
+    let aliased = read_table(&tx, ALIASES_TABLE, |_alias, id| id.to_owned())?;
+    Ok(labelled
+        .iter()
+        .chain(&aliased)
+        .filter_map(|id| CollectionId::parse(id).ok())
+        .collect())
 }
 
 /// open a db contained within the given PasswordStore
@@ -785,12 +823,21 @@ impl<'a> SecretStore<'a> for RedbSecretStore<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         key_store::generate_random_secret_key,
         test_support::{hostile_names, TempDir},
     };
+
+    pub(crate) fn label_collection(db: &Database, id: &str) {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(LABELS_TABLE)
+            .unwrap()
+            .insert(id, "label")
+            .unwrap();
+        tx.commit().unwrap();
+    }
 
     fn password_store(dir: &TempDir) -> PasswordStore {
         PasswordStore::from_env(Some(dir.path().join("store")), "test".into()).unwrap()

@@ -43,7 +43,7 @@ The repository builds these programs:
 - **The phone approves requests; it does not protect secrets from someone who controls the host.** Do not rely on Alohomora against an attacker with root access.
 - **The relay can read request details.** An approval request names the requesting process, its command line and the secrets it asks for. These are not end-to-end encrypted.
 - **The app and the relay are not published yet.** Until they are, the only approver you can set up from public code is the [local device](#local-device-for-emergencies).
-- **The systemd unit assumes user `ubuntu` with uid 1000.** Edit `DBUS_SESSION_BUS_ADDRESS` and `PASSWORD_STORE_DIR` in [`systemd/alohomora-service.service`](systemd/alohomora-service.service) for any other user before installing it. One daemon serves one user.
+- **The systemd unit assumes user `ubuntu` with uid 1000.** Edit `DBUS_SESSION_BUS_ADDRESS` in [`systemd/alohomora-service.service`](systemd/alohomora-service.service) for any other user before installing it. One daemon serves one user.
 - **The `sudo` integration assumes Debian or Ubuntu, and user `ubuntu`.** The PAM file includes Debian's `common-auth` files, and the sudoers file names `ubuntu`. See the warning below.
 - **The daemon runs as root**, on a system with systemd. It is not a normal per-user session service.
 - `secret-tool clear` does not work.
@@ -128,7 +128,7 @@ A paired phone keeps the domain and port it was paired with, so pair it again af
 
 An invalid port, bind address or timeout stops the daemon from starting.
 
-The daemon also reads `PASSWORD_STORE_DIR` (default `$HOME/.password-store`), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
+The daemon also reads `PASSWORD_STORE_DIR` (default `password-store` in `ALOHOMORA_KEY_DIR`; see [Secret store location](systemd/README.md#secret-store-location)), `PASSWORD_STORE_GPG_OPTS`, `PASSWORD_STORE_UMASK` and `RUST_LOG`.
 
 ### Listening address
 
