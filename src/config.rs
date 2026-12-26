@@ -1,4 +1,8 @@
-use std::{env, time::Duration};
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use crate::error::{Error, Result};
 
@@ -14,6 +18,8 @@ pub struct AppConfig {
     pub internal_port: u16,
     pub web_service_url: String,
     pub use_relay: bool,
+    /// Address the service HTTP server listens on (`ALOHOMORA_BIND_ADDRESS`).
+    pub bind_address: IpAddr,
     /// How long to wait for the mobile device to approve an authorization request.
     pub authorization_timeout: Duration,
 }
@@ -35,6 +41,16 @@ impl AppConfig {
             Err(_) => domain == "alohomora.app",
         };
 
+        // Relay mode: the daemon polls the relay outbound, so only local tools connect.
+        // Direct mode: the phone's HTTPS requests arrive through a TLS proxy, which may be on
+        // another host.
+        let default_bind_address = if use_relay {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let bind_address = read_ip_env("ALOHOMORA_BIND_ADDRESS", default_bind_address.into())?;
+
         let authorization_timeout = read_timeout_secs_env(
             "ALOHOMORA_AUTH_TIMEOUT_SECS",
             DEFAULT_AUTH_TIMEOUT_SECS,
@@ -47,6 +63,7 @@ impl AppConfig {
             internal_port,
             web_service_url,
             use_relay,
+            bind_address,
             authorization_timeout,
         })
     }
@@ -66,6 +83,15 @@ fn read_port_env(name: &str, default: u16) -> Result<u16> {
         Ok(value) => value
             .parse::<u16>()
             .map_err(|_| Error::ConfigError(format!("{name} must be a valid u16, got `{value}`"))),
+        Err(_) => Ok(default),
+    }
+}
+
+fn read_ip_env(name: &str, default: IpAddr) -> Result<IpAddr> {
+    match env::var(name) {
+        Ok(value) => value.parse::<IpAddr>().map_err(|_| {
+            Error::ConfigError(format!("{name} must be an IP address, got `{value}`"))
+        }),
         Err(_) => Ok(default),
     }
 }
@@ -209,6 +235,37 @@ mod tests {
             config.notification_url(),
             "https://relay.custom.org/send-notification"
         );
+    }
+
+    #[test]
+    fn test_app_config_bind_address() {
+        let _lock = CONFIG_ENV_MUTEX.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            "ALOHOMORA_DOMAIN",
+            "ALOHOMORA_RELAY",
+            "ALOHOMORA_BIND_ADDRESS",
+        ]);
+
+        let bind_address = || AppConfig::from_env().unwrap().bind_address;
+
+        assert_eq!(bind_address(), Ipv4Addr::LOCALHOST);
+
+        env::set_var("ALOHOMORA_RELAY", "false");
+        assert_eq!(bind_address(), Ipv4Addr::UNSPECIFIED);
+
+        env::set_var("ALOHOMORA_BIND_ADDRESS", "127.0.0.1");
+        assert_eq!(bind_address(), Ipv4Addr::LOCALHOST);
+
+        env::set_var("ALOHOMORA_BIND_ADDRESS", "::1");
+        assert_eq!(bind_address(), std::net::Ipv6Addr::LOCALHOST);
+
+        for bad in ["", "localhost", "127.0.0.1:19969"] {
+            env::set_var("ALOHOMORA_BIND_ADDRESS", bad);
+            assert!(
+                matches!(AppConfig::from_env(), Err(Error::ConfigError(_))),
+                "expected ConfigError for `{bad}`"
+            );
+        }
     }
 
     #[test]

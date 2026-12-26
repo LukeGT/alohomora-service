@@ -160,9 +160,9 @@ pub struct SetupApiState {
     done_tx: std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
-pub async fn spawn(config: AppConfig, auth_gate: AuthGate) -> Result<JoinHandle<()>> {
-    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.internal_port));
-    let listener = TcpListener::bind(addr).await?;
+pub async fn spawn(config: AppConfig, auth_gate: AuthGate) -> Result<(JoinHandle<()>, SocketAddr)> {
+    let listener = TcpListener::bind((config.bind_address, config.internal_port)).await?;
+    let addr = listener.local_addr()?;
     info!(
         "Alohomora HTTP server listening on {} for {}:{}",
         addr, config.domain, config.external_port
@@ -170,7 +170,7 @@ pub async fn spawn(config: AppConfig, auth_gate: AuthGate) -> Result<JoinHandle<
 
     let app = router(auth_gate);
 
-    Ok(tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -179,7 +179,8 @@ pub async fn spawn(config: AppConfig, auth_gate: AuthGate) -> Result<JoinHandle<
         {
             error!("Alohomora HTTP server failed: {err}");
         }
-    }))
+    });
+    Ok((handle, addr))
 }
 
 pub fn router(auth_gate: AuthGate) -> Router {
@@ -226,7 +227,7 @@ pub async fn spawn_setup_server(
     let addr = if config.use_relay {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
     } else {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.internal_port))
+        SocketAddr::from((config.bind_address, config.internal_port))
     };
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
@@ -1033,6 +1034,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
 
@@ -1133,6 +1135,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_listens_on_the_configured_bind_address() {
+        let local_key = crate::key_store::generate_random_secret_key().unwrap();
+        let config = crate::config::AppConfig {
+            domain: "alohomora.app".to_string(),
+            external_port: 443,
+            internal_port: 0,
+            web_service_url: "http://127.0.0.1:9".to_string(),
+            use_relay: true,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+            authorization_timeout: std::time::Duration::from_secs(60),
+        };
+        let auth_gate = crate::auth_gate::AuthGate::new(&config, local_key);
+
+        let (server, addr) = super::spawn(config, auth_gate).await.unwrap();
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+
+        // The local unlock tool still reaches it.
+        let challenges = reqwest::get(format!("http://{addr}/alohomora/local/challenges"))
+            .await
+            .unwrap();
+        assert_eq!(challenges.status(), axum::http::StatusCode::OK);
+
+        // Any other loopback address stands in for a non-loopback interface: a wildcard bind
+        // would accept it.
+        let other = std::net::SocketAddr::from(([127, 0, 0, 2], addr.port()));
+        assert!(tokio::net::TcpStream::connect(other).await.is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the env lock must span the whole test
     async fn test_authenticate_request_with_service_uuid_validation() {
         let _env = crate::test_support::ENV_LOCK
@@ -1152,6 +1185,7 @@ mod tests {
             internal_port: 19969,
             web_service_url: "https://alohomora.app".to_string(),
             use_relay: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             authorization_timeout: std::time::Duration::from_secs(60),
         };
         let auth_gate = crate::auth_gate::AuthGate::new(&config, local_key);

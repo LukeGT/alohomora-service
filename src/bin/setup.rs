@@ -92,7 +92,7 @@ async fn main() -> ExitCode {
         let auth_gate = AuthGate::new(&config, local_key.clone());
         let temp_http_server = if !config.use_relay {
             match http_server::spawn(config.clone(), auth_gate.clone()).await {
-                Ok(handle) => Some(handle),
+                Ok((handle, _addr)) => Some(handle),
                 Err(e) => {
                     eprintln!("Error starting authentication server: {}", e);
                     return ExitCode::FAILURE;
