@@ -59,7 +59,7 @@ impl Phones for Requests {
                 let admission = Admission::new(vec![admitted], Some(RelayToken::new([8; 16])));
                 link.listen(admission.unwrap()).await.unwrap();
                 let push_id = PushId::new(phone.push_id);
-                let firebase_id = phone.firebase_id.clone().try_into().unwrap();
+                let firebase_id = PHONE.firebase_id.clone();
                 link.wake(WakeId(1), push_id, firebase_id, 3600, Urgency::High)
                     .await
                     .unwrap();

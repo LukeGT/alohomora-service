@@ -431,9 +431,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let Device::Phone { phone, .. } = self.store.device(device)? else {
             return Err(StoreError::NotFound("phone"));
         };
-        let firebase_id = FirebaseId::try_from(phone.firebase_id)
-            .map_err(|_| StoreError::Damaged("a phone's Firebase ID"))?;
-        Ok((PushId::new(phone.push_id), firebase_id))
+        Ok((PushId::new(phone.push_id), self.store.push_address(device)?))
     }
 
     fn device_with(&self, pin: PhonePin) -> Result<Option<DeviceId>, StoreError> {
@@ -508,13 +506,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 }
             }
             Some(phone_message::Body::PhoneHello(hello)) => {
-                let id = FirebaseId::try_from(hello.firebase_id);
-                let noted = match &id {
-                    Ok(id) => self.store.set_firebase_id(&device, id.as_str()),
-                    Err(_) => Err(StoreError::UnsuitableKey("Firebase ID")),
-                };
+                let noted = FirebaseId::try_from(hello.firebase_id)
+                    .map_err(|error| error.to_string())
+                    .and_then(|id| {
+                        let noted = self.store.set_push_address(&device, &id);
+                        noted.map_err(|error| error.to_string())
+                    });
                 if let Err(error) = noted {
-                    warn!("A phone's new Firebase ID is not noted: {error}");
+                    warn!("Where a phone gets its push messages is not noted: {error}");
                 }
             }
             Some(phone_message::Body::PairRequest(_)) | None => {

@@ -172,7 +172,7 @@ impl Way {
             socket: Socket::new(socket),
             host: self.host.clone(),
         };
-        let firebase_id = phone.phone.firebase_id.clone();
+        let firebase_id = phone.firebase_id.as_str().to_owned();
         session.say(PhoneHello { firebase_id }).await;
         Ok(session)
     }

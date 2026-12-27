@@ -244,6 +244,7 @@ impl<D: Disk> Store<D> {
                 replaces: None,
             };
             new.create(id, &self.keys.seal_device(id, &record)?)?;
+            old.copy_address(new, id)?;
         }
         new.create_check(&self.keys, &new_master.make_check(self.keys.pin())?)?;
         new.sync()

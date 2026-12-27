@@ -11,6 +11,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::sim_disk::SimDisk;
+use crate::boundary::FirebaseId;
 use crate::root_core::{
     ids::{CollectionId, DeviceId, ItemId},
     keys::{
@@ -120,6 +121,7 @@ pub struct TestPhone {
     /// Of the key for TLS.
     pub transport_pkcs8: Vec<u8>,
     pub phone: Phone,
+    pub firebase_id: FirebaseId,
 }
 
 impl TestPhone {
@@ -128,10 +130,10 @@ impl TestPhone {
         Self {
             key: RsaPrivateKey::from_pkcs8_der(&unhex(&vector.private_pkcs8)).unwrap(),
             transport_pkcs8: shared_transport_key(),
+            firebase_id: "cExampleInstallation01".to_owned().try_into().unwrap(),
             phone: Phone {
                 name: "Phone".into(),
                 model: "Model".into(),
-                firebase_id: "cExampleInstallation01".into(),
                 transport_key: TransportKey::from_spki(&unhex(&VECTORS.transport_spki)).unwrap(),
                 fingerprint_key: FingerprintKey::from_spki(&unhex(&vector.public_spki)).unwrap(),
                 relay_token: [1; 16],
@@ -165,6 +167,7 @@ impl TestPhone {
                 push_id: rand::random(),
                 ..self.phone.clone()
             },
+            firebase_id: self.firebase_id.clone(),
         }
     }
 
@@ -268,6 +271,10 @@ pub fn collection_path(id: &CollectionId) -> String {
     format!("{STORE}/collections/{id}")
 }
 
+pub fn push_address_path(id: &DeviceId) -> String {
+    format!("{STORE}/push_addresses/{id}")
+}
+
 pub fn device_path(id: &DeviceId) -> String {
     format!("{STORE}/devices/{id}")
 }
@@ -300,6 +307,8 @@ impl Sample {
             .open_emergency(&emergency, &passphrase(PASSPHRASE))
             .unwrap();
         store.add_device(&master, PHONE.new_device(), None).unwrap();
+        let address = &PHONE.firebase_id;
+        store.set_push_address(&PHONE.id(), address).unwrap();
         let collections =
             [("Default", &["default"][..]), ("Other", &[])].map(|(label, aliases)| {
                 store

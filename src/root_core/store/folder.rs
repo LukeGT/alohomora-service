@@ -7,6 +7,7 @@
 //! | `devices/<device id>` | A device's record |
 //! | `collections/<collection id>` | A collection's record |
 //! | `items/<item id>` | [`StoredItem`]: an item's metadata and its secret |
+//! | `push_addresses/<device id>` | Where a phone gets its push messages. It changes by itself, so it is not in the device's record, whose loss would cost the device |
 //!
 //! Ids are in lower-case hexadecimal. A file whose name ends in `.new` was never completed.
 
@@ -41,22 +42,29 @@ const CHECK_VALUE: &str = "the check value";
 /// Every item that can be read, by its id.
 pub type Items = BTreeMap<ItemId, Item>;
 
-/// The three folders inside, each with files of one kind.
+/// The folders inside, each with files of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Devices,
     Collections,
     Items,
+    PushAddresses,
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::Devices, Self::Collections, Self::Items];
+    const ALL: [Self; 4] = [
+        Self::Devices,
+        Self::Collections,
+        Self::Items,
+        Self::PushAddresses,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Devices => "devices",
             Self::Collections => "collections",
             Self::Items => "items",
+            Self::PushAddresses => "push_addresses",
         }
     }
 }
@@ -188,7 +196,31 @@ pub trait RecordId: Copy + Ord + fmt::Display {
 
     /// Strict, so that a file has one name only.
     fn parse(name: &str) -> Option<Self>;
+}
+
+/// One whose file somebody has to look at if it cannot be read.
+pub trait Reported: RecordId {
     fn unreadable(self) -> Problem;
+}
+
+/// Names the file with a phone's push address.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PushAddressId(pub DeviceId);
+
+impl fmt::Display for PushAddressId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl RecordId for PushAddressId {
+    const KIND: Kind = Kind::PushAddresses;
+    const NAME: &'static str = "push address";
+    const DAMAGED: &'static str = "a push address";
+
+    fn parse(name: &str) -> Option<Self> {
+        DeviceId::parse(name).map(Self)
+    }
 }
 
 macro_rules! record_id {
@@ -201,7 +233,9 @@ macro_rules! record_id {
             fn parse(name: &str) -> Option<Self> {
                 parse_hex(name).map(Self::from_bytes)
             }
+        }
 
+        impl Reported for $id {
             fn unreadable(self) -> Problem {
                 Problem::$problem(self)
             }
@@ -225,7 +259,7 @@ record_id!(
 );
 record_id!(ItemId, Items, "item", "an item", UnreadableItem);
 
-/// The names in one of the three folders.
+/// The names in one of the folders.
 struct Names<I> {
     ids: BTreeSet<I>,
     /// Of files that were never completed.
@@ -388,7 +422,7 @@ impl<D: Disk> Folder<'_, D> {
             })
     }
 
-    /// Removes files that were never completed, in one of the three folders.
+    /// Removes files that were never completed, in one of the folders.
     fn clean<I: RecordId>(&self) -> Result<()> {
         let directory = self.directory(I::KIND);
         for name in self.names::<I>()?.unfinished {
@@ -407,6 +441,8 @@ impl<D: Disk> Folder<'_, D> {
             self.clean::<DeviceId>(),
             self.clean::<CollectionId>(),
             self.clean::<ItemId>(),
+            self.clean::<PushAddressId>(),
+            self.remove_stray_addresses(),
         ];
         for error in checks.into_iter().chain(folders).filter_map(Result::err) {
             log::warn!("Could not tidy up: {error}");
@@ -423,6 +459,7 @@ impl<D: Disk> Folder<'_, D> {
             self.empty::<DeviceId>(),
             self.empty::<CollectionId>(),
             self.empty::<ItemId>(),
+            self.empty::<PushAddressId>(),
         ];
         let checks = CHECKS.map(disk::temporary);
         let names = [HOST_KEY].into_iter().chain(CHECKS);
@@ -564,17 +601,38 @@ impl<D: Disk> Folder<'_, D> {
         keys.open_device(id, &self.read(id)?)
     }
 
-    pub fn set_firebase_id(&self, keys: &HostKeys, id: &DeviceId, firebase_id: &str) -> Result<()> {
-        self.device(keys, id)?;
-        let mut record = self.device_record(keys, id)?;
-        let Device::Phone { phone, .. } = &mut record.device else {
-            return Err(StoreError::NotFound("phone"));
-        };
-        if phone.firebase_id == firebase_id {
-            return Ok(());
+    /// Says how many files of the device itself there were. From then on it can approve nothing.
+    pub fn remove_device(&self, id: &DeviceId) -> Result<usize> {
+        let count = self.remove([*id])?;
+        if let Err(error) = self.remove([PushAddressId(*id)]) {
+            // It is of no use without the device, and the next start removes it.
+            log::warn!("Could not delete a push address: {error}");
         }
-        phone.firebase_id = firebase_id.to_owned();
-        self.write(id, &keys.seal_device(id, &record)?)
+        Ok(count)
+    }
+
+    /// Those that a crash left without their device.
+    fn remove_stray_addresses(&self) -> Result<()> {
+        for id in self.ids::<PushAddressId>()? {
+            if !self.exists(&id.0)? {
+                self.remove([id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a phone's address along to a new folder, if it can be read. Without it, the phone gets
+    /// no push message until it has connected again.
+    pub fn copy_address(&self, new: &Self, id: &DeviceId) -> Result<()> {
+        let id = PushAddressId(*id);
+        match self.read(&id) {
+            Ok(address) => new.create(&id, &address),
+            Err(StoreError::NotFound(_)) => Ok(()),
+            Err(error) => {
+                log::warn!("Left out a push address: {error}");
+                Ok(())
+            }
+        }
     }
 
     /// Whether this device took the place of one whose file is not known to be gone.
@@ -623,7 +681,7 @@ impl<D: Disk> Folder<'_, D> {
                 continue;
             };
             if let Some(old) = record.replaces {
-                self.remove([old])?;
+                self.remove_device(&old)?;
                 let finished = DeviceRecord {
                     replaces: None,
                     ..record
@@ -635,7 +693,7 @@ impl<D: Disk> Folder<'_, D> {
     }
 
     /// Everything of one kind, without what cannot be read. That is logged each time.
-    fn read_each<I: RecordId, T>(&self, read: impl Fn(&I) -> Result<T>) -> Result<Readable<T>> {
+    fn read_each<I: Reported, T>(&self, read: impl Fn(&I) -> Result<T>) -> Result<Readable<T>> {
         let mut readable = Readable {
             records: vec![],
             problems: vec![],
@@ -771,7 +829,7 @@ impl<D: Disk> Folder<'_, D> {
         match self.ids::<ItemId>() {
             Ok(ids) => {
                 let unreadable = ids.into_iter().filter(|id| !items.contains_key(id));
-                problems.extend(unreadable.map(RecordId::unreadable));
+                problems.extend(unreadable.map(Reported::unreadable));
             }
             Err(_) => problems.push(Problem::UnusableFolder(Kind::Items)),
         }
@@ -779,6 +837,7 @@ impl<D: Disk> Folder<'_, D> {
         problems.extend(self.unexpected::<DeviceId>());
         problems.extend(self.unexpected::<CollectionId>());
         problems.extend(self.unexpected::<ItemId>());
+        problems.extend(self.unexpected::<PushAddressId>());
         problems
     }
 

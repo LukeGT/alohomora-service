@@ -319,9 +319,11 @@ fn a_failed_sync_that_leaves_a_read_only_file_system() {
                 Err(StoreError::Unconfirmed(_)) => {
                     assert!(matches!(store.items(), Err(StoreError::Closed)));
                 }
-                // After a rotation, only deleting the old folder can fail without an error.
+                // Without an error, only deleting the old folder after a rotation can fail, or
+                // deleting a push address after its device.
                 result => {
-                    assert!(result.is_err() || name == "rotate", "{name}, step {steps}");
+                    let may_be_quiet = ["rotate", "revoke device"].contains(&name);
+                    assert!(result.is_err() || may_be_quiet, "{name}, step {steps}");
                     let now = read_all(&store);
                     assert!(now == before || result.is_ok() || is_allowed(name, &before.0, &now.0));
                     assert_eq!(read_all(&open(&disk.copy()).unwrap()), now);
@@ -337,6 +339,8 @@ fn a_failed_sync_that_leaves_a_read_only_file_system() {
                 assert_eq!(store.problems().unwrap(), []);
                 let now = read_all(&store);
                 let rotated = name == "rotate" && now.0 == before.0;
+                let is_done = now != before;
+                assert!(is_done || name != "revoke device" || result.is_err());
                 assert!(
                     now == before || rotated || is_allowed(name, &before.0, &now.0),
                     "{name}, step {steps}, {crash:?}"

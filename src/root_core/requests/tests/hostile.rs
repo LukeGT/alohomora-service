@@ -375,29 +375,62 @@ fn hello() -> PhoneHello {
     }
 }
 
+/// The next wake that the core orders, passing over anything else.
+async fn next_wake(hostile: &mut Hostile) -> (WakeId, FirebaseId) {
+    loop {
+        if let ToNetwork::Command(Command::Wake {
+            wake, firebase_id, ..
+        }) = hostile.next().await
+        {
+            return (wake, firebase_id);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_phone_says_by_which_id_it_is_found() {
     let mut hostile = Hostile::new().await;
-    let id_in = |store: &Store<SimDisk>| match store.device(&PHONE.id()).unwrap() {
-        Device::Phone { phone, .. } => phone.firebase_id,
-        Device::Emergency { .. } => panic!("not a phone"),
-    };
-    let old = id_in(&hostile.store);
+    let id_in = |store: &Store<SimDisk>| store.push_address(&PHONE.id()).unwrap();
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
-    // One that the relay would close the whole connection for.
+    // The relay would close the whole connection for the first.
     let wrong = PhoneHello {
         firebase_id: "not an id".into(),
     };
-    hostile.say(PHONES_CONNECTION, wrong).await;
-    let (ticket, shows) = hostile.asked(sudo()).await;
-    assert_eq!(id_in(&hostile.store), old);
-
-    hostile.say(PHONES_CONNECTION, hello()).await;
-    let received = shows.received(Shown::Notified);
-    hostile.say(PHONES_CONNECTION, received).await;
-    status_is(&mut ticket.status(), Status::Reached).await;
-    assert_eq!(id_in(&hostile.store), hello().firebase_id);
+    let new = hello().firebase_id;
+    let old = PHONE.firebase_id.as_str().to_owned();
+    for (hello, expected) in [(wrong, old), (hello(), new)] {
+        let (ticket, shows) = hostile.asked(sudo()).await;
+        hostile.say(PHONES_CONNECTION, hello).await;
+        // The core takes one after the other, so with this it has also dealt with the first.
+        let received = shows.received(Shown::Notified);
+        hostile.say(PHONES_CONNECTION, received).await;
+        status_is(&mut ticket.status(), Status::Reached).await;
+        assert_eq!(id_in(&hostile.store).as_str(), expected);
+    }
     assert!(PHONE.unlock(&hostile.store).is_ok());
+}
+
+#[tokio::test]
+async fn a_phone_without_an_address_gets_no_push_until_it_has_connected() {
+    let sample = Sample::new();
+    sample.disk.take(&push_address_path(&PHONE.id()));
+    let store = open(&sample.disk).unwrap();
+    let mut hostile = Hostile::with(Arc::new(store)).await;
+    let ticket = hostile.requests.ask(sudo()).await.unwrap();
+    let wake = timeout(Duration::from_secs(2), next_wake(&mut hostile));
+    assert!(wake.await.is_err());
+    // It can still answer.
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    hostile.say(PHONES_CONNECTION, hello()).await;
+    let pending = hostile.pending().await;
+    let shows = check(&PHONE, &hostile.host, pending).unwrap();
+    hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+    assert!(matches!(ticket.ended().await, Ended::Approved(_)));
+    let connection = PHONES_CONNECTION;
+    hostile.send(FromNetwork::PhoneGone { connection }).await;
+    let _next = hostile.requests.ask(sudo()).await.unwrap();
+    let (_, firebase_id) = next_wake(&mut hostile).await;
+    assert_eq!(firebase_id.as_str(), hello().firebase_id);
 }
 
 #[tokio::test]
@@ -409,14 +442,9 @@ async fn the_wake_names_only_the_phone() {
         matches!(&listen, ToNetwork::Command(Command::Listen(admission))
             if admission.phones().len() == 1 && admission.pairing().is_none())
     );
-    let ToNetwork::Command(Command::Wake {
-        wake, firebase_id, ..
-    }) = hostile.next().await
-    else {
-        panic!("no wake");
-    };
+    let (wake, firebase_id) = next_wake(&mut hostile).await;
     assert_eq!(wake, WakeId(1));
-    assert_eq!(firebase_id.as_str(), PHONE.phone.firebase_id);
+    assert_eq!(firebase_id, PHONE.firebase_id);
     let outcome = WakeOutcome::DayUsedUp;
     hostile
         .send(FromNetwork::WakeResult { wake, outcome })

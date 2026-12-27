@@ -34,6 +34,7 @@ pub mod label {
     pub const METADATA_KEY: &str = "alohomora metadata key";
     pub const ITEM: &str = "alohomora item";
     pub const COLLECTION: &str = "alohomora collection";
+    pub const PUSH_ADDRESS: &str = "alohomora push address";
     pub const DEVICE_RECORD_KEY: &str = "alohomora device record key";
     pub const DEVICE_RECORD: &str = "alohomora device record";
     pub const RELAY_HOST: &str = "alohomora relay host";

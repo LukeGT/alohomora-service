@@ -170,7 +170,6 @@ for name, public in KEYS["fingerprint"].items():
     phone = {
         "name": "Example phone",
         "model": "Example model",
-        "firebase_id": "example-firebase-id",
         "transport_key": b64(bytes.fromhex(KEYS["transport"]["publicSpki"])),
         "fingerprint_key": b64(bytes.fromhex(public["publicSpki"])),
         "relay_token": b64(seeded("relay token", 16)),
@@ -183,6 +182,9 @@ for name, public in KEYS["fingerprint"].items():
     if name == "rsa2048":
         replacement = {"phone": phone | {"replaces": b64(EMERGENCY_ID)}}
         seal("device-replacement", device_key, compact(replacement), *aad)
+    if name == "rsa2048":
+        address = compact({"firebase_id": "cExampleInstallation01"})
+        seal("push-address", metadata_key, address, b"alohomora push address", device_id)
     phones[name] = {
         "privatePkcs8": public["privatePkcs8"],
         "publicSpki": public["publicSpki"],

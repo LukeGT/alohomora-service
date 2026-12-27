@@ -6,6 +6,7 @@ mod faults;
 mod never_sent;
 pub(crate) mod never_stored;
 mod process;
+mod push_address;
 pub(crate) mod sim_disk;
 mod store;
 pub(crate) mod support;

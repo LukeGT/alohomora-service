@@ -52,7 +52,7 @@ async fn only_push(relay: &Relay, phone: &TestPhone) {
     let pushes = relay.pushed(1).await;
     assert_eq!(pushes.len(), 1);
     assert_eq!(pushes[0].push_id, phone.phone.push_id);
-    assert_eq!(pushes[0].firebase_id, phone.phone.firebase_id);
+    assert_eq!(pushes[0].firebase_id, phone.firebase_id.as_str());
     assert!(pushes[0].is_urgent && pushes[0].ttl_seconds > 3590);
 }
 
