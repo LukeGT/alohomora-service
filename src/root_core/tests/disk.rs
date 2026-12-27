@@ -2,6 +2,7 @@
 
 use std::{
     fs::{self, Permissions},
+    io,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -102,6 +103,11 @@ fn links_and_other_things_in_place_of_files() {
 
         replace(&item_path(&item));
         let before = fs::read(&outside).unwrap();
+        let read = dir.open().unwrap().read("store/items", &item.to_string());
+        let is_link = what == "symbolic link";
+        assert!(
+            matches!(read, Err(error) if is_link || error.kind() == io::ErrorKind::InvalidData)
+        );
         let store = reopen(&dir).unwrap();
         assert_eq!(store.problems().unwrap(), [Problem::UnreadableItem(item)]);
         let master = store

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
+    disk::{Disk, ROOT},
     ids::{CollectionId, DeviceId, ItemId},
     store::{records, Kind, Problem, Store, SEALED_LOCAL_KEY, STORE},
     StoreError,
@@ -314,6 +315,15 @@ fn without_the_check_value_no_secret_is_released() {
         assert_eq!(disk.all_contents(), files);
     }
 
+    // Without items either, it still has devices to lose.
+    let disk = SimDisk::default();
+    let store = create(&disk).unwrap();
+    store.enrol_first_device(PHONE.new_device()).unwrap();
+    disk.take(MASTER_CHECK);
+    let files = disk.all_contents();
+    assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
+    assert_eq!(disk.all_contents(), files);
+
     // The same if every device is gone.
     let disk = sample.disk.copy();
     for id in [PHONE.id(), sample.emergency] {
@@ -366,7 +376,17 @@ fn unexpected_files_are_left_alone() {
         assert_eq!(disk.contents(&path), b"a stray file");
     }
 
-    // One that turns up in a folder that is being deleted is not deleted either.
+    // One that turned up in a folder that was being deleted is not deleted either.
+    let disk = sample.disk.copy();
+    disk.create_directory(ROOT, "store.new").unwrap();
+    disk.create_directory("store.new", "items").unwrap();
+    disk.put("store.new/items/notes", "a stray file");
+    disk.put(&format!("store.new/items/{id}"), "an old item");
+    open(&disk).unwrap();
+    assert_eq!(disk.contents("store.new/items/notes"), b"a stray file");
+    assert_eq!(disk.files().len(), sample.disk.files().len() + 1);
+
+    // Nor one in place of that folder.
     let disk = sample.disk.copy();
     disk.put("store.new", "a stray file");
     let mut store = open(&disk).unwrap();
