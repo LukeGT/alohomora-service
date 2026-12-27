@@ -86,8 +86,9 @@ impl LinkState {
         self.wakes.iter().flat_map(BTreeMap::values).min().copied()
     }
 
-    /// Ends the state. Returns the wakes that nobody will answer any more.
+    /// Ends the state: no phone is connected any more. Returns the wakes that nobody will answer.
     pub fn close(&mut self) -> Vec<WakeId> {
+        self.phones.clear();
         self.wakes
             .take()
             .into_iter()

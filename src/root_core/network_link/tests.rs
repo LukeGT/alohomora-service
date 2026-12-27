@@ -552,8 +552,10 @@ async fn every_wake_gets_one_event() {
     let answered = Event::WakeResult(WakeId(2), WakeOutcome::Sent);
     assert_eq!(hostile.event().await, answered);
     // The same answer again is one that nobody waits for.
+    assert_eq!(link.phones(), [phone(1)]);
     hostile.send(&wake_result(2)).await;
     let (error, _, events) = hostile.end().await;
+    assert_eq!(link.phones(), []);
     assert!(matches!(error, LinkError::UnknownWake), "{error}");
     let unanswered = [1, 3].map(|id| Event::WakeUnanswered(WakeId(id)));
     assert_eq!(events[..2], unanswered);
