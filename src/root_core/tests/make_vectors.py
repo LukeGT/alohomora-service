@@ -180,9 +180,6 @@ for name, public in KEYS["fingerprint"].items():
     }
     aad = (b"alohomora device record", device_id)
     seal(f"device-{name}", device_key, compact({"phone": phone}), *aad)
-    if name == "rsa2048":
-        replacement = {"phone": phone | {"replaces": b64(EMERGENCY_ID)}}
-        seal("device-replacement", device_key, compact(replacement), *aad)
     phones[name] = {
         "privatePkcs8": public["privatePkcs8"],
         "publicSpki": public["publicSpki"],

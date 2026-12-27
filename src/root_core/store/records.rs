@@ -121,17 +121,6 @@ pub enum Device {
     },
 }
 
-/// What a device's file says.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DeviceRecord {
-    pub device: Device,
-    /// The device whose place this one took, for as long as that one's file is not known to be
-    /// gone. From the moment that this is on the disk, the other can approve nothing.
-    ///
-    /// Whoever writes the record again has to keep it.
-    pub replaces: Option<DeviceId>,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum StoredDevice {
@@ -150,21 +139,13 @@ enum StoredDevice {
         attestation: Attestation,
         #[serde(with = "base64_bytes")]
         sealed_master: Vec<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replaces: Option<StoredDeviceId>,
     },
     Emergency {
         name: String,
         #[serde(with = "base64_bytes")]
         record: Vec<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replaces: Option<StoredDeviceId>,
     },
 }
-
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-struct StoredDeviceId(#[serde(with = "base64_bytes")] [u8; 32]);
 
 /// An item's file. The metadata is under the local key and the secret under the master key, and
 /// the secret is bound to this collection and to exactly this metadata.
@@ -219,13 +200,10 @@ impl Device {
             Self::Emergency { name, .. } => name,
         }
     }
-}
 
-impl DeviceRecord {
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let replaces = self.replaces.map(|id| StoredDeviceId(*id.as_bytes()));
-        encode(&match &self.device {
-            Device::Phone {
+        encode(&match self {
+            Self::Phone {
                 phone,
                 sealed_master,
             } => StoredDevice::Phone {
@@ -238,12 +216,10 @@ impl DeviceRecord {
                 push_id: phone.push_id,
                 attestation: phone.attestation.clone(),
                 sealed_master: sealed_master.as_bytes().to_vec(),
-                replaces,
             },
-            Device::Emergency { name, record } => StoredDevice::Emergency {
+            Self::Emergency { name, record } => StoredDevice::Emergency {
                 name: name.clone(),
                 record: record.to_bytes(),
-                replaces,
             },
         })
     }
@@ -254,7 +230,7 @@ impl DeviceRecord {
         least: Argon2Cost,
     ) -> Result<Self> {
         let damaged = || StoreError::Damaged(DEVICE);
-        let (device, replaces) = match decode(bytes, DEVICE)? {
+        match decode(bytes, DEVICE)? {
             StoredDevice::Phone {
                 name,
                 model,
@@ -265,13 +241,12 @@ impl DeviceRecord {
                 push_id,
                 attestation,
                 sealed_master,
-                replaces,
             } => {
                 let fingerprint_key = FingerprintKey::from_spki(&fingerprint_key)?;
                 if fingerprint_key.device_id() != *id {
                     return Err(damaged());
                 }
-                let device = Device::Phone {
+                Ok(Self::Phone {
                     sealed_master: SealedMaster::from_record(sealed_master, &fingerprint_key)
                         .ok_or_else(damaged)?,
                     phone: Phone {
@@ -284,21 +259,12 @@ impl DeviceRecord {
                         push_id,
                         attestation,
                     },
-                };
-                (device, replaces)
+                })
             }
-            StoredDevice::Emergency {
+            StoredDevice::Emergency { name, record } => Ok(Self::Emergency {
                 name,
-                record,
-                replaces,
-            } => {
-                let record = EmergencyRecord::from_bytes(&record, least).ok_or_else(damaged)?;
-                (Device::Emergency { name, record }, replaces)
-            }
-        };
-        Ok(Self {
-            device,
-            replaces: replaces.map(|id| DeviceId::from_bytes(id.0)),
-        })
+                record: EmergencyRecord::from_bytes(&record, least).ok_or_else(damaged)?,
+            }),
+        }
     }
 }

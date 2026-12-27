@@ -2,13 +2,14 @@
 //! and a replacement of a device that cannot be finished.
 
 use super::{
-    crash::{for_each_operation, is_allowed, read_all},
-    sim_disk::{Crash, Fault},
+    crash::{for_each_operation, is_allowed, read_all, CRASHES},
+    sim_disk::{Crash, Fault, SimDisk},
     support::*,
 };
 use crate::root_core::{
+    ids::DeviceId,
     keys::InnerBlob,
-    store::{Problem, Store},
+    store::{Device, Problem, Store},
     StoreError,
 };
 
@@ -217,7 +218,7 @@ fn unfinished_replacement() -> (Sample, InnerBlob) {
     unreachable!()
 }
 
-fn assert_only_the_new_one_approves(store: &Store<super::sim_disk::SimDisk>, old: &InnerBlob) {
+fn assert_only_the_new_one_approves(store: &Store<SimDisk>, old: &InnerBlob) {
     assert!(OTHER_PHONE.unlock(store).is_ok());
     assert!(matches!(
         store.open_inner_blob(&PHONE.id(), old),
@@ -235,7 +236,10 @@ fn assert_only_the_new_one_approves(store: &Store<super::sim_disk::SimDisk>, old
 fn a_replaced_device_approves_nothing_while_its_file_is_still_there() {
     let (sample, old) = unfinished_replacement();
     let disk = &sample.disk;
-    let unfinished = [Problem::UnfinishedReplacement(PHONE.id())];
+    let unfinished = [Problem::UnfinishedReplacement {
+        new: OTHER_PHONE.id(),
+        old: PHONE.id(),
+    }];
 
     // In the running store, and in one that starts while the disk still refuses.
     assert_only_the_new_one_approves(&sample.store, &old);
@@ -267,36 +271,281 @@ fn a_replaced_device_approves_nothing_while_its_file_is_still_there() {
     assert_eq!(sample.store.devices().unwrap().len(), 1);
 }
 
-/// Whether the unread record names another device is not known, so no other may approve.
+/// Whatever is wrong with the new file, its name says enough.
 #[test]
-fn an_unread_new_record_does_not_let_the_old_device_approve() {
+fn an_unreadable_new_record_does_not_let_the_old_device_approve() {
     let (sample, old) = unfinished_replacement();
-    let new = device_path(&OTHER_PHONE.id());
-    let store = open(&sample.disk).unwrap();
-    let is_named =
-        |error: StoreError| matches!(error, StoreError::File { path, .. } if path == new);
-    let unread = || sample.disk.fail_reads(Some(&new), 0, 1);
-    for store in [&sample.store, &store] {
-        unread();
-        assert!(is_named(store.device(&PHONE.id()).err().unwrap()));
-        unread();
-        let result = store.open_inner_blob(&PHONE.id(), &old);
-        assert!(is_named(result.err().unwrap()));
-        unread();
-        assert!(is_named(store.devices().err().unwrap()));
-        // Nor may the new one be removed, or the old one be added again.
-        sample.disk.fail_reads(Some(&new), 0, 2);
-        let files = sample.disk.all_contents();
-        assert!(store.revoke_device(&OTHER_PHONE.id()).is_err());
-        assert_eq!(sample.disk.all_contents(), files);
-        sample.disk.fail_reads(None, 0, 0);
-        assert_only_the_new_one_approves(store, &old);
-    }
     sample.disk.repair();
-    let master = OTHER_PHONE.unlock(&store).unwrap();
-    unread();
-    let result = store.add_device(&master, PHONE.new_device(), None);
-    assert!(is_named(result.err().unwrap()));
+    let new = replacement_path(&OTHER_PHONE.id(), &PHONE.id());
+    let old_path = device_path(&PHONE.id());
+    assert!(sample.disk.files().contains(&new));
+    for is_damaged in [true, false] {
+        let disk = sample.disk.copy();
+        if is_damaged {
+            disk.put(&new, "damaged");
+        } else {
+            disk.fail_reads(Some(&new), 0, usize::MAX);
+        }
+        let files = disk.all_contents();
+        let store = open(&disk).unwrap();
+        let old_is_refused = |store: &Store<_>| {
+            let result = store.open_inner_blob(&PHONE.id(), &old);
+            assert!(matches!(result, Err(StoreError::NotFound(_))));
+            assert!(store.device(&PHONE.id()).is_err());
+            // Everybody else goes on.
+            let ids: Vec<_> = store.devices().unwrap().iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, [sample.emergency]);
+        };
+        old_is_refused(&store);
+        let problems = store.problems().unwrap();
+        assert_eq!(
+            problems,
+            [
+                Problem::UnreadableDevice(OTHER_PHONE.id()),
+                Problem::UnfinishedReplacement {
+                    new: OTHER_PHONE.id(),
+                    old: PHONE.id()
+                },
+            ]
+        );
+        // Nothing is deleted by itself, and a rotation waits.
+        let master = store
+            .open_emergency(&sample.emergency, &passphrase(PASSPHRASE))
+            .unwrap();
+        let mut store = store;
+        let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert!(matches!(result, Err(StoreError::RotationBlocked(_))));
+        assert_eq!(disk.all_contents(), files);
+
+        // Each way out, on a disk of its own. The old one never comes back by itself.
+        let copy = || {
+            let copy = disk.copy();
+            if !is_damaged {
+                copy.fail_reads(Some(&new), 0, usize::MAX);
+            }
+            copy
+        };
+        let on_copy = |act: &dyn Fn(&Store<_>)| {
+            let disk = copy();
+            let store = open(&disk).unwrap();
+            act(&store);
+            for store in [store, open(&disk).unwrap()] {
+                let result = store.open_inner_blob(&PHONE.id(), &old);
+                assert!(result.is_err());
+            }
+            open(&disk).unwrap()
+        };
+        let store = on_copy(&|store| store.revoke_device(&OTHER_PHONE.id()).unwrap());
+        assert_eq!(store.devices().unwrap().len(), 1);
+        on_copy(&|store| store.revoke_device(&PHONE.id()).unwrap());
+        let store = on_copy(&|store| {
+            let result = store.add_device(&master, OTHER_PHONE.new_device(), Some(&PHONE.id()));
+            // One that is only unread may be intact, and is not overwritten.
+            assert_eq!(result.is_ok(), is_damaged, "{result:?}");
+        });
+        assert_eq!(store.device(&OTHER_PHONE.id()).is_ok(), is_damaged);
+
+        // Added again, the old device is a new one, and stays.
+        let disk = copy();
+        let store = open(&disk).unwrap();
+        store.add_device(&master, PHONE.new_device(), None).unwrap();
+        for store in [store, open(&disk).unwrap()] {
+            assert!(PHONE.unlock(&store).is_ok());
+        }
+        assert!(!disk.files().contains(&new));
+        assert!(disk.files().contains(&old_path));
+    }
+}
+
+/// Luke's rule: one bad file costs only that phone, whatever is bad about it.
+#[test]
+fn a_device_file_that_the_disk_cannot_read_costs_only_that_device() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let phone = OTHER_PHONE.new_device();
+    sample.store.add_device(&master, phone, None).unwrap();
+    let bad = device_path(&OTHER_PHONE.id());
+    sample.disk.fail_reads(Some(&bad), 0, usize::MAX);
+    for store in [&sample.store, &open(&sample.disk).unwrap()] {
+        assert_eq!(store.devices().unwrap().len(), 2);
+        assert!(PHONE.unlock(store).is_ok());
+        assert!(store
+            .open_emergency(&sample.emergency, &passphrase(PASSPHRASE))
+            .is_ok());
+        assert_eq!(
+            store.problems().unwrap(),
+            [Problem::UnreadableDevice(OTHER_PHONE.id())]
+        );
+        // Adding it now could overwrite an intact record.
+        let result = store.add_device(&master, OTHER_PHONE.new_device(), None);
+        assert!(matches!(result, Err(StoreError::File { path, .. }) if path == bad));
+    }
+    // Neither it nor another one needs to be readable to be removed.
+    sample.store.revoke_device(&OTHER_PHONE.id()).unwrap();
+    assert_eq!(sample.store.problems().unwrap(), []);
+}
+
+/// Renames a file past the store.
+fn rename(disk: &SimDisk, from: &str, to: &str) {
+    disk.put(to, disk.contents(from));
+    disk.take(from);
+}
+
+/// Two at once, and a crash at every step of finishing them, by a start and by a rotation.
+#[test]
+fn unfinished_replacements_survive_a_crash_at_every_step() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let old_blob = InnerBlob::from_answer(PHONE.raw_blob(&sample.store)).unwrap();
+    let new_emergency = {
+        let device = emergency(PASSPHRASE);
+        sample.store.add_device(&master, device, None).unwrap()
+    };
+    let store = &sample.store;
+    store
+        .add_device(&master, OTHER_PHONE.new_device(), None)
+        .unwrap();
+    // As they are after the first write of each.
+    for (new, old) in [
+        (OTHER_PHONE.id(), PHONE.id()),
+        (new_emergency, sample.emergency),
+    ] {
+        let path = replacement_path(&new, &old);
+        rename(&sample.disk, &device_path(&new), &path);
+    }
+
+    let check = |store: &Store<SimDisk>, what: &str| {
+        let ids: Vec<_> = store.devices().unwrap().iter().map(|(id, _)| *id).collect();
+        let mut expected = [OTHER_PHONE.id(), new_emergency];
+        expected.sort();
+        assert_eq!(ids, expected, "{what}");
+        assert!(store.open_inner_blob(&PHONE.id(), &old_blob).is_err());
+        assert!(OTHER_PHONE.unlock(store).is_ok(), "{what}");
+    };
+    check(&sample.store, "before");
+    for rotates in [false, true] {
+        for steps in 0.. {
+            let what = format!("rotates: {rotates}, step {steps}");
+            let disk = sample.disk.copy();
+            if rotates {
+                // Opened while nothing can be changed, so that the rotation has to finish them.
+                disk.fail_after(0, Fault::ReadOnly);
+            } else {
+                disk.crash_after(steps);
+            }
+            let result = open(&disk).and_then(|mut store| {
+                if rotates {
+                    disk.repair();
+                    disk.crash_after(steps);
+                    store.rotate(&master, &keep(new_emergency, PASSPHRASE))?;
+                }
+                check(&store, &what);
+                Ok(())
+            });
+            for crash in CRASHES {
+                let found = disk.after(crash);
+                let store = open(&found).unwrap();
+                check(&store, &what);
+                assert_eq!(store.problems().unwrap(), [], "{what}");
+                let [phone, emergency] = [PHONE.id(), sample.emergency].map(|id| device_path(&id));
+                assert!(!found.files().contains(&phone));
+                assert!(!found.files().contains(&emergency));
+            }
+            if !disk.has_crashed() {
+                result.unwrap();
+                break;
+            }
+        }
+    }
+}
+
+/// Somebody who can make such a name can delete files as well. The name does less: it is reported,
+/// nothing is deleted, and it can be undone.
+#[test]
+fn stray_replacement_names_delete_nothing() {
+    let sample = Sample::new();
+    let nobody = DeviceId::from_bytes([0xab; 32]);
+    let (phone, emergency) = (PHONE.id(), sample.emergency);
+    let record_of_phone = sample.disk.contents(&device_path(&phone));
+    // Junk from nobody, and a copy of a real record beside the original.
+    for (new, contents) in [(nobody, b"junk".to_vec()), (phone, record_of_phone)] {
+        let path = replacement_path(&new, &emergency);
+        let disk = sample.disk.copy();
+        disk.put(&path, contents);
+        let files = disk.all_contents();
+        let mut store = open(&disk).unwrap();
+        assert!(store.device(&emergency).is_err());
+        let master = PHONE.unlock(&store).unwrap();
+        let unfinished = Problem::UnfinishedReplacement {
+            new,
+            old: emergency,
+        };
+        assert!(store.problems().unwrap().contains(&unfinished));
+        assert!(matches!(
+            store.rotate(&master, &[].into()),
+            Err(StoreError::RotationBlocked(_))
+        ));
+        assert_eq!(disk.all_contents(), files);
+        // Moved away, it leaves no trace.
+        disk.take(&path);
+        assert!(store.device(&emergency).is_ok());
+        assert_eq!(store.problems().unwrap(), []);
+    }
+
+    // Two that name each other, and a chain: nobody comes back, and nothing is deleted.
+    let disk = sample.disk.copy();
+    let paths = [(phone, emergency), (emergency, phone)].map(|(a, b)| replacement_path(&a, &b));
+    rename(&disk, &device_path(&phone), &paths[0]);
+    rename(&disk, &device_path(&emergency), &paths[1]);
+    let files = disk.all_contents();
+    let store = open(&disk).unwrap();
+    assert!(store.devices().unwrap().is_empty());
+    assert_eq!(disk.all_contents(), files);
+
+    // Not quite our names say nothing.
+    for name in [
+        format!("{phone}.replaces.{phone}"),
+        format!("{phone}.replaces."),
+        format!(".replaces.{phone}"),
+        format!("{phone}.replaces.{emergency}.replaces.{emergency}"),
+        format!("{nobody}.REPLACES.{phone}"),
+        format!("{}.replaces.{phone}", nobody.to_string().to_uppercase()),
+    ] {
+        let disk = sample.disk.copy();
+        disk.put(&format!("store/devices/{name}"), "stray");
+        let store = open(&disk).unwrap();
+        assert_eq!(store.devices().unwrap().len(), 2, "{name}");
+        let stray = Problem::UnexpectedName {
+            directory: "store/devices".into(),
+            name,
+        };
+        assert_eq!(store.problems().unwrap(), [stray]);
+    }
+    // An item can have no such name.
+    let path = replacement_path(&nobody, &phone).replace("devices", "items");
+    sample.disk.put(&path, "stray");
+    assert_eq!(sample.store.problems().unwrap().len(), 1);
+}
+
+/// The first of a chain is finished before the second, so that no middle one comes back.
+#[test]
+fn a_chain_of_replacements_is_finished_in_order() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let phone = OTHER_PHONE.new_device();
+    sample.store.add_device(&master, phone, None).unwrap();
+    let (first, second, third) = (sample.emergency, PHONE.id(), OTHER_PHONE.id());
+    for (new, old) in [(second, first), (third, second)] {
+        rename(
+            &sample.disk,
+            &device_path(&new),
+            &replacement_path(&new, &old),
+        );
+    }
+    let store = open(&sample.disk).unwrap();
+    let devices = store.devices().unwrap();
+    assert!(matches!(&devices[..], [(id, Device::Phone { .. })] if *id == third));
+    assert_eq!(store.problems().unwrap(), []);
 }
 
 /// A sync fails, and Linux makes the file system read-only. What was not synced may be lost.
@@ -372,8 +621,7 @@ fn a_replaced_device_can_be_added_again_at_once() {
     assert!(PHONE.unlock(&open(&sample.disk).unwrap()).is_ok());
 }
 
-/// A rotation carries over neither the replaced device nor the note about it, also if it is the
-/// first thing that happens.
+/// A rotation does not carry over the replaced device, also if it is the first thing that happens.
 #[test]
 fn a_rotation_finishes_a_replacement() {
     let (mut sample, old) = unfinished_replacement();

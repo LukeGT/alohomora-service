@@ -6,7 +6,7 @@ use crate::root_core::{
     ids::{CollectionId, DeviceId, HostPin, ItemId},
     keys::{Argon2Cost, EmergencyRecord, FingerprintKey, HostKey, InnerBlob, MasterKey},
     store::{
-        records::{self, CollectionInfo, Device, DeviceRecord, ItemMetadata, StoredItem},
+        records::{self, CollectionInfo, Device, ItemMetadata, StoredItem},
         sealing::{self, HostKeys, ItemRecord},
     },
     StoreError,
@@ -240,10 +240,8 @@ fn phones() {
     for (name, vector) in &VECTORS.phones {
         let id = DeviceId::from_bytes(array(&vector.device_id));
         let sealed = record(&format!("device-{name}"));
-        let opened = keys.open_device(&id, &sealed).unwrap();
-        assert_eq!(*opened.to_bytes(), plaintext(&format!("device-{name}")));
-        assert!(opened.replaces.is_none());
-        let device = opened.device;
+        let device = keys.open_device(&id, &sealed).unwrap();
+        assert_eq!(*device.to_bytes(), plaintext(&format!("device-{name}")));
         for_each_change(&sealed, |changed| {
             assert!(keys.open_device(&id, changed).is_err());
         });
@@ -307,9 +305,9 @@ fn emergency_device() {
     );
     assert_eq!(unhex(&vector.record)[12..28], unhex(&vector.salt));
 
-    let opened = keys.open_device(&id, &record("device-emergency")).unwrap();
-    assert_eq!(*opened.to_bytes(), plaintext("device-emergency"));
-    let Device::Emergency { record, .. } = opened.device else {
+    let device = keys.open_device(&id, &record("device-emergency")).unwrap();
+    assert_eq!(*device.to_bytes(), plaintext("device-emergency"));
+    let Device::Emergency { record, .. } = device else {
         panic!("not an emergency device");
     };
     assert_eq!(record.to_bytes(), unhex(&vector.record));
@@ -429,30 +427,12 @@ fn every_emergency_record_has_its_own_salt() {
     assert_ne!(one, [0; 16]);
 }
 
-/// The computed record of a phone that replaced the emergency device, before that was finished.
-#[test]
-fn a_replacement_says_whom_it_replaced() {
-    let keys = host_keys();
-    let vector = &VECTORS.phones["rsa2048"];
-    let id = DeviceId::from_bytes(array(&vector.device_id));
-    let opened = keys
-        .open_device(&id, &record("device-replacement"))
-        .unwrap();
-    let replaced = DeviceId::from_bytes(array(&VECTORS.emergency.device_id));
-    assert_eq!(opened.replaces, Some(replaced));
-    assert_eq!(*opened.to_bytes(), plaintext("device-replacement"));
-}
-
 /// Correctly encrypted, so that only the check in question can refuse it.
 #[test]
 fn a_device_record_must_fit_its_own_key() {
     let keys = host_keys();
     let phone = TestPhone::new("rsa2048");
     let device = keys.wrap_for_phone(&master(), phone.phone.clone()).unwrap();
-    let device = DeviceRecord {
-        device,
-        replaces: None,
-    };
     let id = phone.id();
     let sealed = keys.seal_device(&id, &device).unwrap();
     assert!(keys.open_device(&id, &sealed).unwrap() == device);
@@ -470,7 +450,7 @@ fn a_device_record_must_fit_its_own_key() {
     let mut parse = |sealed_master: &[u8]| {
         use base64::{engine::general_purpose::STANDARD, Engine};
         json["phone"]["sealed_master"] = STANDARD.encode(sealed_master).into();
-        DeviceRecord::from_bytes(&serde_json::to_vec(&json).unwrap(), &id, CHEAP)
+        Device::from_bytes(&serde_json::to_vec(&json).unwrap(), &id, CHEAP)
     };
     assert!(parse(&[1; 256]).is_ok());
     // 60 bytes are an inner blob without its outer layer.
