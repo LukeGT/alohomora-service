@@ -51,7 +51,12 @@ impl<D: Disk> Store<D> {
         let folder = self.folder();
         folder.require_current(&self.keys, current)?;
         folder.require_complete(&self.keys, &state.items)?;
-        let devices = folder.devices(&self.keys)?.records.into_iter().collect();
+        let devices = folder.devices(&self.keys)?;
+        // Asked again, in case one could be read a moment ago: it would be dropped without a word.
+        if !devices.problems.is_empty() {
+            return Err(StoreError::RotationBlocked(devices.problems));
+        }
+        let devices = devices.records.into_iter().collect();
         self.check_passphrases(&devices, passphrases)?;
 
         // Wiped at the end, and in no other place than the devices' records.
