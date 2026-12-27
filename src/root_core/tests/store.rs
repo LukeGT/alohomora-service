@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 
-use super::{sim_disk::SimDisk, support::*};
+use super::{
+    sim_disk::{Crash, SimDisk},
+    support::*,
+};
 use crate::root_core::{
     ids::{CollectionId, DeviceId, ItemId},
-    keys::InnerBlob,
-    store::{records, ItemMetadata, Label, RotatedPassphrase},
+    keys::{InnerBlob, LocalKey, LocalKeySealer},
+    store::{records, ItemMetadata, Label, RotatedPassphrase, Store, NEW_STORE, STORE},
     StoreError,
 };
 
@@ -278,7 +281,7 @@ fn rotation_never_drops_or_locks_out_an_emergency_device() {
     let mut sample = Sample::new();
     let store = &mut sample.store;
     let master = PHONE.unlock(store).unwrap();
-    let before = sample.disk.contents(crate::root_core::store::STORE);
+    let before = sample.disk.contents(STORE);
 
     let result = store.rotate(&master, &BTreeMap::new());
     assert!(matches!(result, Err(StoreError::PassphraseNeeded(id)) if id == sample.emergency));
@@ -289,7 +292,7 @@ fn rotation_never_drops_or_locks_out_an_emergency_device() {
         let result = store.rotate(&master, &keep(id, PASSPHRASE));
         assert!(matches!(result, Err(StoreError::NotAnEmergencyDevice(_))));
     }
-    assert_eq!(sample.disk.contents(crate::root_core::store::STORE), before);
+    assert_eq!(sample.disk.contents(STORE), before);
 
     let new = RotatedPassphrase::Replace(passphrase("new"));
     store
@@ -341,4 +344,132 @@ fn errors_say_nothing_secret() {
         StoreError::OutdatedKey.to_string(),
         "this device holds an outdated key; pair it again"
     );
+}
+
+/// Past the size that a new database file starts with.
+#[test]
+fn a_large_store_grows_reopens_and_rotates() {
+    let big = vec![0x5a; 700_000];
+    let check = |sample: Sample, id: ItemId, value: &[u8]| {
+        let Sample {
+            store,
+            disk,
+            emergency,
+            ..
+        } = sample;
+        let before = contents(&store, &PHONE.unlock(&store).unwrap());
+        // Killed while it was open, and closed cleanly.
+        for found in [disk.after(Crash::PowerCut), {
+            drop(store);
+            disk.copy()
+        }] {
+            let mut store = open(&found).unwrap();
+            for _ in 0..2 {
+                let master = PHONE.unlock(&store).unwrap();
+                assert_eq!(contents(&store, &master), before);
+                store.rotate(&master, &keep(emergency, PASSPHRASE)).unwrap();
+            }
+            drop(store);
+            let store = open(&found).unwrap();
+            let master = PHONE.unlock(&store).unwrap();
+            assert_eq!(*store.read_secret(&master, &id).unwrap(), value);
+            assert_eq!(contents(&store, &master), before);
+        }
+    };
+
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let add = |label: &str, value: &[u8]| {
+        let place = &sample.collections[0];
+        let store = &sample.store;
+        store
+            .create_item(&master, place, &metadata(label), value)
+            .unwrap()
+    };
+    let id = add("big", &big);
+    check(sample, id, &big);
+
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let ids: Vec<_> = (0..1500)
+        .map(|number| {
+            let label = metadata(&format!("item {number}"));
+            let place = &sample.collections[number % 2];
+            sample
+                .store
+                .create_item(&master, place, &label, &[number as u8; 200])
+                .unwrap()
+        })
+        .collect();
+    check(sample, ids[1499], &[1499_usize as u8; 200]);
+}
+
+/// The new database is replaced by the old one while nobody looks. It is complete and opens with
+/// the local key, so only the comparison can tell.
+#[test]
+fn a_rotation_notices_a_disk_that_returns_something_else() {
+    let mut sample = Sample::new();
+    let before = contents(&sample.store, &PHONE.unlock(&sample.store).unwrap());
+    let old = sample.disk.contents(STORE);
+    sample.disk.replace_when_opened(NEW_STORE, old);
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let result = sample
+        .store
+        .rotate(&master, &keep(sample.emergency, PASSPHRASE));
+    assert!(result.is_err());
+    assert_eq!(contents(&sample.store, &master), before);
+    assert_eq!(sample.disk.file_names().len(), 2);
+}
+
+/// If the change of name is not confirmed, a power cut could undo it, with all that was written
+/// to the new store since.
+#[test]
+fn nothing_is_written_to_an_unconfirmed_store() {
+    let mut sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    sample.disk.fail_next_sync();
+    let result = sample
+        .store
+        .rotate(&master, &keep(sample.emergency, PASSPHRASE));
+    assert!(matches!(result, Err(StoreError::Unconfirmed(_))));
+    let closed = |result: Result<(), StoreError>| {
+        assert!(matches!(result, Err(StoreError::Closed)), "{result:?}");
+    };
+    let store = &mut sample.store;
+    let info = collection("New", &[]);
+    closed(store.items().map(drop));
+    closed(store.read_secret(&master, &sample.items[0]).map(drop));
+    closed(store.create_collection(&info).map(drop));
+    closed(store.rotate(&master, &keep(sample.emergency, PASSPHRASE)));
+
+    // While the disk still refuses, it cannot be opened again either.
+    let (disk, _) = (sample.disk.clone(), drop(sample.store));
+    disk.fail_next_sync();
+    assert!(open(&disk).is_err());
+    let store = open(&disk).unwrap();
+    let id = store.create_collection(&info).unwrap();
+    let found = open(&disk.after(Crash::PowerCut)).unwrap();
+    assert!(found.collections().unwrap().iter().any(|c| c.id == id));
+    assert!(PHONE.unlock(&found).is_ok());
+}
+
+/// Seals something that does not open again.
+struct BrokenSealer;
+
+impl LocalKeySealer for BrokenSealer {
+    fn seal(&self, _: &LocalKey) -> Result<Vec<u8>, StoreError> {
+        Ok(vec![1, 2, 3])
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<LocalKey, StoreError> {
+        TestSealer.unseal(sealed)
+    }
+}
+
+#[test]
+fn a_local_key_that_does_not_unseal_is_never_stored() {
+    let disk = SimDisk::default();
+    assert!(Store::create_with_cost(disk.clone(), &BrokenSealer, CHEAP).is_err());
+    assert!(disk.file_names().is_empty());
+    assert!(disk.everything_written().is_empty());
 }

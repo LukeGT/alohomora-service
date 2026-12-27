@@ -3,6 +3,7 @@
 mod crash;
 mod disk;
 mod never_stored;
+mod process;
 mod sim_disk;
 mod store;
 mod support;

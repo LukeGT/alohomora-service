@@ -2,7 +2,7 @@ use std::sync::{Mutex, PoisonError};
 
 use secure_types::SecureArray;
 
-use super::super::{crypto, Result, StoreError};
+use super::{crypto, Result, StoreError};
 
 /// Key bytes in memory that is locked, kept out of core dumps and wiped when dropped.
 ///
@@ -13,7 +13,8 @@ use super::super::{crypto, Result, StoreError};
 pub struct Locked<const N: usize>(Mutex<SecureArray<u8, N>>);
 
 impl<const N: usize> Locked<N> {
-    fn filled(fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
+    /// Runs `fill` on the locked memory itself, so that no copy exists elsewhere.
+    pub fn filled(fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
         let mut memory =
             SecureArray::empty().map_err(|error| StoreError::LockedMemory(error.to_string()))?;
         memory.unlock_mut(fill)?;

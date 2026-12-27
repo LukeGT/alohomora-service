@@ -190,6 +190,30 @@ fn a_rotation_survives_a_crash_at_every_step() {
     assert!(steps > 10, "{steps} steps");
 }
 
+/// The file has to grow for these, so the crash can come between its new length and the header.
+#[test]
+fn a_store_survives_a_crash_while_its_file_grows() {
+    let sample = Sample::new();
+    let place = sample.collections[0];
+    let big = vec![0x5a; 700_000];
+    let length = sample.disk.contents(STORE).len();
+    assert!(length < big.len());
+    crash_at_every_step("create item", &sample, &|store, master| {
+        store
+            .create_item(master, &place, &metadata("big"), &big)
+            .map(drop)
+    });
+
+    let master = PHONE.unlock(&sample.store).unwrap();
+    sample
+        .store
+        .create_item(&master, &place, &metadata("big"), &big)
+        .unwrap();
+    crash_at_every_step("rotate", &sample, &|store, master| {
+        store.rotate(master, &keep(sample.emergency, PASSPHRASE))
+    });
+}
+
 /// While the process lives on after an error, it must not go on with a mixture either.
 #[test]
 fn a_rotation_that_fails_leaves_a_store_that_works() {
@@ -201,10 +225,13 @@ fn a_rotation_that_fails_leaves_a_store_that_works() {
         let master = PHONE.unlock(&store).unwrap();
         disk.crash_after(steps);
         let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
-        assert_eq!(read_all(&store).0, before, "step {steps}");
-        let old_key_works = store.read_secret(&master, &sample.items[0]).is_ok();
-        let replaced = matches!(result, Ok(()) | Err(StoreError::Unconfirmed(_)));
-        assert_ne!(old_key_works, replaced, "step {steps}: {result:?}");
+        let read = store.read_secret(&master, &sample.items[0]);
+        if matches!(result, Err(StoreError::Unconfirmed(_))) {
+            assert!(matches!(read, Err(StoreError::Closed)), "step {steps}");
+        } else {
+            assert_eq!(read_all(&store).0, before, "step {steps}");
+            assert_ne!(read.is_ok(), result.is_ok(), "step {steps}: {result:?}");
+        }
         if !disk.has_crashed() {
             break;
         }

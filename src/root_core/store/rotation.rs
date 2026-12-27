@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use redb::{Database, ReadableTable};
+use redb4::{Database, ReadTransaction, ReadableDatabase, ReadableTable};
 
 use super::{
     super::{
@@ -11,7 +11,7 @@ use super::{
         keys::{MasterKey, Passphrase},
         Result, StoreError,
     },
-    open_checked, open_database,
+    open_database, open_existing,
     records::Device,
     tables::{self, COLLECTIONS, DEVICES, HOST_KEY, ITEMS, MASTER_CHECK, SECRETS, SINGLE},
     Store, NEW_STORE, STORE,
@@ -59,9 +59,15 @@ impl<D: Disk> Store<D> {
                 return Err(error);
             }
         };
-        self.disk.rename(NEW_STORE, STORE)?;
-        self.db = new;
-        self.disk.sync().map_err(StoreError::Unconfirmed)
+        // Closed until the disk has confirmed the change. After an error here nobody can say which
+        // of the two stores a power cut would leave, so nothing may be written to either.
+        self.db = None;
+        self.disk
+            .rename(NEW_STORE, STORE)
+            .and_then(|()| self.disk.sync())
+            .map_err(StoreError::Unconfirmed)?;
+        self.db = Some(new);
+        Ok(())
     }
 
     /// Finds everything that is wrong with the request before anything is written.
@@ -70,7 +76,7 @@ impl<D: Disk> Store<D> {
         current: &MasterKey,
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
-        let tx = self.db.begin_read()?;
+        let tx = self.read()?;
         tables::require_current(&self.keys, &tx.open_table(SINGLE)?, current)?;
         let devices: BTreeMap<_, _> = self.devices()?.into_iter().collect();
         for id in passphrases.keys() {
@@ -104,8 +110,8 @@ impl<D: Disk> Store<D> {
         let new = open_database(self.disk.create(NEW_STORE)?)?;
         self.copy_into(&new, current, &new_master, passphrases)?;
         // Read back through the disk's own copy and not through the writer's cache.
-        drop(new);
-        let new = open_checked(&self.disk, NEW_STORE)?;
+        new.close()?;
+        let new = open_existing(&self.disk, NEW_STORE)?;
         self.compare_with(&new, current, &new_master, passphrases)?;
         Ok(new)
     }
@@ -117,7 +123,7 @@ impl<D: Disk> Store<D> {
         new_master: &MasterKey,
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
-        let old = self.db.begin_read()?;
+        let old = self.read()?;
         tables::write(new, |tx| {
             // What only L protects stays as it is.
             let mut collections = tx.open_table(COLLECTIONS)?;
@@ -182,11 +188,11 @@ impl<D: Disk> Store<D> {
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
         let mismatch = || StoreError::Damaged("the new database");
-        let (old, new) = (self.db.begin_read()?, new.begin_read()?);
+        let (old, new) = (self.read()?, new.begin_read()?);
         tables::verify(&self.keys, &new)?;
         tables::require_current(&self.keys, &new.open_table(SINGLE)?, new_master)?;
 
-        let host_key = |tx: &redb::ReadTransaction| -> Result<_> {
+        let host_key = |tx: &ReadTransaction| -> Result<_> {
             let record = tx.open_table(SINGLE)?.get(HOST_KEY)?;
             Ok(record.map(|record| record.value().to_vec()))
         };

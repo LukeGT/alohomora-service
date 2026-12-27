@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use redb::{backends::FileBackend, DatabaseError, StorageBackend};
+use redb4::{backends::FileBackend, StorageBackend};
 use rustix::{
     fs::{self, AtFlags, FlockOperation, Mode, OFlags, ResolveFlags},
     io::Errno,
@@ -50,7 +50,7 @@ pub(super) fn write_atomically(
     let file = disk.create(temporary)?;
     file.set_len(contents.len() as u64)?;
     file.write(0, contents)?;
-    file.sync_data(false)?;
+    file.sync_data()?;
     disk.rename(temporary, name)?;
     disk.sync()?;
     Ok(())
@@ -59,7 +59,13 @@ pub(super) fn write_atomically(
 pub(super) fn read(disk: &impl Disk, name: &str) -> Result<Vec<u8>> {
     let file = disk.open(name)?;
     let length = usize::try_from(file.len()?).map_err(io::Error::other)?;
-    Ok(file.read(0, length)?)
+    let mut contents = vec![0; length];
+    file.read(0, &mut contents)?;
+    Ok(contents)
+}
+
+pub(super) fn is_private(stat: &fs::Stat, user: u32) -> bool {
+    stat.st_uid == user && Mode::from_raw_mode(stat.st_mode) == Mode::RWXU
 }
 
 /// A real directory, owned by the current user with mode 0700, and locked for as long as this
@@ -79,9 +85,7 @@ impl PrivateDirectory {
         )
         .map_err(io::Error::from)?;
         let stat = fs::fstat(&directory).map_err(io::Error::from)?;
-        let private = stat.st_uid == rustix::process::geteuid().as_raw()
-            && Mode::from_raw_mode(stat.st_mode) == Mode::RWXU;
-        if !private {
+        if !is_private(&stat, rustix::process::geteuid().as_raw()) {
             return Err(StoreError::UnsafeDirectory);
         }
         match fs::flock(&directory, FlockOperation::NonBlockingLockExclusive) {
@@ -95,10 +99,7 @@ impl PrivateDirectory {
         let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | extra;
         let file =
             fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR).map_err(io::Error::from)?;
-        FileBackend::new(file.into()).map_err(|error| match error {
-            DatabaseError::DatabaseAlreadyOpen => StoreError::InUse,
-            error => error.into(),
-        })
+        Ok(FileBackend::new(file.into())?)
     }
 }
 

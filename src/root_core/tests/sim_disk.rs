@@ -8,7 +8,7 @@ use std::{
 };
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use redb::StorageBackend;
+use redb4::StorageBackend;
 
 use crate::root_core::{disk::Disk, Result};
 
@@ -59,6 +59,9 @@ struct SimState {
     unsynced_names: Vec<Names>,
     steps: usize,
     crash_at: Option<usize>,
+    fail_next_sync: bool,
+    /// Contents that turn up in a file when it is next opened.
+    replacement: Option<(String, Vec<u8>)>,
     /// Every byte string that was ever written.
     written: Vec<Vec<u8>>,
 }
@@ -178,6 +181,16 @@ impl SimDisk {
         state.crash_at = Some(state.steps + steps);
     }
 
+    /// The next sync of the directory fails, and only that one.
+    pub fn fail_next_sync(&self) {
+        self.state().fail_next_sync = true;
+    }
+
+    /// A disk that does not give back what was written to it.
+    pub fn replace_when_opened(&self, name: &str, contents: Vec<u8>) {
+        self.state().replacement = Some((name.to_owned(), contents));
+    }
+
     pub fn has_crashed(&self) -> bool {
         let state = self.state();
         state.crash_at.is_some_and(|at| state.steps >= at)
@@ -217,13 +230,16 @@ impl StorageBackend for SimFile {
         Ok(self.disk.state().inodes[self.inode].now.len() as u64)
     }
 
-    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         let offset = offset as usize;
-        self.disk.state().inodes[self.inode]
-            .now
-            .get(offset..offset + len)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        let state = self.disk.state();
+        let contents = &state.inodes[self.inode].now;
+        let end = offset.checked_add(out.len());
+        let bytes = end
+            .and_then(|end| contents.get(offset..end))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        out.copy_from_slice(bytes);
+        Ok(())
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -232,7 +248,7 @@ impl StorageBackend for SimFile {
             .change_file(self.inode, FileChange::Length(len as usize))
     }
 
-    fn sync_data(&self, _eventual: bool) -> io::Result<()> {
+    fn sync_data(&self) -> io::Result<()> {
         let mut state = self.disk.state();
         state.step()?;
         let inode = &mut state.inodes[self.inode];
@@ -273,7 +289,11 @@ impl Disk for SimDisk {
     }
 
     fn open(&self, name: &str) -> Result<SimFile> {
-        let inode = self.state().inode(name)?;
+        let mut state = self.state();
+        let inode = state.inode(name)?;
+        if let Some((_, contents)) = state.replacement.take_if(|(of, _)| of == name) {
+            state.inodes[inode] = Inode::settled(contents);
+        }
         Ok(SimFile {
             disk: self.clone(),
             inode,
@@ -300,6 +320,9 @@ impl Disk for SimDisk {
     fn sync(&self) -> io::Result<()> {
         let mut state = self.state();
         state.step()?;
+        if std::mem::take(&mut state.fail_next_sync) {
+            return Err(io::Error::other("simulated error"));
+        }
         state.synced_names = state.names.clone();
         state.unsynced_names.clear();
         Ok(())

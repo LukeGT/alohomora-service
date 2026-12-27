@@ -1,8 +1,6 @@
 //! The database's tables, and the encryption of each kind of record (8).
 
-use redb::{
-    Database, Durability, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction,
-};
+use redb4::{Database, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use zeroize::Zeroizing;
 
 use super::{
@@ -40,7 +38,7 @@ pub const MASTER_CHECK: &str = "master_check";
 pub fn write<R>(db: &Database, change: impl FnOnce(&WriteTransaction) -> Result<R>) -> Result<R> {
     let mut tx = db.begin_write()?;
     // Two-phase commit: the data is synced before the switch to it.
-    tx.set_durability(Durability::Paranoid);
+    tx.set_two_phase_commit(true);
     let result = change(&tx)?;
     tx.commit()?;
     Ok(result)
@@ -88,7 +86,7 @@ pub fn seal_secret(
     value: &[u8],
 ) -> Result<Vec<u8>> {
     with_secret_aad(id, record, |aad| {
-        master.derive(label::SECRET_KEY).seal(value, aad)
+        master.derive(label::SECRET_KEY)?.seal(value, aad)
     })
 }
 
@@ -98,10 +96,8 @@ pub fn open_secret(
     record: &ItemRecord,
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    with_secret_aad(id, record, |aad| {
-        master.derive(label::SECRET_KEY).open(sealed, aad)
-    })
-    .ok_or(StoreError::Damaged("a secret"))
+    let key = master.derive(label::SECRET_KEY)?;
+    with_secret_aad(id, record, |aad| key.open(sealed, aad)).ok_or(StoreError::Damaged("a secret"))
 }
 
 impl HostKeys {
@@ -111,7 +107,7 @@ impl HostKeys {
 
     pub fn seal_item(&self, id: &ItemId, record: &ItemRecord) -> Result<Vec<u8>> {
         self.local_key
-            .derive(label::METADATA_KEY)
+            .derive(label::METADATA_KEY)?
             .seal(&record.metadata, &item_aad(id, &record.collection))
     }
 
@@ -119,7 +115,7 @@ impl HostKeys {
         let collection = CollectionId::from_bytes(*stored.0);
         let metadata = self
             .local_key
-            .derive(label::METADATA_KEY)
+            .derive(label::METADATA_KEY)?
             .open(stored.1, &item_aad(id, &collection))
             .ok_or(StoreError::Damaged("an item"))?;
         Ok(ItemRecord {
@@ -130,27 +126,27 @@ impl HostKeys {
 
     pub fn seal_collection(&self, id: &CollectionId, bytes: &[u8]) -> Result<Vec<u8>> {
         self.local_key
-            .derive(label::METADATA_KEY)
+            .derive(label::METADATA_KEY)?
             .seal(bytes, &collection_aad(id))
     }
 
     pub fn open_collection(&self, id: &CollectionId, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.local_key
-            .derive(label::METADATA_KEY)
+            .derive(label::METADATA_KEY)?
             .open(sealed, &collection_aad(id))
             .ok_or(StoreError::Damaged("a collection"))
     }
 
     pub fn seal_device(&self, id: &DeviceId, device: &Device) -> Result<Vec<u8>> {
         self.local_key
-            .derive(label::DEVICE_RECORD_KEY)
+            .derive(label::DEVICE_RECORD_KEY)?
             .seal(&device.to_bytes(), &device_aad(id))
     }
 
     pub fn open_device(&self, id: &DeviceId, sealed: &[u8]) -> Result<Device> {
         let bytes = self
             .local_key
-            .derive(label::DEVICE_RECORD_KEY)
+            .derive(label::DEVICE_RECORD_KEY)?
             .open(sealed, &device_aad(id))
             .ok_or(StoreError::Damaged("a device record"))?;
         Device::from_bytes(&bytes, id, self.emergency_cost)
@@ -197,7 +193,7 @@ pub fn require_current(
         .get(MASTER_CHECK)?
         .ok_or(StoreError::Damaged("the check value"))?;
     master
-        .opens_check(check.value(), keys.pin())
+        .opens_check(check.value(), keys.pin())?
         .then_some(())
         .ok_or(StoreError::OutdatedKey)
 }

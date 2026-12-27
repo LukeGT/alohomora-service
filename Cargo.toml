@@ -33,7 +33,7 @@ name = "alohomora-sudo-approve"
 path = "src/bin/sudo_approve.rs"
 
 [dependencies]
-aes = "0.8.4"
+aes = { version = "0.8.4", features = ["zeroize"] }
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 argh = "0.1.13"
 argon2 = { version = "0.5", features = ["zeroize"] }
@@ -51,10 +51,14 @@ jiff = { version = "0.2.19", default-features = false, features = ["perf-inline"
 libc = "0.2.155"
 log = "0.4.27"
 nanoid = "0.4.0"
+# Not used directly: turns on wiping for the GCM keys inside `aes-gcm`.
+polyval = { version = "0.6.2", default-features = false, features = ["zeroize"] }
 num = { version = "0.4.3", features = ["rand"] }
 rand = "0.8.5"
 qrcode = { version = "0.14.1", default-features = false }
 redb = "2.1.1"
+# The root core's store. The present store keeps the version that its files were written with.
+redb4 = { package = "redb", version = "4.6.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rpassword = "7"
 rsa = { version = "0.9.10", features = ["sha2"] }
@@ -71,7 +75,7 @@ zeroize = "1"
 uuid = { version = "1.11.0", features = ["v4"] }
 zbus = { version = "4.3.1", default-features = false, features = ["tokio"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
-rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "mm", "process", "std"] }
 
 [dev-dependencies]
 hex = "0.4.3"

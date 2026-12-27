@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use redb::{ReadableTable, TableDefinition};
+use redb4::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::{sim_disk::SimDisk, support::*, tampering};
 use crate::root_core::{
@@ -118,7 +118,8 @@ fn a_rotation_that_crashes_writes_neither() {
         let master = PHONE.unlock(&store).unwrap();
         disk.crash_after(steps);
         let _ = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
-        collect(&store, &PHONE, &mut secrets);
+        drop(store);
+        collect(&open(&disk.copy()).unwrap(), &PHONE, &mut secrets);
         assert_never_written(&disk, &secrets);
         if !disk.has_crashed() {
             break;
@@ -143,7 +144,8 @@ fn attack(disk: &SimDisk, single: TableDefinition<&str, &[u8]>) -> Vec<Vec<u8>> 
     let local_key = TestSealer
         .unseal(&disk.contents(crate::root_core::store::SEALED_LOCAL_KEY))
         .unwrap();
-    let keys = KEYS_FROM_LOCAL.map(|info| local_key.expose(|key| crypto::derive(key, info)));
+    let keys =
+        KEYS_FROM_LOCAL.map(|info| local_key.expose(|key| crypto::derive(key, info)).unwrap());
 
     let db = open_database(disk.copy().open(STORE).unwrap()).unwrap();
     let tx = db.begin_read().unwrap();

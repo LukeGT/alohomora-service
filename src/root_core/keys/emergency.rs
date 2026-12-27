@@ -2,7 +2,10 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
 use super::{
-    super::crypto::{self, label, DerivedKey, KEY_LEN, OVERHEAD},
+    super::{
+        crypto::{self, label, DerivedKey, KEY_LEN, OVERHEAD},
+        locked::Locked,
+    },
     DeviceId, HostPin, InnerBlob, LocalKey, Result, StoreError,
 };
 
@@ -100,13 +103,14 @@ impl EmergencyRecord {
         host: &HostPin,
         device: &DeviceId,
     ) -> Result<InnerBlob> {
-        let blob = derive_key(self.cost, &self.salt, passphrase, local_key)?
-            .open(
-                &self.sealed,
-                &aad(host, device, &self.cost.to_bytes(), &self.salt),
-            )
-            .ok_or(StoreError::Refused)?;
-        InnerBlob::from_answer(blob)
+        let key = derive_key(self.cost, &self.salt, passphrase, local_key)?;
+        let cost = self.cost.to_bytes();
+        let aad = aad(host, device, &cost, &self.salt);
+        Locked::filled(|blob| {
+            key.open_into(&self.sealed, &aad, blob)
+                .ok_or(StoreError::Refused)
+        })
+        .map(InnerBlob)
     }
 
     pub(in super::super) fn to_bytes(&self) -> Vec<u8> {
@@ -155,15 +159,18 @@ fn derive_key(
         .map_err(StoreError::Argon2)?;
     // Our own memory, because the crate does not wipe what it allocates itself.
     let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
-    let mut ikm = Zeroizing::new([0; 2 * KEY_LEN]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into_with_memory(
-            passphrase.0.as_bytes(),
-            salt,
-            &mut ikm[..KEY_LEN],
-            memory.as_mut_slice(),
-        )
-        .map_err(StoreError::Argon2)?;
-    local_key.expose(|key| ikm[KEY_LEN..].copy_from_slice(key));
-    Ok(crypto::derive(ikm.as_slice(), label::EMERGENCY_KEY))
+    let ikm = Locked::<{ 2 * KEY_LEN }>::filled(|ikm| {
+        let (hash, rest) = ikm.split_at_mut(KEY_LEN);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into_with_memory(
+                passphrase.0.as_bytes(),
+                salt,
+                hash,
+                memory.as_mut_slice(),
+            )
+            .map_err(StoreError::Argon2)?;
+        local_key.expose(|key| rest.copy_from_slice(key));
+        Ok(())
+    })?;
+    ikm.expose(|ikm| crypto::derive(ikm, label::EMERGENCY_KEY))
 }

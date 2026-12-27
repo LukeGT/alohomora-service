@@ -11,6 +11,7 @@
 //! | [`crypto`] | The few primitives, and every label, in one place |
 //! | [`ids`] | Identifiers of items, collections, devices and the host |
 //! | [`keys`] | Local key, master key, host key, and the ways to wrap the master key (5) |
+//! | [`process`] | Keeps the process's memory out of swap and core dumps |
 //! | [`disk`] | The store's directory, and atomic changes in it (8) |
 //! | [`store`] | The database, and rotation (5.5, 8) |
 
@@ -19,6 +20,8 @@ pub mod disk;
 mod error;
 pub mod ids;
 pub mod keys;
+mod locked;
+pub mod process;
 pub mod store;
 #[cfg(test)]
 mod tests;

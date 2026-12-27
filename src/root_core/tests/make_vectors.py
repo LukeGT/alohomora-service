@@ -172,6 +172,7 @@ for name, public in KEYS["fingerprint"].items():
                     "fingerprint_key": b64(bytes.fromhex(public["publicSpki"])),
                     "relay_token": b64(seeded("relay token", 16)),
                     "push_id": b64(seeded("push id", 16)),
+                    "attestation": {"reported": {"level": "strong_box"}},
                     "sealed_master": b64(sealed_master),
                 }
             }

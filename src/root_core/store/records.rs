@@ -76,6 +76,25 @@ pub struct Collection {
     pub info: CollectionInfo,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityLevel {
+    TrustedEnvironment,
+    StrongBox,
+}
+
+/// What is known about the hardware behind the phone's keys (7.4). It warns and never refuses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Attestation {
+    /// The host's verifier accepted both chains.
+    Verified { level: SecurityLevel },
+    /// It did not, and why. The list of devices keeps showing this.
+    Failed { warnings: Vec<String> },
+    /// There was no verifier: "reported by the phone".
+    Reported { level: SecurityLevel },
+}
+
 /// A phone, as pairing found it. The relay token gives access, so this has no `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Phone {
@@ -86,6 +105,7 @@ pub struct Phone {
     pub fingerprint_key: FingerprintKey,
     pub relay_token: [u8; 16],
     pub push_id: [u8; 16],
+    pub attestation: Attestation,
 }
 
 /// A device record: the device, and its own double wrap of the master key.
@@ -116,6 +136,7 @@ enum StoredDevice {
         relay_token: [u8; 16],
         #[serde(with = "base64_bytes")]
         push_id: [u8; 16],
+        attestation: Attestation,
         #[serde(with = "base64_bytes")]
         sealed_master: Vec<u8>,
     },
@@ -180,6 +201,7 @@ impl Device {
                 fingerprint_key: phone.fingerprint_key.spki().to_vec(),
                 relay_token: phone.relay_token,
                 push_id: phone.push_id,
+                attestation: phone.attestation.clone(),
                 sealed_master: sealed_master.as_bytes().to_vec(),
             },
             Self::Emergency { name, record } => StoredDevice::Emergency {
@@ -189,7 +211,11 @@ impl Device {
         })
     }
 
-    pub(super) fn from_bytes(bytes: &[u8], id: &DeviceId, least: Argon2Cost) -> Result<Self> {
+    pub(in super::super) fn from_bytes(
+        bytes: &[u8],
+        id: &DeviceId,
+        least: Argon2Cost,
+    ) -> Result<Self> {
         let damaged = || StoreError::Damaged(DEVICE);
         match decode(bytes, DEVICE)? {
             StoredDevice::Phone {
@@ -200,6 +226,7 @@ impl Device {
                 fingerprint_key,
                 relay_token,
                 push_id,
+                attestation,
                 sealed_master,
             } => {
                 let fingerprint_key = FingerprintKey::from_spki(&fingerprint_key)?;
@@ -217,6 +244,7 @@ impl Device {
                         fingerprint_key,
                         relay_token,
                         push_id,
+                        attestation,
                     },
                 })
             }

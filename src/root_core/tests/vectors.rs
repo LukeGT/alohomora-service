@@ -71,7 +71,10 @@ fn derives_every_key() {
             unhex(&VECTORS.local_key)
         };
         // A derived key cannot be read, so compare what it encrypts with the expected one.
-        let reference = crypto::derive(&ikm, info).seal(b"text", &[]).unwrap();
+        let reference = crypto::derive(&ikm, info)
+            .unwrap()
+            .seal(b"text", &[])
+            .unwrap();
         assert!(
             open_with(&unhex(expected), &reference, b"").is_some(),
             "{info}"
@@ -116,10 +119,14 @@ fn host_key() {
 #[test]
 fn check_value() {
     let master = master();
-    assert!(master.opens_check(&record("masterCheck"), &host_pin()));
-    assert!(!master.opens_check(&record("masterCheck"), &HostPin::from_bytes([0; 32])));
+    assert!(master
+        .opens_check(&record("masterCheck"), &host_pin())
+        .unwrap());
+    assert!(!master
+        .opens_check(&record("masterCheck"), &HostPin::from_bytes([0; 32]))
+        .unwrap());
     for_each_change(&record("masterCheck"), |changed| {
-        assert!(!master.opens_check(changed, &host_pin()));
+        assert!(!master.opens_check(changed, &host_pin()).unwrap());
     });
 }
 
@@ -362,4 +369,52 @@ fn unsuitable_phone_keys_are_refused() {
     let rsa = unhex(&VECTORS.phones["rsa2048"].public_spki);
     assert!(crate::root_core::keys::TransportKey::from_spki(&rsa).is_err());
     assert!(FingerprintKey::from_spki(&[&rsa[..], &[0]].concat()).is_err());
+}
+
+#[test]
+fn every_emergency_record_has_its_own_salt() {
+    let keys = host_keys();
+    let id = DeviceId::from_bytes([7; 32]);
+    let blob = InnerBlob::wrap(&master(), &keys.local_key, keys.pin(), &id).unwrap();
+    let salt = || {
+        let same = passphrase("same");
+        let record =
+            EmergencyRecord::seal(CHEAP, &same, &blob, &keys.local_key, keys.pin(), &id).unwrap();
+        record.to_bytes()[12..28].to_vec()
+    };
+    let (one, other) = (salt(), salt());
+    assert_ne!(one, other);
+    assert_ne!(one, [0; 16]);
+}
+
+/// Correctly encrypted, so that only the check in question can refuse it.
+#[test]
+fn a_device_record_must_fit_its_own_key() {
+    let keys = host_keys();
+    let phone = TestPhone::new("rsa2048");
+    let device = keys.wrap_for_phone(&master(), phone.phone.clone()).unwrap();
+    let id = phone.id();
+    let sealed = keys.seal_device(&id, &device).unwrap();
+    assert!(keys.open_device(&id, &sealed).unwrap() == device);
+
+    // Under the id of another device.
+    let other = DeviceId::from_bytes([0; 32]);
+    let sealed = keys.seal_device(&other, &device).unwrap();
+    assert!(matches!(
+        keys.open_device(&other, &sealed),
+        Err(StoreError::Damaged(_))
+    ));
+
+    // With a sealed master key that is not the output of this phone's RSA key.
+    let mut json: serde_json::Value = serde_json::from_slice(&device.to_bytes()).unwrap();
+    let mut parse = |sealed_master: &[u8]| {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        json["phone"]["sealed_master"] = STANDARD.encode(sealed_master).into();
+        Device::from_bytes(&serde_json::to_vec(&json).unwrap(), &id, CHEAP)
+    };
+    assert!(parse(&[1; 256]).is_ok());
+    // 60 bytes are an inner blob without its outer layer.
+    for length in [0, 60, 61, 255, 257, 384] {
+        assert!(parse(&vec![1; length]).is_err(), "{length}");
+    }
 }

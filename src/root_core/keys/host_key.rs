@@ -45,13 +45,13 @@ impl HostKey {
     pub(in super::super) fn to_record(&self, local_key: &LocalKey) -> Result<Vec<u8>> {
         let pkcs8 = self.key.to_pkcs8_der().map_err(|_| damaged())?;
         local_key
-            .derive(label::HOST_KEY)
+            .derive(label::HOST_KEY)?
             .seal(pkcs8.as_bytes(), &AAD)
     }
 
     pub(in super::super) fn from_record(record: &[u8], local_key: &LocalKey) -> Result<Self> {
         let pkcs8: Zeroizing<Vec<u8>> = local_key
-            .derive(label::HOST_KEY)
+            .derive(label::HOST_KEY)?
             .open(record, &AAD)
             .ok_or_else(damaged)?;
         Self::new(SecretKey::from_pkcs8_der(&pkcs8).map_err(|_| damaged())?)

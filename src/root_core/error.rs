@@ -10,7 +10,7 @@ pub enum StoreError {
     #[error("the store's directory: {0}")]
     Io(#[from] io::Error),
     #[error("the store's database: {0}")]
-    Database(Box<redb::Error>),
+    Database(Box<redb4::Error>),
     #[error("the operating system gave no random bytes")]
     Random,
     #[error("no locked memory for a key: {0}")]
@@ -60,13 +60,16 @@ pub enum StoreError {
     #[error("{0} is not an emergency device")]
     NotAnEmergencyDevice(DeviceId),
 
-    /// The new store is in place and in use, but the disk did not confirm it. After a power cut
-    /// either the old or the new one is there, complete.
-    #[error("the new store is in use, but could not be confirmed on the disk: {0}")]
+    /// The disk did not confirm that the rotated store took the old one's place. One of the two is
+    /// there, complete, but anything written now could be lost with the change of name. So the
+    /// store is closed, and has to be opened again.
+    #[error("the disk did not confirm the rotated store, so it has to be opened again: {0}")]
     Unconfirmed(io::Error),
+    #[error("the store is closed, and has to be opened again")]
+    Closed,
 }
 
-/// `redb` has one error type for each operation. All of them convert into `redb::Error`.
+/// `redb` has one error type for each operation. All of them convert into `redb4::Error`.
 macro_rules! from_redb {
     ($($error:ty),+) => {
         $(impl From<$error> for StoreError {
@@ -78,9 +81,9 @@ macro_rules! from_redb {
 }
 
 from_redb!(
-    redb::DatabaseError,
-    redb::TransactionError,
-    redb::TableError,
-    redb::StorageError,
-    redb::CommitError
+    redb4::DatabaseError,
+    redb4::TransactionError,
+    redb4::TableError,
+    redb4::StorageError,
+    redb4::CommitError
 );

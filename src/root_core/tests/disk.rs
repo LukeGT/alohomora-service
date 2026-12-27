@@ -8,7 +8,7 @@ use std::{
 
 use super::support::*;
 use crate::root_core::{
-    disk::{Disk, PrivateDirectory},
+    disk::{is_private, Disk, PrivateDirectory},
     keys::LocalKeySealer,
     store::{Store, SEALED_LOCAL_KEY, STORE},
     StoreError,
@@ -73,6 +73,14 @@ fn a_store_on_a_real_disk() {
     let store = Store::open_with_cost(dir.open().unwrap(), local_key, CHEAP).unwrap();
     let master = store.open_emergency(&id, &passphrase(PASSPHRASE)).unwrap();
     assert_eq!(*store.read_secret(&master, &item).unwrap(), b"value");
+}
+
+#[test]
+fn only_the_users_own_private_directory_is_private() {
+    let dir = TempDir::new();
+    let stat = rustix::fs::stat(&dir.0).unwrap();
+    assert!(is_private(&stat, stat.st_uid));
+    assert!(!is_private(&stat, stat.st_uid + 1));
 }
 
 #[test]

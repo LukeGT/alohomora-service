@@ -6,10 +6,9 @@ use rsa::{
 };
 use sha1::Sha1;
 use sha2::Sha256;
-use zeroize::Zeroizing;
 
 use super::{
-    super::{crypto, ids::DeviceId, Result, StoreError},
+    super::{crypto, ids::DeviceId, locked::Locked, Result, StoreError},
     InnerBlob,
 };
 
@@ -97,11 +96,14 @@ pub struct SealedMaster(Vec<u8>);
 
 impl SealedMaster {
     pub(in super::super) fn seal(key: &FingerprintKey, inner: &InnerBlob) -> Result<Self> {
-        // At its full size from the start, so that no copy is left behind.
-        let mut plaintext = Zeroizing::new(Vec::with_capacity(1 + InnerBlob::LEN));
-        plaintext.push(RELEASE);
-        inner.expose(|blob| plaintext.extend_from_slice(blob));
-        key.encrypt(&plaintext).map(Self)
+        let plaintext = Locked::<{ 1 + InnerBlob::LEN }>::filled(|plaintext| {
+            plaintext[0] = RELEASE;
+            inner.expose(|blob| plaintext[1..].copy_from_slice(blob));
+            Ok(())
+        })?;
+        plaintext
+            .expose(|plaintext| key.encrypt(plaintext))
+            .map(Self)
     }
 
     /// Only for a device record that was read back. `None` if it cannot be the output of `key`.

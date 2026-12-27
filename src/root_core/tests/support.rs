@@ -3,6 +3,7 @@ use std::{
     sync::LazyLock,
 };
 
+use redb4::ReadableDatabase;
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey};
 use serde::Deserialize;
 use sha1::Sha1;
@@ -11,14 +12,18 @@ use zeroize::Zeroizing;
 
 use super::sim_disk::SimDisk;
 use crate::root_core::{
+    disk::Disk,
     ids::{CollectionId, DeviceId, ItemId},
     keys::{
-        Argon2Cost, FingerprintKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey, Passphrase,
-        TransportKey,
+        Argon2Cost, FingerprintKey, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey,
+        Passphrase, TransportKey,
     },
     store::{
+        open_database,
+        records::{Attestation, SecurityLevel},
+        tables::{HostKeys, HOST_KEY, SINGLE},
         Collection, CollectionInfo, Device, ItemMetadata, Label, NewDevice, Phone,
-        RotatedPassphrase, Store, SEALED_LOCAL_KEY,
+        RotatedPassphrase, Store, SEALED_LOCAL_KEY, STORE,
     },
     Result, StoreError,
 };
@@ -129,6 +134,9 @@ impl TestPhone {
                 fingerprint_key: FingerprintKey::from_spki(&unhex(&vector.public_spki)).unwrap(),
                 relay_token: [1; 16],
                 push_id: [2; 16],
+                attestation: Attestation::Reported {
+                    level: SecurityLevel::StrongBox,
+                },
             },
         }
     }
@@ -212,6 +220,19 @@ pub fn open(disk: &SimDisk) -> Result<Store<SimDisk>> {
     }
     let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY))?;
     Store::open_with_cost(disk.clone(), local_key, CHEAP)
+}
+
+/// The keys that a store's local key gives access to.
+pub fn host_keys_of(disk: &SimDisk) -> HostKeys {
+    let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY)).unwrap();
+    let db = open_database(disk.copy().open(STORE).unwrap()).unwrap();
+    let tx = db.begin_read().unwrap();
+    let record = tx.open_table(SINGLE).unwrap().get(HOST_KEY).unwrap();
+    HostKeys {
+        host_key: HostKey::from_record(record.unwrap().value(), &local_key).unwrap(),
+        local_key,
+        emergency_cost: CHEAP,
+    }
 }
 
 /// A store with an emergency device, `PHONE`, two collections and three items.

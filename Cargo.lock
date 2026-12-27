@@ -21,6 +21,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.12",
+ "zeroize",
 ]
 
 [[package]]
@@ -1631,9 +1632,11 @@ dependencies = [
  "nanoid",
  "num",
  "p256",
+ "polyval",
  "qrcode",
  "rand 0.8.5",
- "redb",
+ "redb 2.1.1",
+ "redb 4.6.0",
  "reqwest",
  "rpassword",
  "rsa",
@@ -1768,6 +1771,7 @@ dependencies = [
  "cpufeatures 0.2.12",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2000,6 +2004,15 @@ name = "redb"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6dd20d3cdeb9c7d2366a0b16b93b35b75aec15309fbeb7ce477138c9f68c8c0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "redb"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
 dependencies = [
  "libc",
 ]

@@ -9,7 +9,7 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{Result, StoreError};
+use super::{locked::Locked, Result, StoreError};
 
 pub const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
@@ -36,16 +36,21 @@ pub mod label {
     pub const DEVICE_RECORD: &str = "alohomora device record";
 }
 
-/// A key made for one purpose, wiped when dropped.
-pub struct DerivedKey(Zeroizing<[u8; KEY_LEN]>);
+/// A key made for one purpose, in locked memory and wiped when dropped.
+pub struct DerivedKey(Locked<KEY_LEN>);
 
 /// `HKDF("", ikm, info)`.
-pub fn derive(ikm: &[u8], info: &str) -> DerivedKey {
-    let mut key = Zeroizing::new([0; KEY_LEN]);
-    Hkdf::<Sha256>::new(None, ikm)
-        .expand(info.as_bytes(), key.as_mut_slice())
-        .expect("32 bytes are a valid output length for HKDF-SHA256");
-    DerivedKey(key)
+///
+/// The `hkdf` and `hmac` crates cannot wipe their state, so a value from which `ikm`'s derived keys
+/// follow stays on the stack until something overwrites it. See [`super::process`].
+pub fn derive(ikm: &[u8], info: &str) -> Result<DerivedKey> {
+    Locked::filled(|key| {
+        Hkdf::<Sha256>::new(None, ikm)
+            .expand(info.as_bytes(), key)
+            .expect("32 bytes are a valid output length for HKDF-SHA256");
+        Ok(())
+    })
+    .map(DerivedKey)
 }
 
 pub fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -65,52 +70,61 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 
 impl DerivedKey {
     fn cipher(&self) -> Aes256Gcm {
-        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(self.0.as_slice()))
+        self.0
+            .expose(|key| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
     }
 
     /// `AEAD(key, plaintext, aad)`, where `aad` is the parts one after the other.
     pub fn seal(&self, plaintext: &[u8], aad: &[&[u8]]) -> Result<Vec<u8>> {
-        self.seal_with_nonce(random_bytes()?, plaintext, aad)
+        let mut record = Zeroizing::new(vec![0; plaintext.len() + OVERHEAD]);
+        self.seal_into(plaintext, aad, &mut record)?;
+        Ok(std::mem::take(&mut *record))
     }
 
-    /// Only for [`Self::seal`]: a nonce must never be used twice.
-    fn seal_with_nonce(
-        &self,
-        nonce: [u8; NONCE_LEN],
-        plaintext: &[u8],
-        aad: &[&[u8]],
-    ) -> Result<Vec<u8>> {
-        // At its full size from the start: growing would leave a copy of the plaintext behind.
-        let mut record = Vec::with_capacity(plaintext.len() + OVERHEAD);
-        record.extend_from_slice(&nonce);
-        record.extend_from_slice(plaintext);
-        let sealed = self.cipher().encrypt_in_place_detached(
-            Nonce::from_slice(&nonce),
-            &aad.concat(),
-            &mut record[NONCE_LEN..],
-        );
-        let Ok(tag) = sealed else {
-            // Nothing that is still readable may be returned or dropped unwiped.
-            drop(Zeroizing::new(record));
+    /// The same, into memory of the right size that the caller chose.
+    pub fn seal_into(&self, plaintext: &[u8], aad: &[&[u8]], record: &mut [u8]) -> Result<()> {
+        let (nonce, rest) = record
+            .split_at_mut_checked(NONCE_LEN)
+            .ok_or(StoreError::Encrypt)?;
+        let (text, tag) = rest
+            .split_at_mut_checked(plaintext.len())
+            .ok_or(StoreError::Encrypt)?;
+        if tag.len() != TAG_LEN {
             return Err(StoreError::Encrypt);
-        };
-        record.extend_from_slice(&tag);
-        Ok(record)
+        }
+        // A nonce must never be used twice, so nobody else chooses it.
+        fill_random(nonce)?;
+        text.copy_from_slice(plaintext);
+        let sealed = self
+            .cipher()
+            .encrypt_in_place_detached(Nonce::from_slice(nonce), &aad.concat(), text)
+            .map_err(|_| StoreError::Encrypt)?;
+        tag.copy_from_slice(&sealed);
+        Ok(())
     }
 
     /// `None` if anything at all is wrong with the record, the key or the associated data.
     pub fn open(&self, record: &[u8], aad: &[&[u8]]) -> Option<Zeroizing<Vec<u8>>> {
+        let mut plaintext = Zeroizing::new(vec![0; record.len().checked_sub(OVERHEAD)?]);
+        self.open_into(record, aad, &mut plaintext)?;
+        Some(plaintext)
+    }
+
+    /// The same, into memory that the caller chose. Also `None` if the length does not fit.
+    pub fn open_into(&self, record: &[u8], aad: &[&[u8]], plaintext: &mut [u8]) -> Option<()> {
         let (nonce, rest) = record.split_at_checked(NONCE_LEN)?;
-        let (ciphertext, tag) = rest.split_at_checked(rest.len().checked_sub(TAG_LEN)?)?;
-        let mut plaintext = Zeroizing::new(ciphertext.to_vec());
+        let (ciphertext, tag) = rest.split_at_checked(plaintext.len())?;
+        if tag.len() != TAG_LEN {
+            return None;
+        }
+        plaintext.copy_from_slice(ciphertext);
         self.cipher()
             .decrypt_in_place_detached(
                 Nonce::from_slice(nonce),
                 &aad.concat(),
-                &mut plaintext,
+                plaintext,
                 Tag::from_slice(tag),
             )
-            .ok()?;
-        Some(plaintext)
+            .ok()
     }
 }

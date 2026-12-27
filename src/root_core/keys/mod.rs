@@ -8,7 +8,6 @@
 
 mod emergency;
 mod host_key;
-mod locked;
 mod phone_keys;
 
 use zeroize::Zeroizing;
@@ -16,10 +15,9 @@ use zeroize::Zeroizing;
 use super::{
     crypto::{self, label, DerivedKey, KEY_LEN, OVERHEAD},
     ids::{DeviceId, HostPin},
+    locked::Locked,
     Result, StoreError,
 };
-use locked::Locked;
-
 pub use emergency::{Argon2Cost, EmergencyRecord, Passphrase};
 pub use host_key::HostKey;
 pub use phone_keys::{FingerprintKey, SealedMaster, TransportKey};
@@ -44,7 +42,7 @@ impl LocalKey {
         self.0.expose(read)
     }
 
-    pub(super) fn derive(&self, info: &str) -> DerivedKey {
+    pub(super) fn derive(&self, info: &str) -> Result<DerivedKey> {
         self.expose(|key| crypto::derive(key, info))
     }
 }
@@ -67,20 +65,21 @@ impl MasterKey {
         Locked::random().map(Self)
     }
 
-    pub(super) fn derive(&self, info: &str) -> DerivedKey {
+    pub(super) fn derive(&self, info: &str) -> Result<DerivedKey> {
         self.0.expose(|key| crypto::derive(key, info))
     }
 
     /// `master_check`: a value that only this master key opens (5.3).
     pub(super) fn make_check(&self, host: &HostPin) -> Result<Vec<u8>> {
-        self.derive(label::MASTER_CHECK_KEY)
+        self.derive(label::MASTER_CHECK_KEY)?
             .seal(b"", &check_aad(host))
     }
 
-    pub(super) fn opens_check(&self, check: &[u8], host: &HostPin) -> bool {
-        self.derive(label::MASTER_CHECK_KEY)
-            .open(check, &check_aad(host))
-            .is_some_and(|plaintext| plaintext.is_empty())
+    pub(super) fn opens_check(&self, check: &[u8], host: &HostPin) -> Result<bool> {
+        let opened = self
+            .derive(label::MASTER_CHECK_KEY)?
+            .open(check, &check_aad(host));
+        Ok(opened.is_some_and(|plaintext| plaintext.is_empty()))
     }
 
     #[cfg(test)]
@@ -120,12 +119,13 @@ impl InnerBlob {
         host: &HostPin,
         device: &DeviceId,
     ) -> Result<Self> {
-        let sealed = master.0.expose(|key| {
-            local_key
-                .derive(label::MASTER_WRAP_KEY)
-                .seal(key, &wrap_aad(host, device))
-        })?;
-        Self::from_answer(Zeroizing::new(sealed))
+        let wrap_key = local_key.derive(label::MASTER_WRAP_KEY)?;
+        Locked::filled(|blob| {
+            master
+                .0
+                .expose(|key| wrap_key.seal_into(key, &wrap_aad(host, device), blob))
+        })
+        .map(Self)
     }
 
     /// Opens it for one device. The caller has to compare the key with the check value next.
@@ -135,16 +135,12 @@ impl InnerBlob {
         host: &HostPin,
         device: &DeviceId,
     ) -> Result<MasterKey> {
-        let key = self
-            .expose(|blob| {
-                local_key
-                    .derive(label::MASTER_WRAP_KEY)
-                    .open(blob, &wrap_aad(host, device))
-            })
-            .ok_or(StoreError::Refused)?;
-        Locked::copy_of(&key)?
-            .map(MasterKey)
-            .ok_or(StoreError::Refused)
+        let wrap_key = local_key.derive(label::MASTER_WRAP_KEY)?;
+        Locked::filled(|key| {
+            self.expose(|blob| wrap_key.open_into(blob, &wrap_aad(host, device), key))
+                .ok_or(StoreError::Refused)
+        })
+        .map(MasterKey)
     }
 
     fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {

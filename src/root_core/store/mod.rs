@@ -13,7 +13,10 @@ pub(super) mod tables;
 
 use std::collections::BTreeMap;
 
-use redb::{Database, ReadableTable, ReadableTableMetadata, StorageBackend};
+use redb4::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    StorageBackend, WriteTransaction,
+};
 use zeroize::Zeroizing;
 
 use super::{
@@ -32,7 +35,7 @@ pub use rotation::RotatedPassphrase;
 /// The database.
 pub const STORE: &str = "store.redb";
 /// A complete new database, before it takes the place of [`STORE`].
-const NEW_STORE: &str = "store.redb.new";
+pub(super) const NEW_STORE: &str = "store.redb.new";
 /// The local key, as the [`LocalKeySealer`] sealed it.
 pub const SEALED_LOCAL_KEY: &str = "local_key.cred";
 const NEW_SEALED_LOCAL_KEY: &str = "local_key.cred.new";
@@ -53,26 +56,26 @@ pub enum NewDevice {
 pub struct Store<D: Disk> {
     disk: D,
     keys: HostKeys,
-    db: Database,
+    /// `None` once a rotation ended in [`StoreError::Unconfirmed`].
+    db: Option<Database>,
 }
 
+/// Opens a database, or makes a new one in an empty file. Every page that is in use is checked,
+/// which `redb` only does by itself after a crash.
 pub(super) fn open_database(file: impl StorageBackend) -> Result<Database> {
     Ok(Database::builder()
         .set_cache_size(CACHE_BYTES)
+        .set_check_integrity_on_open(true)
         .create_with_backend(file)?)
 }
 
-/// Opens a database and checks all its pages, since `redb` only does that by itself after a crash.
-fn open_checked(disk: &impl Disk, name: &str) -> Result<Database> {
+fn open_existing(disk: &impl Disk, name: &str) -> Result<Database> {
     let file = disk.open(name)?;
     // `redb` would turn an empty file into a new database.
     if file.len()? == 0 {
         return Err(StoreError::Damaged("the database"));
     }
-    let mut db = open_database(file)?;
-    db.check_integrity()?
-        .then_some(db)
-        .ok_or(StoreError::Damaged("the database"))
+    open_database(file)
 }
 
 impl<D: Disk> Store<D> {
@@ -120,7 +123,11 @@ impl<D: Disk> Store<D> {
         })?;
         disk.rename(NEW_STORE, STORE)?;
         disk.sync()?;
-        Ok(Self { disk, keys, db })
+        Ok(Self {
+            disk,
+            keys,
+            db: Some(db),
+        })
     }
 
     /// Opens a store, and reads and checks everything that the local key opens.
@@ -136,8 +143,11 @@ impl<D: Disk> Store<D> {
         if !disk.exists(STORE)? {
             return Err(StoreError::Missing);
         }
+        // A rotation may have replaced the store without this having worked. Whatever is written from
+        // now on must not depend on a name that a power cut could still undo.
+        disk.sync()?;
         disk::remove_leftover(&disk, NEW_STORE)?;
-        let db = open_checked(&disk, STORE)?;
+        let db = open_existing(&disk, STORE)?;
         let tx = db.begin_read()?;
         let host_key = tx
             .open_table(SINGLE)?
@@ -151,7 +161,23 @@ impl<D: Disk> Store<D> {
         };
         tables::verify(&keys, &tx)?;
         drop(tx);
-        Ok(Self { disk, keys, db })
+        Ok(Self {
+            disk,
+            keys,
+            db: Some(db),
+        })
+    }
+
+    fn db(&self) -> Result<&Database> {
+        self.db.as_ref().ok_or(StoreError::Closed)
+    }
+
+    fn read(&self) -> Result<ReadTransaction> {
+        Ok(self.db()?.begin_read()?)
+    }
+
+    fn write<R>(&self, change: impl FnOnce(&WriteTransaction) -> Result<R>) -> Result<R> {
+        tables::write(self.db()?, change)
     }
 
     pub fn host_key(&self) -> &HostKey {
@@ -162,7 +188,7 @@ impl<D: Disk> Store<D> {
 
     /// Makes the master key, for a store that has none yet.
     pub fn enrol_first_device(&self, device: NewDevice) -> Result<DeviceId> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             let mut single = tx.open_table(SINGLE)?;
             if single.get(MASTER_CHECK)?.is_some() {
                 return Err(StoreError::AlreadyInitialised);
@@ -181,7 +207,7 @@ impl<D: Disk> Store<D> {
         device: NewDevice,
         replaces: Option<&DeviceId>,
     ) -> Result<DeviceId> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
             let mut devices = tx.open_table(DEVICES)?;
             if let Some(old) = replaces {
@@ -195,7 +221,7 @@ impl<D: Disk> Store<D> {
 
     fn insert_device(
         &self,
-        devices: &mut redb::Table<&'static [u8; 32], &'static [u8]>,
+        devices: &mut redb4::Table<&'static [u8; 32], &'static [u8]>,
         master: &MasterKey,
         device: NewDevice,
     ) -> Result<DeviceId> {
@@ -224,7 +250,7 @@ impl<D: Disk> Store<D> {
 
     /// Removes a device at once, without the master key. The caller has to rotate next (7.6).
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             let mut devices = tx.open_table(DEVICES)?;
             devices
                 .remove(id.as_bytes())?
@@ -236,17 +262,17 @@ impl<D: Disk> Store<D> {
     }
 
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
-        tables::all_devices(&self.keys, &self.db.begin_read()?.open_table(DEVICES)?)
+        tables::all_devices(&self.keys, &self.read()?.open_table(DEVICES)?)
     }
 
     pub fn device(&self, id: &DeviceId) -> Result<Device> {
-        tables::find_device(&self.keys, &self.db.begin_read()?.open_table(DEVICES)?, id)
+        tables::find_device(&self.keys, &self.read()?.open_table(DEVICES)?, id)
     }
 
     /// The master key from what a phone returned. `device` is the one that is connected, never one
     /// that the message names.
     pub fn open_inner_blob(&self, device: &DeviceId, blob: &InnerBlob) -> Result<MasterKey> {
-        let tx = self.db.begin_read()?;
+        let tx = self.read()?;
         // A device that was removed can approve nothing.
         tables::find_device(&self.keys, &tx.open_table(DEVICES)?, device)?;
         let master = blob.unwrap(&self.keys.local_key, self.keys.pin(), device)?;
@@ -267,7 +293,7 @@ impl<D: Disk> Store<D> {
     // Collections
 
     pub fn collections(&self) -> Result<Vec<Collection>> {
-        tables::all_collections(&self.keys, &self.db.begin_read()?.open_table(COLLECTIONS)?)
+        tables::all_collections(&self.keys, &self.read()?.open_table(COLLECTIONS)?)
     }
 
     pub fn create_collection(&self, info: &CollectionInfo) -> Result<CollectionId> {
@@ -295,7 +321,7 @@ impl<D: Disk> Store<D> {
         info: &CollectionInfo,
         check_existing: impl FnOnce(bool) -> Result<()>,
     ) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             let mut table = tx.open_table(COLLECTIONS)?;
             let all = tables::all_collections(&self.keys, &table)?;
             check_existing(all.iter().any(|other| other.id == *id))?;
@@ -313,7 +339,7 @@ impl<D: Disk> Store<D> {
 
     /// Deletes a collection with all its items.
     pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             tx.open_table(COLLECTIONS)?
                 .remove(id.as_bytes())?
                 .ok_or(StoreError::NotFound("collection"))?;
@@ -332,7 +358,7 @@ impl<D: Disk> Store<D> {
     // Items
 
     pub fn items(&self) -> Result<Vec<Item>> {
-        tables::all_items(&self.keys, &self.db.begin_read()?.open_table(ITEMS)?)
+        tables::all_items(&self.keys, &self.read()?.open_table(ITEMS)?)
     }
 
     /// The items that have all of these attributes. No attributes match every item.
@@ -349,7 +375,7 @@ impl<D: Disk> Store<D> {
     }
 
     pub fn read_secret(&self, master: &MasterKey, id: &ItemId) -> Result<Zeroizing<Vec<u8>>> {
-        let tx = self.db.begin_read()?;
+        let tx = self.read()?;
         tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
         let record = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
         tables::find_secret(&tx.open_table(SECRETS)?, master, id, &record)
@@ -363,7 +389,7 @@ impl<D: Disk> Store<D> {
         value: &[u8],
     ) -> Result<ItemId> {
         let id = ItemId::generate()?;
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             tx.open_table(COLLECTIONS)?
                 .get(collection.as_bytes())?
                 .ok_or(StoreError::NotFound("collection"))?;
@@ -380,7 +406,7 @@ impl<D: Disk> Store<D> {
         metadata: &ItemMetadata,
         value: &[u8],
     ) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             let old = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
             self.write_item(tx, master, id, old.collection, metadata, value)
         })
@@ -394,7 +420,7 @@ impl<D: Disk> Store<D> {
         id: &ItemId,
         metadata: &ItemMetadata,
     ) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
             let old = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
             let value = tables::find_secret(&tx.open_table(SECRETS)?, master, id, &old)?;
@@ -405,7 +431,7 @@ impl<D: Disk> Store<D> {
     /// The only way that a secret gets into the database, apart from a rotation.
     fn write_item(
         &self,
-        tx: &redb::WriteTransaction,
+        tx: &WriteTransaction,
         master: &MasterKey,
         id: &ItemId,
         collection: CollectionId,
@@ -427,7 +453,7 @@ impl<D: Disk> Store<D> {
     }
 
     pub fn delete_item(&self, id: &ItemId) -> Result<()> {
-        tables::write(&self.db, |tx| {
+        self.write(|tx| {
             tx.open_table(ITEMS)?
                 .remove(id.as_bytes())?
                 .ok_or(StoreError::NotFound("item"))?;

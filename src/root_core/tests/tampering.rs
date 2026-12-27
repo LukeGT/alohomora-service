@@ -1,14 +1,12 @@
 //! What someone who can write to the disk, but has no key, can do.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
-use redb::{ReadableTable, WriteTransaction};
+use redb4::{ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
     disk::Disk,
     store::{
-        open_database,
+        open_database, records,
         tables::{
             self, RecordTable, COLLECTIONS, DEVICES, HOST_KEY, ITEMS, MASTER_CHECK, SECRETS, SINGLE,
         },
@@ -258,13 +256,7 @@ fn another_local_key_opens_nothing() {
     assert_does_not_open(&sample.disk, "local key");
 }
 
-/// Where the records start. `redb` keeps its header and free-page lists before it, and stops the
-/// whole process (panic, then abort) for some damage there. That is no wrong answer either, but
-/// cannot be tested here.
-const RECORDS_START: usize = 4096 + 532_480;
-
-/// Damage to the records or the trees above them is an error or has no effect. It never gives
-/// other contents.
+/// Damage anywhere in the file is an error or has no effect. It never gives other contents.
 #[test]
 fn a_damaged_file_never_gives_other_contents() {
     let sample = Sample::new();
@@ -274,33 +266,49 @@ fn a_damaged_file_never_gives_other_contents() {
     let is_noticed = |file: Vec<u8>| {
         let disk = sample.disk.copy();
         disk.replace(STORE, file);
-        // `redb` itself panics on some damage.
-        let opened = catch_unwind(AssertUnwindSafe(|| {
-            let store = open(&disk).ok()?;
-            let master = PHONE.unlock(&store).ok()?;
-            Some(contents(&store, &master))
-        }));
-        match opened {
-            Ok(Some(after)) => {
-                assert_eq!(after, before);
-                false
-            }
-            Ok(None) | Err(_) => true,
-        }
+        let Ok(store) = open(&disk) else { return true };
+        let Ok(master) = PHONE.unlock(&store) else {
+            return true;
+        };
+        assert_eq!(contents(&store, &master), before);
+        false
     };
 
-    assert!(is_noticed(vec![]));
-    assert!(is_noticed(b"not a database".to_vec()));
-    // Several in each page that is in use.
-    let used = (RECORDS_START..file.len())
-        .filter(|at| file[*at] != 0)
-        .step_by(397);
-    let noticed = used
-        .filter(|at| {
+    for file in [
+        &[][..],
+        b"not a database",
+        &file[..file.len() / 2],
+        &file[..4096],
+    ] {
+        assert!(is_noticed(file.to_vec()));
+    }
+    // Every bit of the header, and several bytes of each page after it that is in use: records,
+    // trees and lists of free pages.
+    let header = (0..512 * 8).map(|bit| (bit / 8, 1 << (bit % 8)));
+    let used = (512..file.len()).filter(|at| file[*at] != 0).step_by(97);
+    let noticed = header
+        .chain(used.map(|at| (at, 0x10)))
+        .filter(|(at, change)| {
             let mut file = file.clone();
-            file[*at] ^= 0x10;
+            file[*at] ^= change;
             is_noticed(file)
         })
         .count();
-    assert!(noticed > 10, "only {noticed} were noticed");
+    assert!(noticed > 100, "only {noticed} were noticed");
+}
+
+/// Two collections with one alias, each correctly encrypted.
+#[test]
+fn an_alias_of_two_collections_is_noticed() {
+    let sample = Sample::new();
+    drop(sample.store);
+    let keys = host_keys_of(&sample.disk);
+    let id = sample.collections[1];
+    let info = collection("Other", &["default"]);
+    let sealed = keys.seal_collection(&id, &records::encode(&info)).unwrap();
+    edit(&sample.disk, |tx| {
+        let mut table = tx.open_table(COLLECTIONS).unwrap();
+        table.insert(id.as_bytes(), sealed.as_slice()).unwrap();
+    });
+    assert_does_not_open(&sample.disk, "alias");
 }
