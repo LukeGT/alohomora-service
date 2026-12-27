@@ -437,7 +437,8 @@ async fn it_may_disappear_at_any_point() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+// These two take the real 10 s: a paused clock can run ahead of a real socket.
+#[tokio::test]
 async fn one_that_stops_inside_a_frame_is_cut_off() {
     let mut hostile = Hostile::new().await;
     hostile.stream.write_all(&[0, 0, 0]).await.unwrap();
@@ -447,7 +448,7 @@ async fn one_that_stops_inside_a_frame_is_cut_off() {
     assert!(start.elapsed() < 2 * IO_TIMEOUT);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn one_that_does_not_read_is_cut_off() {
     let mut hostile = Hostile::new().await;
     hostile.send(&connected(1)).await;
