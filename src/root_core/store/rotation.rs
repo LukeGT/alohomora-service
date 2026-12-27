@@ -1,20 +1,18 @@
-//! Rotating the master key (5.5).
+//! Writing a complete new folder and putting it in place, and rotating the master key (5.5).
 
-use std::collections::BTreeMap;
-
-use redb4::{Database, ReadTransaction, ReadableDatabase, ReadableTable};
+use std::{collections::BTreeMap, io};
 
 use super::{
     super::{
-        disk::{self, Disk},
-        ids::{DeviceId, ItemId},
+        disk::{Disk, ROOT},
+        ids::{CollectionId, DeviceId},
         keys::{MasterKey, Passphrase},
         Result, StoreError,
     },
-    open_database, open_existing,
+    folder::{self, Folder, Items, Problem},
+    next,
     records::Device,
-    tables::{self, COLLECTIONS, DEVICES, HOST_KEY, ITEMS, MASTER_CHECK, SECRETS, SINGLE},
-    Store, NEW_STORE, STORE,
+    State, Store, NEW_STORE, STORE,
 };
 
 /// What an emergency device opens with after a rotation.
@@ -37,8 +35,9 @@ impl<D: Disk> Store<D> {
     /// Replaces the master key, encrypts every secret again and wraps the new key for every
     /// device. Each emergency device needs an entry in `passphrases`.
     ///
-    /// A complete new database is written, read back and compared, and then takes the place of the
-    /// old one in one step. A crash or an error at any point leaves one of the two, complete.
+    /// The old folder is deleted at the end. So if there is anything in it that the new one would
+    /// lack, such as a damaged file or one that does not belong there, this changes nothing and
+    /// returns [`StoreError::RotationBlocked`] with the whole list.
     ///
     /// The exclusive borrow means that no other operation is in progress. Before calling this, the
     /// daemon has to hold new requests, end every unlock grant and cancel pending releases. A
@@ -48,43 +47,60 @@ impl<D: Disk> Store<D> {
         current: &MasterKey,
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
-        self.check_passphrases(current, passphrases)?;
-        disk::remove_leftover(&self.disk, NEW_STORE)?;
-        let new = match self.write_rotated(current, passphrases) {
-            Ok(new) => new,
-            Err(error) => {
-                // The first error is the one to report. If this fails too, the next rotation or
-                // the next start removes the file.
-                let _ = disk::remove_leftover(&self.disk, NEW_STORE);
-                return Err(error);
-            }
-        };
-        // Closed until the disk has confirmed the change. After an error here nobody can say which
-        // of the two stores a power cut would leave, so nothing may be written to either.
-        self.db = None;
-        self.disk
-            .rename(NEW_STORE, STORE)
-            .and_then(|()| self.disk.sync())
-            .map_err(StoreError::Unconfirmed)?;
-        self.db = Some(new);
-        Ok(())
+        let mut state = self.write()?;
+        let folder = self.folder();
+        folder.require_current(&self.keys, current)?;
+        folder.clean_all();
+        self.finish_replacements();
+        folder.require_complete(&self.keys, &state.items)?;
+        let devices = folder.devices(&self.keys)?;
+        // Asked again, in case one could be read a moment ago: it would be dropped without a word.
+        if !devices.problems.is_empty() {
+            return Err(StoreError::RotationBlocked(devices.problems));
+        }
+        let devices = devices.records.into_iter().collect();
+        self.check_passphrases(&devices, passphrases)?;
+
+        // Wiped at the end, and in no other place than the devices' records.
+        let new_master = MasterKey::generate()?;
+        let devices = devices
+            .into_iter()
+            .map(|(id, device)| {
+                let device = match device {
+                    Device::Phone { phone, .. } => self.keys.wrap_for_phone(&new_master, phone)?,
+                    Device::Emergency { name, .. } => {
+                        let passphrase = passphrases
+                            .get(&id)
+                            .ok_or(StoreError::PassphraseNeeded(id))?
+                            .passphrase();
+                        self.keys
+                            .wrap_for_emergency(&new_master, &id, name, passphrase)?
+                    }
+                };
+                Ok((id, device))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.replace_folder(
+            &mut state,
+            Some(current),
+            &new_master,
+            &devices,
+            passphrases,
+        )
     }
 
-    /// Finds everything that is wrong with the request before anything is written.
+    /// Finds everything that is wrong with the passphrases before anything is written.
     fn check_passphrases(
         &self,
-        current: &MasterKey,
+        devices: &BTreeMap<DeviceId, Device>,
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
-        let tx = self.read()?;
-        tables::require_current(&self.keys, &tx.open_table(SINGLE)?, current)?;
-        let devices: BTreeMap<_, _> = self.devices()?.into_iter().collect();
         for id in passphrases.keys() {
             if !matches!(devices.get(id), Some(Device::Emergency { .. })) {
                 return Err(StoreError::NotAnEmergencyDevice(*id));
             }
         }
-        for (id, device) in &devices {
+        for (id, device) in devices {
             let Device::Emergency { record, .. } = device else {
                 continue;
             };
@@ -99,155 +115,170 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// The new database, complete, synced and compared with the old one. The new master key is
-    /// wiped here, and is in no other place than the devices' records.
-    fn write_rotated(
+    /// Every passphrase must open the new master key from the new folder. What a phone's record
+    /// holds cannot be tried here, since only the phone can open it.
+    fn try_passphrases(
         &self,
-        current: &MasterKey,
-        passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
-    ) -> Result<Database> {
-        let new_master = MasterKey::generate()?;
-        let new = open_database(self.disk.create(NEW_STORE)?)?;
-        self.copy_into(&new, current, &new_master, passphrases)?;
-        // Read back through the disk's own copy and not through the writer's cache.
-        new.close()?;
-        let new = open_existing(&self.disk, NEW_STORE)?;
-        self.compare_with(&new, current, &new_master, passphrases)?;
-        Ok(new)
-    }
-
-    fn copy_into(
-        &self,
-        new: &Database,
-        current: &MasterKey,
-        new_master: &MasterKey,
+        new: &Folder<D>,
         passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
-        let old = self.read()?;
-        tables::write(new, |tx| {
-            // What only L protects stays as it is.
-            let mut collections = tx.open_table(COLLECTIONS)?;
-            for row in old.open_table(COLLECTIONS)?.iter()? {
-                let (id, sealed) = row?;
-                collections.insert(id.value(), sealed.value())?;
-            }
-
-            let mut items = tx.open_table(ITEMS)?;
-            let mut secrets = tx.open_table(SECRETS)?;
-            let old_secrets = old.open_table(SECRETS)?;
-            for row in old.open_table(ITEMS)?.iter()? {
-                let (id, stored) = row?;
-                items.insert(id.value(), stored.value())?;
-                let id = ItemId::from_bytes(*id.value());
-                let record = self.keys.open_item(&id, stored.value())?;
-                let value = tables::find_secret(&old_secrets, current, &id, &record)?;
-                let sealed = tables::seal_secret(new_master, &id, &record, &value)?;
-                secrets.insert(id.as_bytes(), sealed.as_slice())?;
-            }
-
-            let mut devices = tx.open_table(DEVICES)?;
-            for (id, device) in tables::all_devices(&self.keys, &old.open_table(DEVICES)?)? {
-                let device = match device {
-                    Device::Phone { phone, .. } => self.keys.wrap_for_phone(new_master, phone)?,
-                    Device::Emergency { name, .. } => {
-                        let passphrase = passphrases
-                            .get(&id)
-                            .ok_or(StoreError::PassphraseNeeded(id))?
-                            .passphrase();
-                        self.keys
-                            .wrap_for_emergency(new_master, &id, name, passphrase)?
-                    }
-                };
-                devices.insert(
-                    id.as_bytes(),
-                    self.keys.seal_device(&id, &device)?.as_slice(),
-                )?;
-            }
-
-            let mut single = tx.open_table(SINGLE)?;
-            let old_single = old.open_table(SINGLE)?;
-            let host_key = old_single
-                .get(HOST_KEY)?
-                .ok_or(StoreError::Damaged("the host key"))?;
-            single.insert(HOST_KEY, host_key.value())?;
-            single.insert(
-                MASTER_CHECK,
-                new_master.make_check(self.keys.pin())?.as_slice(),
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Everything must be there with its old content, and open with the new master key. What a
-    /// phone's record holds cannot be read here, since only the phone can open it.
-    fn compare_with(
-        &self,
-        new: &Database,
-        current: &MasterKey,
-        new_master: &MasterKey,
-        passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
-    ) -> Result<()> {
-        let mismatch = || StoreError::Damaged("the new database");
-        let (old, new) = (self.read()?, new.begin_read()?);
-        tables::verify(&self.keys, &new)?;
-        tables::require_current(&self.keys, &new.open_table(SINGLE)?, new_master)?;
-
-        let host_key = |tx: &ReadTransaction| -> Result<_> {
-            let record = tx.open_table(SINGLE)?.get(HOST_KEY)?;
-            Ok(record.map(|record| record.value().to_vec()))
-        };
-        let same_collections = tables::all_collections(&self.keys, &old.open_table(COLLECTIONS)?)?
-            == tables::all_collections(&self.keys, &new.open_table(COLLECTIONS)?)?;
-        if host_key(&old)? != host_key(&new)? || !same_collections {
-            return Err(mismatch());
-        }
-
-        let (old_items, new_items) = (old.open_table(ITEMS)?, new.open_table(ITEMS)?);
-        let items = tables::all_items(&self.keys, &old_items)?;
-        if items != tables::all_items(&self.keys, &new_items)? {
-            return Err(mismatch());
-        }
-        let (old_secrets, new_secrets) = (old.open_table(SECRETS)?, new.open_table(SECRETS)?);
-        for item in &items {
-            let id = &item.id;
-            let old_record = tables::find_item(&self.keys, &old_items, id)?;
-            let new_record = tables::find_item(&self.keys, &new_items, id)?;
-            if tables::find_secret(&old_secrets, current, id, &old_record)?
-                != tables::find_secret(&new_secrets, new_master, id, &new_record)?
-            {
-                return Err(mismatch());
-            }
-        }
-
-        let old_devices = tables::all_devices(&self.keys, &old.open_table(DEVICES)?)?;
-        let new_devices = tables::all_devices(&self.keys, &new.open_table(DEVICES)?)?;
-        if old_devices.len() != new_devices.len() {
-            return Err(mismatch());
-        }
-        for ((old_id, old_device), (new_id, new_device)) in old_devices.iter().zip(&new_devices) {
-            let same = old_id == new_id
-                && match (old_device, new_device) {
-                    (Device::Phone { phone: old, .. }, Device::Phone { phone: new, .. }) => {
-                        old == new
-                    }
-                    (Device::Emergency { name: old, .. }, Device::Emergency { name, record }) => {
-                        let passphrase = passphrases
-                            .get(new_id)
-                            .ok_or(StoreError::PassphraseNeeded(*new_id))?
-                            .passphrase();
-                        let (local_key, pin) = (&self.keys.local_key, self.keys.pin());
-                        let master = record
-                            .open(passphrase, local_key, pin, new_id)?
-                            .unwrap(local_key, pin, new_id)?;
-                        tables::require_current(&self.keys, &new.open_table(SINGLE)?, &master)?;
-                        old == name
-                    }
-                    _ => false,
-                };
-            if !same {
-                return Err(mismatch());
-            }
+        let (local_key, pin) = (&self.keys.local_key, self.keys.pin());
+        for (id, passphrase) in passphrases {
+            let Device::Emergency { record, .. } = new.device(&self.keys, id)? else {
+                return Err(StoreError::NotAnEmergencyDevice(*id));
+            };
+            let blob = record.open(passphrase.passphrase(), local_key, pin, id)?;
+            new.require_current(&self.keys, &blob.unwrap(local_key, pin, id)?)?;
         }
         Ok(())
+    }
+
+    /// Writes a complete new folder with this master key and these devices, reads it back and
+    /// compares it, and exchanges it with the present one in one step. A crash or an error at any
+    /// point leaves one of the two, complete, in place.
+    ///
+    /// `old_master` is `None` if there was none, and then there are no items. The caller has checked
+    /// that the present folder is complete ([`Folder::require_complete`]).
+    pub(super) fn replace_folder(
+        &self,
+        state: &mut State,
+        old_master: Option<&MasterKey>,
+        new_master: &MasterKey,
+        devices: &[(DeviceId, Device)],
+        passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
+    ) -> Result<()> {
+        let new = next(&self.disk);
+        new.delete()?;
+        let written = self
+            .write_new(&new, &state.items, old_master, new_master, devices)
+            .and_then(|()| self.compare(&new, &state.items, old_master, new_master, devices))
+            .and_then(|()| self.try_passphrases(&new, passphrases));
+        if let Err(error) = written {
+            // The first error is the one to report. If this fails too, the next rotation or the
+            // next start deletes the folder.
+            let _ = new.delete();
+            return Err(error);
+        }
+
+        // Closed until the disk has confirmed the change. After an error here nobody can say which
+        // of the two folders a power cut would leave, so nothing may be written to either.
+        state.closed = true;
+        match self.disk.exchange(ROOT, NEW_STORE, STORE) {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                state.closed = false;
+                let _ = new.delete();
+                return Err(StoreError::ExchangeUnsupported);
+            }
+            result => result
+                .and_then(|()| self.disk.sync(ROOT))
+                .map_err(StoreError::Unconfirmed)?,
+        }
+        state.closed = false;
+        // The name now leads to the old folder. The change is made, so this is no error.
+        if let Err(error) = new.delete() {
+            log::warn!("Could not delete the old folder, {NEW_STORE}: {error}");
+        }
+        Ok(())
+    }
+
+    /// A new folder whose only device was wrapped with one passphrase and is tried with another.
+    #[cfg(test)]
+    pub(in super::super) fn try_new_folder(
+        &self,
+        id: &DeviceId,
+        expected: &str,
+        wrapped: &str,
+    ) -> Result<()> {
+        let passphrase = |text: &str| Passphrase::new(text.to_owned().into());
+        let master = self.open_emergency(id, &passphrase(expected))?;
+        let new_master = MasterKey::generate()?;
+        let name = "Emergency".to_owned();
+        let device = self
+            .keys
+            .wrap_for_emergency(&new_master, id, name, &passphrase(wrapped))?;
+        self.replace_folder(
+            &mut *self.write()?,
+            Some(&master),
+            &new_master,
+            &[(*id, device)],
+            &[(*id, RotatedPassphrase::Keep(passphrase(expected)))].into(),
+        )
+    }
+
+    fn write_new(
+        &self,
+        new: &Folder<D>,
+        items: &Items,
+        old_master: Option<&MasterKey>,
+        new_master: &MasterKey,
+        devices: &[(DeviceId, Device)],
+    ) -> Result<()> {
+        let old = self.folder();
+        // What only L protects stays as it is.
+        new.make(&old.host_key_record()?)?;
+        for id in old.ids::<CollectionId>()? {
+            new.create(&id, &old.read(&id)?)?;
+        }
+
+        let mut unreadable = vec![];
+        for (id, item) in items {
+            let old_master = old_master.ok_or(StoreError::Damaged("the check value"))?;
+            match old.secret(&self.keys, old_master, item) {
+                Ok((record, value)) => {
+                    let sealed = folder::seal_item(&self.keys, new_master, id, &record, &value)?;
+                    new.create(id, &sealed)?;
+                }
+                Err(StoreError::Damaged(_) | StoreError::NotFound(_)) => {
+                    unreadable.push(Problem::UnreadableSecret(*id));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !unreadable.is_empty() {
+            return Err(StoreError::RotationBlocked(unreadable));
+        }
+
+        for (id, device) in devices {
+            new.create(id, &self.keys.seal_device(id, device)?)?;
+        }
+        new.create_check(&self.keys, &new_master.make_check(self.keys.pin())?)?;
+        new.sync()
+    }
+
+    /// Everything must be there with its old content, and open with the new master key.
+    fn compare(
+        &self,
+        new: &Folder<D>,
+        items: &Items,
+        old_master: Option<&MasterKey>,
+        new_master: &MasterKey,
+        devices: &[(DeviceId, Device)],
+    ) -> Result<()> {
+        let old = self.folder();
+        let same = |same: bool| {
+            same.then_some(())
+                .ok_or(StoreError::Damaged("the new folder"))
+        };
+        // Any error here is about the new folder, which the user never sees.
+        let check = new.require_current(&self.keys, new_master);
+        same(check.is_ok_and(|check| check.damaged.is_empty()))?;
+        same(old.host_key_record()? == new.host_key_record()?)?;
+        same(new.devices(&self.keys)?.records == devices)?;
+
+        let collections = old.ids::<CollectionId>()?;
+        same(collections == new.ids()?)?;
+        for id in &collections {
+            same(old.read(id)? == new.read(id)?)?;
+        }
+
+        same(new.items(&self.keys)?.records.iter().eq(items.values()))?;
+        for item in items.values() {
+            let old_master = old_master.ok_or(StoreError::Damaged("the check value"))?;
+            same(
+                old.secret(&self.keys, old_master, item)?.1
+                    == new.secret(&self.keys, new_master, item)?.1,
+            )?;
+        }
+        new.require_complete(&self.keys, items)
     }
 }

@@ -3,18 +3,12 @@
 use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use redb4::{ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::{sim_disk::SimDisk, support::*, tampering};
+use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
     crypto::{self, label},
-    disk::Disk,
-    ids::DeviceId,
-    store::{
-        open_database,
-        tables::{COLLECTIONS, DEVICES, ITEMS, SECRETS, SINGLE},
-        Store, STORE,
-    },
+    keys::LocalKeySealer,
+    store::{Store, SEALED_LOCAL_KEY},
 };
 
 /// The forms in which bytes could turn up: raw, in hexadecimal, and in base64 at each of the three
@@ -128,61 +122,49 @@ fn a_rotation_that_crashes_writes_neither() {
 }
 
 /// Every key that can be made from L alone.
-const KEYS_FROM_LOCAL: [&str; 4] = [
+const KEYS_FROM_LOCAL: [&str; 5] = [
     label::HOST_KEY,
     label::MASTER_WRAP_KEY,
     label::METADATA_KEY,
     label::DEVICE_RECORD_KEY,
+    label::MASTER_CHECK_RECORD_KEY,
 ];
+
+/// Every text in a JSON record that is base64.
+fn binary_fields(json: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    json.split(|byte| *byte == b'"')
+        .filter_map(|field| STANDARD.decode(field).ok())
+}
 
 /// Plays someone who has the whole store and L, but no phone and no passphrase: opens all that L
 /// opens, and tries every key from L on every 60 bytes in it, for every device. Returns the keys
 /// that come out.
-fn attack(disk: &SimDisk, single: TableDefinition<&str, &[u8]>) -> Vec<Vec<u8>> {
+fn attack(disk: &SimDisk) -> Vec<Vec<u8>> {
     let store = open(&disk.copy()).unwrap();
     let host = *store.host_key().pin();
-    let local_key = TestSealer
-        .unseal(&disk.contents(crate::root_core::store::SEALED_LOCAL_KEY))
-        .unwrap();
+    let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY)).unwrap();
     let keys =
         KEYS_FROM_LOCAL.map(|info| local_key.expose(|key| crypto::derive(key, info)).unwrap());
 
-    let db = open_database(disk.copy().open(STORE).unwrap()).unwrap();
-    let tx = db.begin_read().unwrap();
+    let devices: Vec<_> = store.devices().unwrap().into_iter().collect();
     let mut found: Vec<Vec<u8>> = vec![];
-    let mut devices: Vec<DeviceId> = vec![];
-    for row in tx.open_table(DEVICES).unwrap().iter().unwrap() {
-        let (id, record) = row.unwrap();
-        let id = DeviceId::from_bytes(*id.value());
+    for (id, _) in &devices {
         let aad = [label::DEVICE_RECORD.as_bytes(), id.as_bytes()];
-        let opened = keys[3].open(record.value(), &aad).unwrap();
-        // The binary fields are base64 inside the text.
-        let fields = opened.split(|byte| *byte == b'"');
-        found.extend(fields.filter_map(|field| STANDARD.decode(field).ok()));
+        let record = disk.contents(&device_path(id));
+        let opened = keys[3].open(&record, &aad).unwrap();
+        found.extend(binary_fields(&opened));
         found.push(opened.to_vec());
-        found.push(record.value().to_vec());
-        devices.push(id);
     }
-    for table in [COLLECTIONS, SECRETS] {
-        for row in tx.open_table(table).unwrap().iter().unwrap() {
-            found.push(row.unwrap().1.value().to_vec());
-        }
-    }
-    for row in tx.open_table(ITEMS).unwrap().iter().unwrap() {
-        found.push(row.unwrap().1.value().1.to_vec());
-    }
-    for table in [SINGLE, single] {
-        if let Ok(table) = tx.open_table(table) {
-            for row in table.iter().unwrap() {
-                found.push(row.unwrap().1.value().to_vec());
-            }
-        }
+    // Whatever else there is, also files that the store knows nothing of.
+    for contents in disk.all_contents().into_values() {
+        found.extend(binary_fields(&contents));
+        found.push(contents);
     }
 
     let mut results = vec![];
     for window in found.iter().flat_map(|bytes| bytes.windows(60)) {
         for key in &keys {
-            for device in &devices {
+            for (device, _) in &devices {
                 let aad = [
                     label::MASTER_WRAP.as_bytes(),
                     host.as_bytes(),
@@ -196,28 +178,18 @@ fn attack(disk: &SimDisk, single: TableDefinition<&str, &[u8]>) -> Vec<Vec<u8>> 
     results
 }
 
-use crate::root_core::keys::LocalKeySealer;
-
-/// Where the test puts a blob that must not be there.
-const MISTAKE: TableDefinition<&str, &[u8]> = TableDefinition::new("mistake");
-
 #[test]
 fn the_store_and_the_local_key_do_not_give_the_master_key() {
     let sample = Sample::new();
-    assert!(attack(&sample.disk, MISTAKE).is_empty());
+    assert!(attack(&sample.disk).is_empty());
 
     // The same attack works on a store that keeps the inner blob, so it would notice one.
     let blob = PHONE.raw_blob(&sample.store);
     let master = PHONE.unlock(&sample.store).unwrap();
     drop(sample.store);
-    tampering::edit(&sample.disk, |tx| {
-        let mut table = tx.open_table(MISTAKE).unwrap();
-        table.insert("blob", blob.as_slice()).unwrap();
-    });
-    let found = attack(&sample.disk, MISTAKE);
+    sample.disk.put("store/mistake", blob.to_vec());
+    let found = attack(&sample.disk);
     assert_eq!(found, [master.expose(<[u8]>::to_vec)]);
-    let mut secrets = BTreeSet::new();
-    secrets.insert(blob.to_vec());
     let written = sample.disk.everything_written();
     assert!(written.iter().any(|data| contains(data, &blob)));
 }

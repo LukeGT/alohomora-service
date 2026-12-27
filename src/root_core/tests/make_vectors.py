@@ -109,11 +109,19 @@ seal(
     bytes.fromhex(KEYS["host"]["privatePkcs8"]),
     b"alohomora host key record",
 )
-seal(
+master_check = seal(
     "masterCheck",
     derive(MASTER_KEY, "alohomora master check key"),
     b"",
     b"alohomora master check",
+    HOST_PIN,
+)
+
+seal(
+    "masterCheckRecord",
+    derive(LOCAL_KEY, "alohomora master check record key"),
+    master_check,
+    b"alohomora master check record",
     HOST_PIN,
 )
 
@@ -126,8 +134,8 @@ metadata = compact(
         "modified": 1766800000000,
     }
 )
-seal("item", metadata_key, metadata, b"alohomora item", ITEM_ID, COLLECTION_ID)
-seal(
+item = seal("item", metadata_key, metadata, b"alohomora item", ITEM_ID, COLLECTION_ID)
+secret = seal(
     "secret",
     derive(MASTER_KEY, "alohomora secret key"),
     b"correct horse battery staple",
@@ -159,27 +167,19 @@ for name, public in KEYS["fingerprint"].items():
     )
     private = load_der_private_key(bytes.fromhex(public["privatePkcs8"]), None)
     sealed_master = oaep(private, b"\x01" + inner_blob, seeded(f"sealed_master seed {name}"))
-    seal(
-        f"device-{name}",
-        device_key,
-        compact(
-            {
-                "phone": {
-                    "name": "Example phone",
-                    "model": "Example model",
-                    "firebase_id": "example-firebase-id",
-                    "transport_key": b64(bytes.fromhex(KEYS["transport"]["publicSpki"])),
-                    "fingerprint_key": b64(bytes.fromhex(public["publicSpki"])),
-                    "relay_token": b64(seeded("relay token", 16)),
-                    "push_id": b64(seeded("push id", 16)),
-                    "attestation": {"reported": {"level": "strong_box"}},
-                    "sealed_master": b64(sealed_master),
-                }
-            }
-        ),
-        b"alohomora device record",
-        device_id,
-    )
+    phone = {
+        "name": "Example phone",
+        "model": "Example model",
+        "firebase_id": "example-firebase-id",
+        "transport_key": b64(bytes.fromhex(KEYS["transport"]["publicSpki"])),
+        "fingerprint_key": b64(bytes.fromhex(public["publicSpki"])),
+        "relay_token": b64(seeded("relay token", 16)),
+        "push_id": b64(seeded("push id", 16)),
+        "attestation": {"reported": {"level": "strong_box"}},
+        "sealed_master": b64(sealed_master),
+    }
+    aad = (b"alohomora device record", device_id)
+    seal(f"device-{name}", device_key, compact({"phone": phone}), *aad)
     phones[name] = {
         "privatePkcs8": public["privatePkcs8"],
         "publicSpki": public["publicSpki"],
@@ -223,6 +223,10 @@ seal(
     EMERGENCY_ID,
 )
 
+item_file = compact(
+    {"collection": b64(COLLECTION_ID), "metadata": b64(item), "secret": b64(secret)}
+)
+
 vectors = {
     "localKey": LOCAL_KEY.hex(),
     "masterKey": MASTER_KEY.hex(),
@@ -241,6 +245,7 @@ vectors = {
         "record": emergency_record.hex(),
     },
     "records": records,
+    "itemFile": item_file.decode(),
 }
 output = Path(__file__).parent / "storage_vectors.json"
 output.write_text(json.dumps(vectors, indent=2, ensure_ascii=False) + "\n")

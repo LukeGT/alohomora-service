@@ -1,6 +1,9 @@
 use std::io;
 
-use super::ids::DeviceId;
+use super::{
+    ids::DeviceId,
+    store::{CheckConflict, Problem},
+};
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -9,8 +12,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum StoreError {
     #[error("the store's directory: {0}")]
     Io(#[from] io::Error),
-    #[error("the store's database: {0}")]
-    Database(Box<redb4::Error>),
+    #[error("{path}: {cause}")]
+    File { path: String, cause: io::Error },
     #[error("the operating system gave no random bytes")]
     Random,
     #[error("no locked memory for a key: {0}")]
@@ -36,9 +39,16 @@ pub enum StoreError {
     #[error("{0} is damaged, or belongs to another store")]
     Damaged(&'static str),
 
-    /// A master key from before a rotation, whether it came from a device or from a grant.
-    #[error("this device holds an outdated key; pair it again")]
+    /// The master key opens no copy of the check value. It is from before a rotation, whether it
+    /// came from a device or from a grant, or both copies are damaged. Nothing can tell which.
+    #[error(
+        "This key does not match the store's check value. The device may be outdated, or the check \
+         value damaged. Nothing was read or changed."
+    )]
     OutdatedKey,
+    /// Nothing can tell which of the two is the current one, so no key is accepted.
+    #[error("{0}")]
+    ConflictingCheckValues(CheckConflict),
     /// What a device returned does not open. There is deliberately no reason in it (6.4).
     #[error("the approval was refused")]
     Refused,
@@ -62,30 +72,33 @@ pub enum StoreError {
     #[error("{0} is not an emergency device")]
     NotAnEmergencyDevice(DeviceId),
 
-    /// The disk did not confirm that the rotated store took the old one's place. One of the two is
+    /// A rotation deletes the old folder, so it must not start while something in there cannot be
+    /// carried over. Restore each from a backup, delete it, or move it away.
+    #[error("the master key cannot be changed yet: {}", list(.0))]
+    RotationBlocked(Vec<Problem>),
+    #[error("the file system cannot exchange two folders in one step, so nothing was changed")]
+    ExchangeUnsupported,
+    /// The new device is in place, and the one that it replaces can approve nothing any more, but
+    /// that is not finished: a file has to be deleted or renamed. The next start, or the next
+    /// device that is added, does it.
+    #[error("the new device replaced {device}, but that could not be finished yet: {cause}")]
+    NotReplaced {
+        device: DeviceId,
+        cause: Box<StoreError>,
+    },
+    #[error("this is too large to be stored")]
+    TooLarge,
+
+    /// The disk did not confirm that the new folder took the old one's place. One of the two is
     /// there, complete, but anything written now could be lost with the change of name. So the
     /// store is closed, and has to be opened again.
-    #[error("the disk did not confirm the rotated store, so it has to be opened again: {0}")]
+    #[error("the disk did not confirm the new folder, so the store has to be opened again: {0}")]
     Unconfirmed(io::Error),
     #[error("the store is closed, and has to be opened again")]
     Closed,
 }
 
-/// `redb` has one error type for each operation. All of them convert into `redb4::Error`.
-macro_rules! from_redb {
-    ($($error:ty),+) => {
-        $(impl From<$error> for StoreError {
-            fn from(error: $error) -> Self {
-                Self::Database(Box::new(error.into()))
-            }
-        })+
-    };
+fn list(problems: &[Problem]) -> String {
+    let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    problems.join("; ")
 }
-
-from_redb!(
-    redb4::DatabaseError,
-    redb4::TransactionError,
-    redb4::TableError,
-    redb4::StorageError,
-    redb4::CommitError
-);

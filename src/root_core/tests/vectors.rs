@@ -6,8 +6,8 @@ use crate::root_core::{
     ids::{CollectionId, DeviceId, HostPin, ItemId},
     keys::{Argon2Cost, EmergencyRecord, FingerprintKey, HostKey, InnerBlob, MasterKey},
     store::{
-        records::{self, CollectionInfo, Device, ItemMetadata},
-        tables::{self, HostKeys, ItemRecord},
+        records::{self, CollectionInfo, Device, ItemMetadata, StoredItem},
+        sealing::{self, HostKeys, ItemRecord},
     },
     StoreError,
 };
@@ -80,7 +80,7 @@ fn derives_every_key() {
             "{info}"
         );
     }
-    assert_eq!(VECTORS.derived_keys.len(), 7);
+    assert_eq!(VECTORS.derived_keys.len(), 8);
 }
 
 fn open_with(key: &[u8], record: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
@@ -131,34 +131,53 @@ fn check_value() {
 }
 
 #[test]
+fn check_value_record() {
+    let keys = host_keys();
+    let sealed = record("masterCheckRecord");
+    assert_eq!(*keys.open_check(&sealed).unwrap(), record("masterCheck"));
+    for_each_change(&sealed, |changed| {
+        assert!(keys.open_check(changed).is_err());
+    });
+    let again = keys.seal_check(&record("masterCheck")).unwrap();
+    assert_eq!(*keys.open_check(&again).unwrap(), record("masterCheck"));
+    // Not under another host's key.
+    let other = HostKeys {
+        host_key: HostKey::generate().unwrap(),
+        ..host_keys()
+    };
+    assert!(other.open_check(&sealed).is_err());
+}
+
+#[test]
 fn item_and_secret() {
     let keys = host_keys();
     let id = ItemId::from_bytes(array(&VECTORS.item_id));
-    let collection: [u8; 16] = array(&VECTORS.collection_id);
+    let collection = CollectionId::from_bytes(array(&VECTORS.collection_id));
 
     let sealed = record("item");
-    let item = keys.open_item(&id, (&collection, &sealed)).unwrap();
+    let item = keys.open_item(&id, collection, &sealed).unwrap();
     assert_eq!(*item.metadata, plaintext("item"));
     let parsed: ItemMetadata = records::decode(&item.metadata, "an item").unwrap();
     assert_eq!(*records::encode(&parsed), plaintext("item"));
     for_each_change(&sealed, |changed| {
-        assert!(keys.open_item(&id, (&collection, changed)).is_err());
+        assert!(keys.open_item(&id, collection, changed).is_err());
     });
     for_each_change(id.as_bytes(), |changed| {
         if let Ok(changed) = changed.try_into() {
             let changed = ItemId::from_bytes(changed);
-            assert!(keys.open_item(&changed, (&collection, &sealed)).is_err());
+            assert!(keys.open_item(&changed, collection, &sealed).is_err());
         }
     });
-    for_each_change(&collection, |changed| {
+    for_each_change(collection.as_bytes(), |changed| {
         if let Ok(changed) = changed.try_into() {
-            assert!(keys.open_item(&id, (changed, &sealed)).is_err());
+            let changed = CollectionId::from_bytes(changed);
+            assert!(keys.open_item(&id, changed, &sealed).is_err());
         }
     });
 
     let sealed = record("secret");
     let open = |id: &ItemId, item: &ItemRecord, sealed: &[u8]| {
-        tables::open_secret(&master(), id, item, sealed)
+        sealing::open_secret(&master(), id, item, sealed)
     };
     assert_eq!(*open(&id, &item, &sealed).unwrap(), plaintext("secret"));
     for_each_change(&sealed, |changed| {
@@ -177,6 +196,27 @@ fn item_and_secret() {
         };
         assert!(open(&id, &relabelled, &sealed).is_err());
     });
+}
+
+#[test]
+fn item_file() {
+    let file = VECTORS.item_file.as_bytes();
+    let stored: StoredItem = records::decode(file, "an item").unwrap();
+    assert_eq!(stored.collection, array(&VECTORS.collection_id));
+    assert_eq!(stored.metadata, record("item"));
+    assert_eq!(stored.secret, record("secret"));
+    assert_eq!(*records::encode(&stored), file);
+    let refused = |text: String| records::decode::<StoredItem>(text.as_bytes(), "x").is_err();
+    assert!(refused(VECTORS.item_file.replacen(
+        '{',
+        r#"{"extra":1,"#,
+        1
+    )));
+    assert!(refused(VECTORS.item_file.replacen(
+        '{',
+        r#"{"secret":"","#,
+        1
+    )));
 }
 
 #[test]
