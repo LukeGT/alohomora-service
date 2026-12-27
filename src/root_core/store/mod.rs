@@ -267,6 +267,32 @@ impl<D: Disk> Store<D> {
         })
     }
 
+    /// Notes by which ID Firebase finds a phone now (9.3). Nothing is written if it is the same.
+    pub fn set_firebase_id(&self, id: &DeviceId, firebase_id: &str) -> Result<()> {
+        if matches!(self.device(id)?, Device::Phone { phone, .. } if phone.firebase_id == firebase_id)
+        {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut devices = tx.open_table(DEVICES)?;
+            let Device::Phone {
+                mut phone,
+                sealed_master,
+            } = tables::find_device(&self.keys, &devices, id)?
+            else {
+                return Err(StoreError::NotFound("phone"));
+            };
+            phone.firebase_id = firebase_id.to_owned();
+            let device = Device::Phone {
+                phone,
+                sealed_master,
+            };
+            let record = self.keys.seal_device(id, &device)?;
+            devices.insert(id.as_bytes(), record.as_slice())?;
+            Ok(())
+        })
+    }
+
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
         tables::all_devices(&self.keys, &self.read()?.open_table(DEVICES)?)
     }

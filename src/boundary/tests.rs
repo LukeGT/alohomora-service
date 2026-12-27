@@ -68,7 +68,7 @@ fn to_network() -> Vec<ToNetwork> {
             push_id: PushId::new([4; 16]),
             ttl_seconds: 3600,
             urgency,
-            firebase_id: "f".repeat(256).try_into().unwrap(),
+            firebase_id: "f".repeat(22).try_into().unwrap(),
         })
     });
     [
@@ -263,7 +263,12 @@ fn values_have_limits() {
     }
     assert!(!relay(&"a".repeat(254)));
     let firebase = |id: String| FirebaseId::try_from(id).is_ok();
-    assert!(!firebase(String::new()) && !firebase("a b".into()) && !firebase("a".repeat(257)));
+    assert!(
+        !firebase(String::new())
+            && !firebase("c b".repeat(8)[..22].into())
+            && !firebase("c".repeat(23))
+            && !firebase("a".repeat(22))
+    );
     assert!(Payload::try_from(vec![]).is_err());
     assert!(Payload::try_from(vec![0; MAX_PAYLOAD_BYTES + 1]).is_err());
 }

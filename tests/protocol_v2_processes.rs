@@ -14,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use p256::pkcs8::EncodePublicKey;
 use pass_secret_service::{
-    boundary::{Message, ToNetwork, HOST_PUBLIC_KEY_BYTES},
+    boundary::{Message, ToNetwork},
     root_core::{
         disk::PrivateDirectory,
         keys::{LocalKey, LocalKeySealer},
@@ -233,8 +234,11 @@ fn the_network_process_tells_systemd_that_it_is_alive() {
     manager.set_nonblocking(true).unwrap();
     assert!(manager.recv(&mut [0]).is_err());
     manager.set_nonblocking(false).unwrap();
+    let key = p256::SecretKey::from_slice(&[1; 32]).unwrap().public_key();
+    let host_public_key = key.to_public_key_der().unwrap().into_vec();
+    let host_public_key = host_public_key.try_into().unwrap();
     let welcome = ToNetwork::Welcome {
-        host_public_key: [0; HOST_PUBLIC_KEY_BYTES],
+        host_public_key,
         relay: "relay.example".to_owned().try_into().unwrap(),
     };
     let (kind, body) = welcome.encode();

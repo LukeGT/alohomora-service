@@ -175,7 +175,8 @@ impl Link {
         self.queue(ToNetwork::Command(command)).await
     }
 
-    /// The phones that are connected now. This is the only list: do not keep another.
+    /// The phones that are connected now. [`super::requests`] follows the events instead, because it has
+    /// to know which phones it has greeted, and counts the refused answers of each connection.
     pub fn phones(&self) -> Vec<PhoneConnection> {
         self.state().phones()
     }

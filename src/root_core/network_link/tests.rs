@@ -168,7 +168,7 @@ fn wake_result(id: u32) -> FromNetwork {
 }
 
 async fn wake(link: &Link, id: u32) -> Result<(), NoNetwork> {
-    let firebase_id = "id".to_owned().try_into().unwrap();
+    let firebase_id = "cExampleInstallation01".to_owned().try_into().unwrap();
     let push_id = PushId::new([0; 16]);
     link.wake(WakeId(id), push_id, firebase_id, 60, Urgency::High)
         .await
@@ -319,7 +319,7 @@ async fn anything_else_ends_the_connection() {
         frame(4, &[0; 4]),
         frame(5, &[0; 5]),
         frame(6, &[0, 0, 0, 0, 0]),
-        frame(6, &[0, 0, 0, 0, 5]),
+        frame(6, &[0, 0, 0, 0, 6]),
         vec![0; 5],
         vec![0xff; 5],
         vec![0xff; 100_000],

@@ -55,7 +55,9 @@ struct NumbersState {
 
 impl Core {
     /// The second value writes to the core, and has to be run along. It ends when that fails.
-    pub(super) fn new(writer: OwnedWriteHalf) -> (Self, impl Future<Output = FrameError>) {
+    pub(in crate::network) fn new(
+        writer: OwnedWriteHalf,
+    ) -> (Self, impl Future<Output = FrameError>) {
         let (queue, waiting) = mpsc::channel(QUEUE);
         let core = Self {
             queue,
@@ -100,7 +102,7 @@ impl Core {
         answer.map_err(|_| CoreGone)?.map_err(|_| CoreGone)
     }
 
-    pub(super) fn answered(&self, call: CallId, signature: SignatureBytes) {
+    pub(in crate::network) fn answered(&self, call: CallId, signature: SignatureBytes) {
         // Nobody waits any more if it took too long.
         if let Some(tell) = self.numbers().waiting.remove(&call) {
             let _ = tell.send(signature);

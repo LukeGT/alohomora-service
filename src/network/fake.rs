@@ -3,6 +3,7 @@
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Command, Core, Host, Transport};
+use crate::boundary::WakeOutcome;
 
 /// What the network process gave its transport.
 pub struct Playing {
@@ -34,6 +35,21 @@ impl Transport for FakeTransport {
         };
         if self.0.send(playing).is_ok() {
             let _ = stopped.await;
+        }
+    }
+}
+
+/// Reaches nobody. Every wake fails.
+pub struct NoTransport;
+
+impl Transport for NoTransport {
+    async fn run(self, _host: Host, core: Core, mut commands: mpsc::UnboundedReceiver<Command>) {
+        while let Some(command) = commands.recv().await {
+            if let Command::Wake { wake, .. } = command {
+                if core.wake_result(wake, WakeOutcome::Failed).await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }

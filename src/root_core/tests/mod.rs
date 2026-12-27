@@ -3,10 +3,10 @@
 mod crash;
 mod disk;
 mod never_sent;
-mod never_stored;
+pub(crate) mod never_stored;
 mod process;
-mod sim_disk;
+pub(crate) mod sim_disk;
 mod store;
-mod support;
+pub(crate) mod support;
 mod tampering;
 mod vectors;

@@ -1,0 +1,412 @@
+//! The real requests behind a hostile network process, which holds the phones' end of the wire.
+
+use std::{sync::Arc, time::Duration};
+
+use alohomora_protocol::{
+    host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, Shown,
+};
+use rustix::process::geteuid;
+use tokio::{net::UnixStream, sync::watch, task::JoinSet, time::timeout};
+
+use super::{
+    super::*,
+    phone::{check, Said, Shows},
+    questions::{process, read_one, sudo},
+};
+use crate::{
+    boundary::{
+        read_frame, write_frame, Command, ConnectionId, FromNetwork, Message, ToNetwork, WakeId,
+    },
+    root_core::{
+        network_link::{allowance::Allowance, serve_one, NetworkUser},
+        tests::{
+            never_stored::{contains, forms},
+            sim_disk::SimDisk,
+            support::*,
+        },
+    },
+};
+
+struct Hostile {
+    stream: UnixStream,
+    requests: Requests,
+    store: Arc<Store<SimDisk>>,
+    host: Vec<u8>,
+    /// Everything that the core sent.
+    received: Vec<u8>,
+    _tasks: JoinSet<()>,
+}
+
+const PHONES_CONNECTION: ConnectionId = ConnectionId(1);
+
+impl Hostile {
+    async fn new() -> Self {
+        Self::with(Arc::new(Sample::new().store)).await
+    }
+
+    async fn with(store: Arc<Store<SimDisk>>) -> Self {
+        let (stream, core) = UnixStream::pair().unwrap();
+        let (requests, worker) = Requests::new(store.clone(), Settings::default());
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            worker.await;
+        });
+        tasks.spawn({
+            let (requests, store) = (requests.clone(), store.clone());
+            async move {
+                let user = NetworkUser::new(geteuid().as_raw()).unwrap();
+                let relay = "relay.example".to_owned().try_into().unwrap();
+                let mut allowance = Allowance::full(tokio::time::Instant::now());
+                let key = store.host_key();
+                serve_one(core, user, key, &relay, &requests, &mut allowance).await;
+            }
+        });
+        let mut hostile = Self {
+            stream,
+            requests,
+            host: store.host_key().public_key().unwrap(),
+            store,
+            received: Vec::new(),
+            _tasks: tasks,
+        };
+        assert!(matches!(hostile.next().await, ToNetwork::Welcome { .. }));
+        hostile
+    }
+
+    async fn next(&mut self) -> ToNetwork {
+        let read = timeout(
+            Duration::from_secs(10),
+            read_frame::<ToNetwork>(&mut self.stream),
+        );
+        let (message, _) = read.await.expect("the core said nothing").unwrap();
+        self.received.extend(message.encode().1);
+        message
+    }
+
+    async fn send(&mut self, message: FromNetwork) {
+        write_frame(&mut self.stream, &message).await.unwrap();
+    }
+
+    async fn connect(&mut self, connection: ConnectionId, phone: &TestPhone) {
+        let pin = PhonePin(phone.phone.transport_key.pin());
+        self.send(FromNetwork::PhoneConnected { connection, pin })
+            .await;
+    }
+
+    async fn say(&mut self, connection: ConnectionId, message: impl Into<Said>) {
+        let message = message.into().0.try_into().unwrap();
+        self.send(FromNetwork::PhoneMessage {
+            connection,
+            message,
+        })
+        .await;
+    }
+
+    /// What the core has for the phone next, passing over anything else.
+    async fn message(&mut self) -> Body {
+        loop {
+            if let ToNetwork::Command(Command::Send { message, .. }) = self.next().await {
+                let message: HostMessage = load(message.as_bytes()).unwrap();
+                return message.body.unwrap();
+            }
+        }
+    }
+
+    async fn pending(&mut self) -> Pending {
+        loop {
+            if let Body::Pending(pending) = self.message().await {
+                return pending;
+            }
+        }
+    }
+
+    /// The phone is connected, and is asked this.
+    async fn asked(&mut self, question: Question) -> (Ticket, Shows) {
+        let ticket = self.requests.ask(question).await.unwrap();
+        let pending = self.pending().await;
+        (ticket, check(&PHONE, &self.host, pending).unwrap())
+    }
+
+    async fn outcome(&mut self) -> Outcome {
+        loop {
+            if let Body::Settled(settled) = self.message().await {
+                return settled.outcome();
+            }
+        }
+    }
+}
+
+async fn status_is(status: &mut watch::Receiver<Status>, wanted: Status) {
+    let reached = status.wait_for(|status| *status == wanted);
+    timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the status did not change")
+        .unwrap();
+}
+
+/// The connection has been closed for what the phone sent.
+async fn is_closed(hostile: &mut Hostile) {
+    loop {
+        if let ToNetwork::Command(Command::ClosePhone { connection }) = hostile.next().await {
+            assert_eq!(connection, PHONES_CONNECTION);
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_for_its_own_request_and_kind() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let (first, first_shows) = hostile.asked(sudo("true")).await;
+    let (second, second_shows) = hostile.asked(sudo("true")).await;
+    let (secret, secret_shows) = hostile.asked(read_one()).await;
+    let nonce = first_shows.open(&PHONE);
+    let blob = secret_shows.open(&PHONE);
+
+    let wrong = [
+        // For a decision, what releases the master key, and the reverse.
+        first_shows.seal(&blob),
+        secret_shows.seal(&nonce),
+        // The nonce of another request, and an answer moved to another.
+        second_shows.seal(&nonce),
+        Answer {
+            request_hash: second_shows.hash.as_bytes().to_vec(),
+            ..first_shows.approve(&PHONE)
+        },
+    ];
+    for answer in wrong {
+        hostile.say(PHONES_CONNECTION, answer).await;
+    }
+    // The real ones still count, and each once.
+    let approval = first_shows.approve(&PHONE);
+    hostile.say(PHONES_CONNECTION, approval.clone()).await;
+    assert!(matches!(
+        first.ended().await,
+        Ended::Approved(Approval::Decision)
+    ));
+    assert_eq!(hostile.outcome().await, Outcome::Approved);
+    let answer = secret_shows.approve(&PHONE);
+    hostile.say(PHONES_CONNECTION, answer).await;
+    let Ended::Approved(Approval::Release(master)) = secret.ended().await else {
+        panic!("no master key");
+    };
+    let item = &hostile.store.items().unwrap()[0].id;
+    assert!(hostile.store.read_secret(&master, item).is_ok());
+
+    // The fifth answer that does not hold ends the connection.
+    hostile.say(PHONES_CONNECTION, approval).await;
+    is_closed(&mut hostile).await;
+    assert!(timeout(Duration::from_millis(200), second.ended())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn one_phones_answer_does_not_count_for_another() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let other = OTHER_PHONE.with_another_transport_key();
+    let add = sample.store.add_device(&master, other.new_device(), None);
+    add.unwrap();
+    let mut hostile = Hostile::with(Arc::new(sample.store)).await;
+    let ticket = hostile.requests.ask(read_one()).await.unwrap();
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let pending = hostile.pending().await;
+    let shows = check(&PHONE, &hostile.host, pending).unwrap();
+    hostile.connect(ConnectionId(2), &other).await;
+    let pending = hostile.pending().await;
+    let other_shows = check(&other, &hostile.host, pending).unwrap();
+    assert_ne!(shows.hash, other_shows.hash);
+    assert_eq!(shows.request, other_shows.request);
+
+    // The first phone's answer from the other's connection, and its blob sealed as the other's.
+    let connection = ConnectionId(2);
+    hostile.say(connection, shows.approve(&PHONE)).await;
+    let blob = shows.open(&PHONE);
+    hostile.say(connection, other_shows.seal(&blob)).await;
+    hostile.say(connection, other_shows.approve(&other)).await;
+    assert!(matches!(ticket.ended().await, Ended::Approved(_)));
+    // Both are told, each with its own hash.
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        if let Body::Settled(settled) = hostile.message().await {
+            assert_eq!(settled.answered_by, "Phone");
+            told.push(settled.request_hash);
+        }
+    }
+    assert_eq!(
+        told,
+        [shows.hash, other_shows.hash].map(|hash| hash.as_bytes().to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_key_from_before_a_rotation_approves_nothing() {
+    let mut sample = Sample::new();
+    let old_blob = PHONE.raw_blob(&sample.store);
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let passphrases = keep(sample.emergency, PASSPHRASE);
+    sample.store.rotate(&master, &passphrases).unwrap();
+    let mut hostile = Hostile::with(Arc::new(sample.store)).await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let (ticket, shows) = hostile.asked(read_one()).await;
+    let old = shows.seal(&[&[1], &old_blob[..]].concat());
+    hostile.say(PHONES_CONNECTION, old).await;
+    status_is(&mut ticket.status(), Status::OutdatedKey).await;
+    hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+    assert!(matches!(ticket.ended().await, Ended::Approved(_)));
+}
+
+#[tokio::test]
+async fn a_phone_that_was_removed_approves_nothing() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let (ticket, shows) = hostile.asked(sudo("true")).await;
+    hostile.store.revoke_device(&PHONE.id()).unwrap();
+    for _ in 0..5 {
+        hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+    }
+    is_closed(&mut hostile).await;
+    assert!(timeout(Duration::from_millis(200), ticket.ended())
+        .await
+        .is_err());
+    // It cannot come back either.
+    let connection = ConnectionId(2);
+    hostile.connect(connection, &PHONE).await;
+    let closed = ToNetwork::Command(Command::ClosePhone { connection });
+    while hostile.next().await != closed {}
+}
+
+#[tokio::test]
+async fn what_changed_after_it_was_shown_is_refused() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let changed = Question {
+        is_unchanged: Box::new(|| false),
+        ..sudo("true")
+    };
+    let (ticket, shows) = hostile.asked(changed).await;
+    hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+    assert!(matches!(ticket.ended().await, Ended::Refused));
+    assert_eq!(hostile.outcome().await, Outcome::Refused);
+}
+
+#[tokio::test]
+async fn a_request_ends_with_its_requester() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let question = Question {
+        process: process(child.id()),
+        ..sudo("true")
+    };
+    let (ticket, shows) = hostile.asked(question).await;
+    child.kill().unwrap();
+    assert!(matches!(ticket.ended().await, Ended::Cancelled));
+    assert_eq!(hostile.outcome().await, Outcome::Cancelled);
+    child.wait().unwrap();
+    // Too late.
+    hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+
+    // Whoever holds the ticket can also just let go of it.
+    let (ticket, _) = hostile.asked(sudo("true")).await;
+    drop(ticket);
+    assert_eq!(hostile.outcome().await, Outcome::Cancelled);
+}
+
+#[tokio::test]
+async fn nonsense_ends_the_phones_connection() {
+    let malformed = [
+        vec![0xff],
+        // An unknown field, and a second `PhoneHello`.
+        [Said::from(hello()).0, vec![0x7a, 0]].concat(),
+        [Said::from(hello()).0, Said::from(hello()).0].concat(),
+        // `PairRequest` from a phone that is paired.
+        vec![0x1a, 0],
+    ];
+    for bytes in malformed {
+        let mut hostile = Hostile::new().await;
+        hostile.connect(PHONES_CONNECTION, &PHONE).await;
+        hostile.say(PHONES_CONNECTION, Said(bytes)).await;
+        is_closed(&mut hostile).await;
+    }
+}
+
+fn hello() -> PhoneHello {
+    PhoneHello {
+        firebase_id: "dAnotherInstallation-_".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_phone_says_by_which_id_it_is_found() {
+    let mut hostile = Hostile::new().await;
+    let id_in = |store: &Store<SimDisk>| match store.device(&PHONE.id()).unwrap() {
+        Device::Phone { phone, .. } => phone.firebase_id,
+        Device::Emergency { .. } => panic!("not a phone"),
+    };
+    let old = id_in(&hostile.store);
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    // One that the relay would close the whole connection for.
+    let wrong = PhoneHello {
+        firebase_id: "not an id".into(),
+    };
+    hostile.say(PHONES_CONNECTION, wrong).await;
+    let (ticket, shows) = hostile.asked(sudo("true")).await;
+    assert_eq!(id_in(&hostile.store), old);
+
+    hostile.say(PHONES_CONNECTION, hello()).await;
+    let received = shows.received(Shown::Notified);
+    hostile.say(PHONES_CONNECTION, received).await;
+    status_is(&mut ticket.status(), Status::Reached).await;
+    assert_eq!(id_in(&hostile.store), hello().firebase_id);
+    assert!(PHONE.unlock(&hostile.store).is_ok());
+}
+
+#[tokio::test]
+async fn the_wake_names_only_the_phone() {
+    let mut hostile = Hostile::new().await;
+    let mut status = hostile.requests.ask(sudo("true")).await.unwrap();
+    let listen = hostile.next().await;
+    assert!(
+        matches!(&listen, ToNetwork::Command(Command::Listen(admission))
+            if admission.phones().len() == 1 && admission.pairing().is_none())
+    );
+    let ToNetwork::Command(Command::Wake {
+        wake, firebase_id, ..
+    }) = hostile.next().await
+    else {
+        panic!("no wake");
+    };
+    assert_eq!(wake, WakeId(1));
+    assert_eq!(firebase_id.as_str(), PHONE.phone.firebase_id);
+    let outcome = WakeOutcome::DayUsedUp;
+    hostile
+        .send(FromNetwork::WakeResult { wake, outcome })
+        .await;
+    status_is(&mut status.status, Status::PushLimit).await;
+}
+
+#[tokio::test]
+async fn no_secret_of_a_request_reaches_the_network_process() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let mut secrets = vec![b"secret value one".to_vec()];
+    for question in [sudo("true"), read_one()] {
+        let (ticket, shows) = hostile.asked(question).await;
+        secrets.push(shows.open(&PHONE)[1..].to_vec());
+        hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
+        if let Ended::Approved(Approval::Release(master)) = ticket.ended().await {
+            secrets.push(master.expose(<[u8]>::to_vec));
+        }
+        assert_eq!(hostile.outcome().await, Outcome::Approved);
+    }
+    assert_eq!(secrets.len(), 4);
+    for form in secrets.iter().flat_map(|secret| forms(secret)) {
+        assert!(!contains(&hostile.received, &form));
+    }
+}

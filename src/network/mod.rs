@@ -5,11 +5,12 @@
 //! [`crate::root_core`]. If anything goes wrong with the core's connection it stops, and systemd
 //! starts a new one, which knows nothing of the old one's phones.
 //!
-//! The way to the phones is a [`Transport`]. There is no real one yet, only [`NoTransport`].
+//! The way to the phones is a [`Transport`]: [`RelayTransport`].
 
 mod core;
 #[cfg(test)]
 pub mod fake;
+mod relay;
 #[cfg(test)]
 mod tests;
 
@@ -18,9 +19,10 @@ use std::{convert::Infallible, future::Future, io, path::Path};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use crate::boundary::{
-    read_frame, Command, FrameError, RelayName, ToNetwork, WakeOutcome, HOST_PUBLIC_KEY_BYTES,
+    read_frame, Command, FrameError, RelayName, ToNetwork, HOST_PUBLIC_KEY_BYTES,
 };
 pub use core::{Core, CoreGone, NotConnected};
+pub use relay::RelayTransport;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -55,21 +57,6 @@ pub trait Transport: Send + 'static {
         core: Core,
         commands: mpsc::UnboundedReceiver<Command>,
     ) -> impl Future<Output = ()> + Send;
-}
-
-/// Reaches nobody. Every wake fails.
-pub struct NoTransport;
-
-impl Transport for NoTransport {
-    async fn run(self, _host: Host, core: Core, mut commands: mpsc::UnboundedReceiver<Command>) {
-        while let Some(command) = commands.recv().await {
-            if let Command::Wake { wake, .. } = command {
-                if core.wake_result(wake, WakeOutcome::Failed).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// Connects to the core at `socket`, which has to run as `core_user`, and works until one of the two

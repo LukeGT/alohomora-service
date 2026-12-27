@@ -1,0 +1,588 @@
+//! Asking phones: requests, their answers, and what the requester sees (6, 9.3).
+//!
+//! | Module | What it holds |
+//! | --- | --- |
+//! | [`message`] | How a request is made, hashed, signed and compressed |
+//! | [`approval`] | The key made for one request, and opening an answer with it |
+//! | [`state`] | Requests, limits and the schedule of wakes, as a pure state machine |
+//! | [`clock`], [`process`] | Time, and the process that asks |
+//!
+//! One task ([`Requests::new`]) owns the state, and does one thing after the other. **What arrives
+//! from the network process is hostile**, and only what is sealed in an answer can approve ([`judge`]).
+
+mod approval;
+mod clock;
+mod message;
+mod process;
+mod state;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::{collections::VecDeque, convert::Infallible, io, sync::Arc, time::Duration};
+
+use alohomora_protocol::{
+    answer, host_message::Body, load, phone_message, AllPendingSent, Answer, Outcome, PhoneMessage,
+    Received, Requester, Settled,
+};
+use log::{error, info, warn};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+
+use self::{
+    approval::Returned,
+    clock::{sleep_until, unix_time, until_midnight, BootTime},
+    message::{payload, Opens, Prepared},
+    state::{Effect, Event, RequestNumber, RequestsState},
+};
+pub use self::{
+    message::{text, MessageError},
+    process::RequesterProcess,
+    state::{Settings, Status, TooMany},
+};
+use super::{
+    disk::Disk,
+    ids::{DeviceId, RequestHash},
+    keys::MasterKey,
+    network_link::{self, Link, PhoneConnection, Phones},
+    store::{Device, Store},
+    StoreError,
+};
+use crate::boundary::{
+    Admission, AdmittedPhone, FirebaseId, Payload, PhonePin, PushId, RelayToken, WakeId,
+    WakeOutcome, MAX_PHONES,
+};
+
+pub use alohomora_protocol::approval_request::Action;
+
+/// How many calls and events may wait. Whoever comes next waits too, and so does a network process
+/// that sends too much.
+const QUEUE: usize = 32;
+
+/// Something to ask the phones.
+pub struct Question {
+    /// `uid` is who the limits count it for.
+    pub requester: Requester,
+    pub action: Action,
+    pub process: RequesterProcess,
+    /// Runs once more before an approval counts, and says whether everything that the phone showed
+    /// is still so (6.6). It must not take long.
+    pub is_unchanged: Box<dyn Fn() -> bool + Send>,
+}
+
+/// Why nobody was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum NotAsked {
+    #[error(transparent)]
+    TooMany(#[from] TooMany),
+    #[error(transparent)]
+    Message(#[from] MessageError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("cannot watch the process that asks: {0}")]
+    Process(#[from] io::Error),
+    #[error("the core is stopping")]
+    Stopping,
+}
+
+/// What an approval is good for. It is for the one thing that was asked, and for now.
+pub enum Approval {
+    /// The master key. Dropping it wipes it.
+    Release(MasterKey),
+    Decision,
+}
+
+/// How a request ended.
+pub enum Ended {
+    Approved(Approval),
+    Denied,
+    Expired,
+    Cancelled,
+    /// A phone approved, but what it showed had changed by then.
+    Refused,
+}
+
+/// A request that waits. **Dropping it cancels the request.**
+pub struct Ticket {
+    status: watch::Receiver<Status>,
+    ended: oneshot::Receiver<Ended>,
+    _present: oneshot::Sender<Infallible>,
+}
+
+impl Ticket {
+    /// Closes when the request has ended.
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
+    pub async fn ended(self) -> Ended {
+        // Without an answer, the core is stopping.
+        self.ended.await.unwrap_or(Ended::Cancelled)
+    }
+}
+
+enum Call {
+    Ask(Box<Question>, oneshot::Sender<Result<Ticket, NotAsked>>),
+    Unblock(u32),
+    Network(Link, network_link::Event),
+}
+
+/// Asks the task that has the requests. Clones ask the same one.
+#[derive(Clone)]
+pub struct Requests(mpsc::Sender<Call>);
+
+impl Requests {
+    /// The second value does the work and has to be run along. It only ends if the clock fails.
+    pub fn new<D: Disk + Send + Sync>(
+        store: Arc<Store<D>>,
+        settings: Settings,
+    ) -> (Self, impl std::future::Future<Output = io::Error> + Send) {
+        let (calls, waiting) = mpsc::channel(QUEUE);
+        let worker = Worker {
+            store,
+            lifetime: settings.lifetime,
+            state: RequestsState::new(settings),
+            link: None,
+            leaving: JoinSet::new(),
+        };
+        (Self(calls), worker.run(waiting))
+    }
+
+    /// Returns as soon as the request is made, or refused by a limit.
+    pub async fn ask(&self, question: Question) -> Result<Ticket, NotAsked> {
+        let (reply, answer) = oneshot::channel();
+        let call = Call::Ask(Box::new(question), reply);
+        self.0.send(call).await.map_err(|_| NotAsked::Stopping)?;
+        answer.await.map_err(|_| NotAsked::Stopping)?
+    }
+
+    /// Ends a user's block, and cancels the user's requests (6.7). For root only.
+    pub async fn unblock(&self, uid: u32) {
+        let _ = self.0.send(Call::Unblock(uid)).await;
+    }
+}
+
+impl Phones for Requests {
+    async fn handle(&self, link: &Link, event: network_link::Event) {
+        let _ = self.0.send(Call::Network(link.clone(), event)).await;
+    }
+}
+
+/// What is kept for a request while it waits.
+struct Waiting {
+    prepared: Prepared,
+    process: RequesterProcess,
+    is_unchanged: Box<dyn Fn() -> bool + Send>,
+    status: watch::Sender<Status>,
+    ended: oneshot::Sender<Ended>,
+}
+
+struct Worker<D: Disk> {
+    store: Arc<Store<D>>,
+    lifetime: Duration,
+    state: RequestsState<Waiting>,
+    /// The present network process, if there is one.
+    link: Option<Link>,
+    /// One for each request: ends when its requester has gone.
+    leaving: JoinSet<RequestNumber>,
+}
+
+/// What an answer comes to.
+struct Verdict {
+    request: RequestNumber,
+    outcome: Outcome,
+    blocks: bool,
+    approval: Option<Approval>,
+}
+
+impl<D: Disk + Send + Sync> Worker<D> {
+    async fn run(mut self, mut calls: mpsc::Receiver<Call>) -> io::Error {
+        loop {
+            let deadline = self.state.next_deadline(BootTime::now());
+            let due = async {
+                match deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                Some(call) = calls.recv() => match call {
+                    Call::Ask(question, reply) => {
+                        // If nobody takes it any more, that cancels the request.
+                        let _ = reply.send(self.ask(*question).await);
+                    }
+                    Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
+                    Call::Network(link, event) => self.hear(link, event).await,
+                },
+                Some(Ok(request)) = self.leaving.join_next() => {
+                    self.step(Event::Ended(request, Outcome::Cancelled, None)).await;
+                }
+                due = due => match due {
+                    Ok(()) => self.step(Event::Time).await,
+                    Err(error) => return error,
+                },
+            }
+        }
+    }
+
+    async fn ask(&mut self, question: Question) -> Result<Ticket, NotAsked> {
+        let Question {
+            requester,
+            action,
+            process,
+            is_unchanged,
+        } = question;
+        let uid = requester.uid;
+        self.state.may_ask(uid, BootTime::now())?;
+        let devices = self.store.devices()?;
+        let host_key = self.store.host_key();
+        let prepared = Prepared::new(requester, action, self.lifetime, host_key, &devices)?;
+        let watched = process.try_clone()?;
+        let (tell_status, status) = watch::channel(Status::Asking);
+        let (tell_end, ended) = oneshot::channel();
+        let (present, absent) = oneshot::channel::<Infallible>();
+        let asked = Event::Asked {
+            uid,
+            devices: prepared.copies.keys().copied().collect(),
+            prepared: Waiting {
+                prepared,
+                process,
+                is_unchanged,
+                status: tell_status,
+                ended: tell_end,
+            },
+        };
+        self.step(asked).await;
+        let request = self.state.newest();
+        self.leaving.spawn(async move {
+            tokio::select! {
+                () = watched.ended() => {}
+                _ = absent => {}
+            }
+            request
+        });
+        info!("Asked the phones: {request} of user {uid}");
+        Ok(Ticket {
+            status,
+            ended,
+            _present: present,
+        })
+    }
+
+    async fn step(&mut self, event: Event<Waiting>) {
+        self.step_with(event, None).await;
+    }
+
+    /// `approval` is for the request that the event ends.
+    async fn step_with(&mut self, event: Event<Waiting>, mut approval: Option<Approval>) {
+        let mut effects = VecDeque::from(self.state.step(event, BootTime::now()));
+        while let Some(effect) = effects.pop_front() {
+            if let Some(event) = self.perform(effect, &mut approval).await {
+                effects.extend(self.state.step(event, BootTime::now()));
+            }
+        }
+    }
+
+    /// Without a network process nothing here has an effect, except that wakes fail. The next one is
+    /// told everything anew.
+    async fn perform(
+        &mut self,
+        effect: Effect<Waiting>,
+        approval: &mut Option<Approval>,
+    ) -> Option<Event<Waiting>> {
+        match effect {
+            Effect::Listen => {
+                let link = self.link.as_ref()?;
+                match self.admission() {
+                    Ok(admission) => link.listen(admission).await.ok()?,
+                    Err(error) => error!("Cannot tell which phones may connect: {error}"),
+                }
+            }
+            Effect::Disconnect => self.link.as_ref()?.disconnect().await.ok()?,
+            Effect::Close(connection) => {
+                warn!("A phone sent too many answers that do not hold");
+                self.link.as_ref()?.close_phone(connection).await.ok()?;
+            }
+            Effect::SendPending {
+                connection,
+                device,
+                request,
+                remaining,
+                remind,
+            } => {
+                let prepared = &self.state.prepared(request)?.prepared;
+                let message = prepared.pending_for(&device, remaining, remind)?;
+                self.link.as_ref()?.send(connection, message).await.ok()?;
+            }
+            Effect::SendAllPendingSent(connection) => {
+                let message = payload(Body::AllPendingSent(AllPendingSent {}))?;
+                self.link.as_ref()?.send(connection, message).await.ok()?;
+            }
+            Effect::Status(request, status) => {
+                self.state.prepared(request)?.status.send_replace(status);
+            }
+            Effect::Wake {
+                wake,
+                device,
+                ttl,
+                urgency,
+            } => {
+                let (push_id, firebase_id) = match self.address_of(&device) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        warn!("Cannot wake a phone: {error}");
+                        return Some(Event::WakeResult(wake, WakeOutcome::Failed));
+                    }
+                };
+                let ttl = u32::try_from(ttl.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+                let sent = match &self.link {
+                    Some(link) => {
+                        link.wake(wake, push_id, firebase_id, ttl.max(1), urgency)
+                            .await
+                    }
+                    None => Err(network_link::NoNetwork),
+                };
+                if sent.is_err() {
+                    return Some(Event::WakeResult(wake, WakeOutcome::Failed));
+                }
+            }
+            Effect::Ended {
+                request,
+                prepared: waiting,
+                outcome,
+                by,
+                told,
+            } => {
+                let name = by.and_then(|by| Some(self.store.device(&by).ok()?.name().to_owned()));
+                let name = name.unwrap_or_default();
+                info!("{request} ended: {} {name:?}", outcome.as_str_name());
+                // The requester first. Nobody need be waiting any more.
+                let _ = waiting.ended.send(match (outcome, approval.take()) {
+                    (Outcome::Approved, Some(approval)) => Ended::Approved(approval),
+                    (Outcome::Denied, _) => Ended::Denied,
+                    (Outcome::Expired, _) => Ended::Expired,
+                    (Outcome::Refused, _) => Ended::Refused,
+                    (Outcome::Cancelled | Outcome::Approved | Outcome::Unspecified, _) => {
+                        Ended::Cancelled
+                    }
+                });
+                for (connection, device) in told {
+                    let hash = &waiting.prepared.copies.get(&device)?.hash;
+                    let settled = payload(Body::Settled(Settled {
+                        request_hash: hash.as_bytes().to_vec(),
+                        outcome: outcome.into(),
+                        answered_by: name.clone(),
+                    }))?;
+                    self.link.as_ref()?.send(connection, settled).await.ok()?;
+                }
+            }
+        }
+        None
+    }
+
+    /// Every phone that is paired now.
+    fn admission(&self) -> Result<Admission, StoreError> {
+        let mut phones: Vec<_> = self
+            .store
+            .devices()?
+            .into_iter()
+            .filter_map(|(_, device)| match device {
+                Device::Phone { phone, .. } => Some(AdmittedPhone {
+                    pin: PhonePin(phone.transport_key.pin()),
+                    relay_token: RelayToken::new(phone.relay_token),
+                }),
+                Device::Emergency { .. } => None,
+            })
+            .collect();
+        if phones.len() > MAX_PHONES {
+            warn!("Only {MAX_PHONES} of {} phones can connect", phones.len());
+            phones.truncate(MAX_PHONES);
+        }
+        Ok(Admission::new(phones, None).expect("there are no more than are allowed"))
+    }
+
+    fn address_of(&self, device: &DeviceId) -> Result<(PushId, FirebaseId), StoreError> {
+        let Device::Phone { phone, .. } = self.store.device(device)? else {
+            return Err(StoreError::NotFound("phone"));
+        };
+        let firebase_id = FirebaseId::try_from(phone.firebase_id)
+            .map_err(|_| StoreError::Damaged("a phone's Firebase ID"))?;
+        Ok((PushId::new(phone.push_id), firebase_id))
+    }
+
+    fn device_with(&self, pin: PhonePin) -> Result<Option<DeviceId>, StoreError> {
+        let devices = self.store.devices()?.into_iter();
+        Ok(devices
+            .filter(|(_, device)| has_pin(device, pin))
+            .map(|(id, _)| id)
+            .next())
+    }
+
+    async fn hear(&mut self, link: Link, event: network_link::Event) {
+        use network_link::Event as Heard;
+        match event {
+            Heard::LinkUp => {
+                self.link = Some(link);
+                self.step(Event::LinkUp).await;
+            }
+            Heard::LinkDown => {
+                self.link = None;
+                self.step(Event::LinkDown).await;
+            }
+            Heard::PhoneConnected(phone) => match self.device_with(phone.pin) {
+                Ok(Some(device)) => self.step(Event::Connected(phone.id, device)).await,
+                Ok(None) => self.close(phone, "its key is not paired").await,
+                Err(error) => self.close(phone, &error.to_string()).await,
+            },
+            Heard::PhoneGone(phone) => self.step(Event::Gone(phone.id)).await,
+            Heard::PhoneMessage(phone, message) => {
+                // The core may have closed it while this was on its way.
+                if let Some(device) = self.state.device_of(phone.id) {
+                    self.take(phone, device, &message).await;
+                }
+            }
+            Heard::WakeResult(wake, WakeOutcome::DayUsedUp) => {
+                let until = BootTime::now() + until_midnight(unix_time());
+                warn!("The relay sends no more push messages until 00:00 UTC");
+                self.step(Event::WakesUsedUp(wake, until)).await;
+            }
+            Heard::WakeResult(wake, outcome) => self.wake_ended(wake, outcome).await,
+            Heard::WakeUnanswered(wake) => self.wake_ended(wake, WakeOutcome::Failed).await,
+        }
+    }
+
+    async fn wake_ended(&mut self, wake: WakeId, outcome: WakeOutcome) {
+        if outcome != WakeOutcome::Sent {
+            warn!("A phone was not woken: {outcome:?}");
+        }
+        self.step(Event::WakeResult(wake, outcome)).await;
+    }
+
+    async fn close(&mut self, phone: PhoneConnection, reason: &str) {
+        warn!("Closing a phone's connection: {reason}");
+        if let Some(link) = &self.link {
+            let _ = link.close_phone(phone.id).await;
+        }
+        self.step(Event::Gone(phone.id)).await;
+    }
+
+    async fn take(&mut self, phone: PhoneConnection, device: DeviceId, message: &Payload) {
+        let message = match load::<PhoneMessage>(message.as_bytes()) {
+            Ok(message) => message,
+            Err(error) => return self.close(phone, &error.to_string()).await,
+        };
+        match message.body {
+            Some(phone_message::Body::Answer(answer)) => self.answer(phone, device, answer).await,
+            Some(phone_message::Body::Received(received)) => {
+                let shown = received.shown();
+                let Received { request_hash, .. } = received;
+                // It may just have ended.
+                if let Some((request, _)) = self.find(&device, &request_hash) {
+                    self.step(Event::Received(phone.id, request, shown)).await;
+                }
+            }
+            Some(phone_message::Body::PhoneHello(hello)) => {
+                let id = FirebaseId::try_from(hello.firebase_id);
+                let noted = match &id {
+                    Ok(id) => self.store.set_firebase_id(&device, id.as_str()),
+                    Err(_) => Err(StoreError::UnsuitableKey("Firebase ID")),
+                };
+                if let Err(error) = noted {
+                    warn!("A phone's new Firebase ID is not noted: {error}");
+                }
+            }
+            Some(phone_message::Body::PairRequest(_)) | None => {
+                self.close(phone, "it is paired already").await;
+            }
+        }
+    }
+
+    /// The request that waits for this device and has this hash, which covers the device too.
+    fn find(&self, device: &DeviceId, hash: &[u8]) -> Option<(RequestNumber, &Waiting)> {
+        let hash = RequestHash::from_bytes(hash.try_into().ok()?);
+        self.state.waiting(BootTime::now()).find(|(_, waiting)| {
+            let copy = waiting.prepared.copies.get(device);
+            copy.is_some_and(|copy| copy.hash == hash)
+        })
+    }
+
+    async fn answer(&mut self, phone: PhoneConnection, device: DeviceId, answer: Answer) {
+        let verdict = match self.judge(phone, &device, &answer) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                warn!("An answer does not count: {error}");
+                let request = self.find(&device, &answer.request_hash);
+                let event = match (error, request) {
+                    (StoreError::OutdatedKey, Some((request, _))) => {
+                        Event::OutdatedKey(phone.id, request)
+                    }
+                    _ => Event::AnswerRefused(phone.id),
+                };
+                return self.step(event).await;
+            }
+        };
+        let event = if verdict.blocks {
+            Event::DeniedAndBlocked(verdict.request, device)
+        } else {
+            Event::Ended(verdict.request, verdict.outcome, Some(device))
+        };
+        self.step_with(event, verdict.approval).await;
+    }
+
+    /// The checks of 6.5, in that order. The first that fails refuses the answer, and leaves the
+    /// request waiting. The caller settles the request right after this, before anything else.
+    fn judge(
+        &self,
+        phone: PhoneConnection,
+        device: &DeviceId,
+        answer: &Answer,
+    ) -> Result<Verdict, StoreError> {
+        let refused = || StoreError::Refused;
+        // 1. The device is paired now, and it is the one that is connected.
+        if !has_pin(&self.store.device(device)?, phone.pin) {
+            return Err(refused());
+        }
+        // 2. It was asked this, and still is.
+        let found = self.find(device, &answer.request_hash);
+        let (request, waiting) = found.ok_or_else(refused)?;
+        let copy = waiting.prepared.copies.get(device).ok_or_else(refused)?;
+        let verdict = |outcome, blocks, approval| Verdict {
+            request,
+            outcome,
+            blocks,
+            approval,
+        };
+        let sealed = match answer.answer.as_ref().ok_or_else(refused)? {
+            answer::Answer::Deny(deny) => return Ok(verdict(Outcome::Denied, deny.block, None)),
+            answer::Answer::SealedApproval(sealed) => sealed,
+        };
+        // 3. It opens with this request's key, and is of the kind that was asked for.
+        let prepared = &waiting.prepared;
+        let returned = prepared
+            .answer_key
+            .open(&copy.hash, prepared.kind, sealed)?;
+        // 4. It is what only this device could have opened.
+        let approval = match (returned, &copy.opens) {
+            (Returned::Nonce(nonce), Opens::Challenge(challenge)) if challenge.nonce.is(&nonce) => {
+                Approval::Decision
+            }
+            (Returned::InnerBlob(blob), Opens::SealedMaster(_)) => {
+                Approval::Release(self.store.open_inner_blob(device, &blob)?)
+            }
+            _ => return Err(refused()),
+        };
+        // The second check of 6.6. The approval is dropped, and so wiped, unless it holds.
+        Ok(if !waiting.process.is_running() {
+            verdict(Outcome::Cancelled, false, None)
+        } else if !(waiting.is_unchanged)() {
+            verdict(Outcome::Refused, false, None)
+        } else {
+            verdict(Outcome::Approved, false, Some(approval))
+        })
+    }
+}
+
+fn has_pin(device: &Device, pin: PhonePin) -> bool {
+    matches!(device, Device::Phone { phone, .. } if phone.transport_key.pin() == pin.0)
+}

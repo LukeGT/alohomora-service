@@ -12,5 +12,6 @@
 
 - systemd keeps the socket open, so either process can restart without the other. The network process ends when the core does, and connects again.
 - `ALOHOMORA_RELAY` is the relay's host name. The core names it in its proof and tells the network process, which has no setting of its own.
+- `ALOHOMORA_REQUESTS_PER_MINUTE` and `ALOHOMORA_REQUEST_LIFETIME_SECONDS` are optional; `src/bin/alohomora_core.rs` describes them.
 - The local key must be sealed with the name `local_key` (`systemd-creds encrypt --name=local_key`), or it does not unseal.
 - `tests/protocol_v2_processes.rs` checks both sandboxes with `systemd-analyze security --offline`.

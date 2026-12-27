@@ -5,8 +5,7 @@ use std::time::Duration;
 use super::values::{
     Admission, AdmittedPhone, CallId, ConnectionId, FirebaseId, Payload, PhonePin, PushId,
     RelayName, RelayToken, SignatureBytes, TranscriptHash, Urgency, WakeId, WakeOutcome,
-    HOST_PUBLIC_KEY_BYTES, MAX_FIREBASE_ID_BYTES, MAX_HOST_NAME_BYTES, MAX_PAYLOAD_BYTES,
-    MAX_PHONES,
+    FIREBASE_ID_BYTES, HOST_PUBLIC_KEY_BYTES, MAX_HOST_NAME_BYTES, MAX_PAYLOAD_BYTES, MAX_PHONES,
 };
 
 /// What the network process may say. The first two are the only ones that give it anything back.
@@ -159,6 +158,7 @@ impl Message for FromNetwork {
                     2 => WakeOutcome::Unregistered,
                     3 => WakeOutcome::RateLimited,
                     4 => WakeOutcome::Failed,
+                    5 => WakeOutcome::DayUsedUp,
                     _ => return None,
                 },
             },
@@ -197,6 +197,7 @@ impl Message for FromNetwork {
                     WakeOutcome::Unregistered => 2,
                     WakeOutcome::RateLimited => 3,
                     WakeOutcome::Failed => 4,
+                    WakeOutcome::DayUsedUp => 5,
                 };
                 (
                     kind::WAKE_RESULT,
@@ -216,7 +217,7 @@ impl Message for ToNetwork {
             kind::DISCONNECT => 0,
             kind::SEND => NUMBER + MAX_PAYLOAD_BYTES,
             kind::CLOSE_PHONE => NUMBER,
-            kind::WAKE => NUMBER + 16 + 4 + 1 + MAX_FIREBASE_ID_BYTES,
+            kind::WAKE => NUMBER + 16 + 4 + 1 + FIREBASE_ID_BYTES,
             _ => return None,
         })
     }

@@ -35,6 +35,8 @@ pub mod label {
     pub const DEVICE_RECORD_KEY: &str = "alohomora device record key";
     pub const DEVICE_RECORD: &str = "alohomora device record";
     pub const RELAY_HOST: &str = "alohomora relay host";
+    pub const REQUEST: &str = "alohomora request";
+    pub const APPROVAL: &str = "alohomora approval";
     pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
 }
 
