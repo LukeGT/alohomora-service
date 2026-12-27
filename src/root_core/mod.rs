@@ -1,0 +1,29 @@
+//! The root core's keys and secret store.
+//!
+//! Everything here belongs to the process that holds the keys. It uses nothing from the rest of
+//! this crate, and knows nothing of D-Bus, systemd or the network. The running daemon does not use
+//! it yet.
+//!
+//! Section numbers refer to the Protocol v2 specification.
+//!
+//! | Module | What it holds |
+//! | --- | --- |
+//! | [`crypto`] | The few primitives, and every label, in one place |
+//! | [`ids`] | Identifiers of items, collections, devices and the host |
+//! | [`keys`] | Local key, master key, host key, and the ways to wrap the master key (5) |
+//! | [`process`] | Keeps the process's memory out of swap and core dumps |
+//! | [`disk`] | The store's directory, and atomic changes in it (8) |
+//! | [`store`] | One file per secret, collection and device, and rotation (5.5, 8) |
+
+mod crypto;
+pub mod disk;
+mod error;
+pub mod ids;
+pub mod keys;
+mod locked;
+pub mod process;
+pub mod store;
+#[cfg(test)]
+mod tests;
+
+pub use error::{Result, StoreError};
