@@ -195,6 +195,12 @@ fn phones() {
         let sealed = record(&format!("device-{name}"));
         let device = keys.open_device(&id, &sealed).unwrap();
         assert_eq!(*device.to_bytes(), plaintext(&format!("device-{name}")));
+        for_each_change(&sealed, |changed| {
+            assert!(keys.open_device(&id, changed).is_err());
+        });
+        assert!(keys
+            .open_device(&DeviceId::from_bytes([0; 32]), &sealed)
+            .is_err());
         let Device::Phone {
             phone,
             sealed_master,
