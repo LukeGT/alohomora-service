@@ -57,6 +57,7 @@ struct SimState {
     /// Which reads fail: how many succeed first, then how many fail, and of which file if not any.
     failing_reads: Option<FailingReads>,
     fail_syncs_of: Option<String>,
+    fail_removal_of: Option<String>,
     cannot_exchange: bool,
     /// Contents that turn up in a file whenever it is read.
     replacement: Option<(String, Vec<u8>)>,
@@ -72,6 +73,7 @@ impl Default for SimState {
             fault: None,
             failing_reads: None,
             fail_syncs_of: None,
+            fail_removal_of: None,
             cannot_exchange: false,
             replacement: None,
             written: vec![],
@@ -316,6 +318,11 @@ impl SimDisk {
         self.state().fail_syncs_of = directory.map(str::to_owned);
     }
 
+    /// This file cannot be removed, until this is called with `None`.
+    pub fn fail_removal_of(&self, path: Option<&str>) {
+        self.state().fail_removal_of = path.map(str::to_owned);
+    }
+
     pub fn forbid_exchange(&self) {
         self.state().cannot_exchange = true;
     }
@@ -500,6 +507,9 @@ impl Disk for SimDisk {
         let inode = *state.names(directory)?.get(name).ok_or_else(missing)?;
         if matches!(state.inodes[inode], Inode::Directory { .. }) {
             return Err(io::ErrorKind::IsADirectory.into());
+        }
+        if state.fail_removal_of.as_deref() == Some(&format!("{directory}/{name}")) {
+            return Err(io::Error::other("simulated error"));
         }
         state.change_names(directory, Step::Rename, |names| {
             names.remove(name);

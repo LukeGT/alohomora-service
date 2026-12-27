@@ -103,6 +103,12 @@ fn an_item_that_could_not_be_read_once_comes_back() {
     let result = store.read_secret(&master, &id);
     assert!(matches!(result, Err(StoreError::File { path: of, .. }) if of == path));
 
+    // Not even a look at the store's directory may stop it from opening.
+    let disk = sample.disk.copy();
+    disk.fail_reads(Some("."), 0, 1);
+    open(&disk).unwrap();
+    assert!(disk.reads_have_failed());
+
     // The same if the names could not be read.
     let disk = sample.disk.copy();
     disk.fail_reads(Some("store/items"), 0, 100);
@@ -259,6 +265,32 @@ fn a_replaced_device_approves_nothing_while_its_file_is_still_there() {
     sample.store.revoke_device(&OTHER_PHONE.id()).unwrap();
     assert!(!disk.files().contains(&device_path(&PHONE.id())));
     assert_eq!(sample.store.devices().unwrap().len(), 1);
+}
+
+/// The disk works again, except that this one file cannot be deleted.
+#[test]
+fn the_new_device_stays_until_the_old_one_is_gone() {
+    let (sample, old) = unfinished_replacement();
+    let path = device_path(&PHONE.id());
+    sample.disk.repair();
+    sample.disk.fail_removal_of(Some(&path));
+    let files = sample.disk.all_contents();
+    let result = sample.store.revoke_device(&OTHER_PHONE.id());
+    assert!(matches!(result, Err(StoreError::File { path: of, .. }) if of == path));
+    assert_eq!(sample.disk.all_contents(), files);
+    assert_only_the_new_one_approves(&sample.store, &old);
+}
+
+/// Paired again before anything else, the replaced device is a new one, and stays.
+#[test]
+fn a_replaced_device_can_be_added_again_at_once() {
+    let (sample, _) = unfinished_replacement();
+    sample.disk.repair();
+    let master = OTHER_PHONE.unlock(&sample.store).unwrap();
+    let store = &sample.store;
+    store.add_device(&master, PHONE.new_device(), None).unwrap();
+    assert!(PHONE.unlock(store).is_ok());
+    assert!(PHONE.unlock(&open(&sample.disk).unwrap()).is_ok());
 }
 
 /// A rotation carries over neither the replaced device nor the note about it, also if it is the

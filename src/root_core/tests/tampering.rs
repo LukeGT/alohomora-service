@@ -363,6 +363,17 @@ fn without_both_check_values_no_secret_is_released() {
     assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
     assert_eq!(disk.all_contents(), files);
 
+    // One copy is enough to tell, also if nothing else is left.
+    let disk = SimDisk::default();
+    let store = create(&disk).unwrap();
+    let id = store.enrol_first_device(PHONE.new_device()).unwrap();
+    disk.take(MASTER_CHECK);
+    disk.take(&device_path(&id));
+    assert!(matches!(
+        store.enrol_first_device(PHONE.new_device()),
+        Err(StoreError::AlreadyInitialised)
+    ));
+
     // The same if every device is gone.
     let disk = sample.disk.copy();
     for id in [PHONE.id(), sample.emergency] {
@@ -641,6 +652,31 @@ fn a_file_that_changes_behind_the_store_is_refused() {
         *store.read_secret(&master, &id).unwrap(),
         b"secret value one"
     );
+}
+
+/// Its label is under L, which stays, and its secret under the old M. Only reading it tells.
+#[test]
+fn an_item_from_before_a_rotation_shows_its_label_only() {
+    let mut sample = Sample::new();
+    let [id, ..] = sample.items;
+    let old = sample.disk.contents(&item_path(&id));
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let passphrases = keep(sample.emergency, PASSPHRASE);
+    sample.store.rotate(&master, &passphrases).unwrap();
+    sample.disk.put(&item_path(&id), old);
+
+    let mut store = open(&sample.disk).unwrap();
+    assert_eq!(store.problems().unwrap(), []);
+    assert_eq!(store.items().unwrap().len(), 3);
+    let master = PHONE.unlock(&store).unwrap();
+    assert!(matches!(
+        store.read_secret(&master, &id),
+        Err(StoreError::Damaged(_))
+    ));
+    assert!(matches!(
+        store.rotate(&master, &passphrases),
+        Err(StoreError::RotationBlocked(all)) if all == [Problem::UnreadableSecret(id)]
+    ));
 }
 
 /// Two collections with one alias, each correctly encrypted, as after restoring one file.

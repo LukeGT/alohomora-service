@@ -199,8 +199,13 @@ impl<D: Disk> Store<D> {
         }
         // Reading the names, and then each file, is what the first use does.
         let store = Self::with_items(disk, keys, Unread::Folder);
-        for problem in store.problems()? {
-            log::error!("The store is damaged: {problem}");
+        match store.problems() {
+            Ok(problems) => {
+                for problem in problems {
+                    log::error!("The store is damaged: {problem}");
+                }
+            }
+            Err(error) => log::error!("Could not look for damage: {error}"),
         }
         Ok(store)
     }
