@@ -6,7 +6,9 @@ use std::fmt;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 /// DER SubjectPublicKeyInfo of an uncompressed P-256 point always has this length.
 pub const HOST_PUBLIC_KEY_BYTES: usize = 91;
-/// The most phones that a host can admit at once.
+/// The most phones that a host can admit, and the most that can be connected, at once. The network
+/// process refuses the next phone, and the core ends the connection to a network process that does
+/// not.
 pub const MAX_PHONES: usize = 32;
 pub(super) const MAX_FIREBASE_ID_BYTES: usize = 256;
 pub(super) const MAX_HOST_NAME_BYTES: usize = 253;

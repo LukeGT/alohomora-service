@@ -8,6 +8,7 @@
 | `alohomora-core.socket` | The socket between the two. **`SocketUser=` decides who the core talks to** |
 | `alohomora-network.service` | The network process: its own user, no privileges, no access to the store |
 | `alohomora.sysusers` | Creates that user |
+| `test-units.sh` | Installs all of this with a dummy store and tests it. **Only for a throwaway virtual machine** named `alohomora-throwaway` |
 
 - systemd keeps the socket open, so either process can restart without the other. The network process ends when the core does, and connects again.
 - `ALOHOMORA_RELAY` is the relay's host name. The core names it in its proof and tells the network process, which has no setting of its own.

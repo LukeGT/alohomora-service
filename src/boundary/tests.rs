@@ -62,12 +62,14 @@ fn to_network() -> Vec<ToNetwork> {
         Admission::new(vec![phone.clone()], None),
         Admission::new(vec![phone; MAX_PHONES], Some(token)),
     ];
-    let wakes = [Urgency::High, Urgency::Normal].map(|urgency| ToNetwork::Wake {
-        wake: WakeId(1),
-        push_id: PushId::new([4; 16]),
-        ttl_seconds: 3600,
-        urgency,
-        firebase_id: "f".repeat(256).try_into().unwrap(),
+    let wakes = [Urgency::High, Urgency::Normal].map(|urgency| {
+        ToNetwork::Command(Command::Wake {
+            wake: WakeId(1),
+            push_id: PushId::new([4; 16]),
+            ttl_seconds: 3600,
+            urgency,
+            firebase_id: "f".repeat(256).try_into().unwrap(),
+        })
     });
     [
         ToNetwork::Welcome {
@@ -78,17 +80,17 @@ fn to_network() -> Vec<ToNetwork> {
             call: CallId(1),
             signature: [6; 64],
         },
-        ToNetwork::Disconnect,
-        ToNetwork::Send {
+        ToNetwork::Command(Command::Disconnect),
+        ToNetwork::Command(Command::Send {
             connection: ConnectionId(1),
             message: payload(MAX_PAYLOAD_BYTES),
-        },
-        ToNetwork::ClosePhone {
+        }),
+        ToNetwork::Command(Command::ClosePhone {
             connection: ConnectionId(1),
-        },
+        }),
     ]
     .into_iter()
-    .chain(admissions.map(|admission| ToNetwork::Listen(admission.unwrap())))
+    .chain(admissions.map(|admission| ToNetwork::Command(Command::Listen(admission.unwrap()))))
     .chain(wakes)
     .collect()
 }

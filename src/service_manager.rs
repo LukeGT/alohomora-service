@@ -17,9 +17,12 @@ const FIRST_FD: i32 = 3;
 
 /// The listening socket of the socket unit. Call it only once, before anything opens a file.
 pub fn listener() -> io::Result<UnixListener> {
-    let is =
-        |name: &str, wanted: u32| env::var(name).is_ok_and(|value| value == wanted.to_string());
-    if !is("LISTEN_PID", std::process::id()) || !is("LISTEN_FDS", 1) {
+    let variable = |name| env::var(name).ok();
+    if !passes_one_socket(
+        variable("LISTEN_PID").as_deref(),
+        variable("LISTEN_FDS").as_deref(),
+        std::process::id(),
+    ) {
         return Err(io::Error::other(
             "started without the one socket of its socket unit",
         ));
@@ -31,6 +34,12 @@ pub fn listener() -> io::Result<UnixListener> {
     // Fails if it is not a Unix socket.
     listener.local_addr()?;
     Ok(listener)
+}
+
+/// Whether systemd passed exactly one descriptor, and to this process: the variables also reach the
+/// children of the process that they are meant for.
+fn passes_one_socket(listen_pid: Option<&str>, listen_fds: Option<&str>, own_pid: u32) -> bool {
+    listen_pid == Some(&own_pid.to_string()) && listen_fds == Some("1")
 }
 
 /// Tells systemd something, if it asked to be told (`Type=notify`).
@@ -62,5 +71,26 @@ pub async fn ready_and_alive() -> io::Result<Infallible> {
     loop {
         notify("WATCHDOG=1")?;
         tokio::time::sleep(limit / 3).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_is_only_taken_if_it_was_passed_to_this_process() {
+        assert!(passes_one_socket(Some("7"), Some("1"), 7));
+        for (pid, fds) in [
+            (None, None),
+            (None, Some("1")),
+            (Some("7"), None),
+            (Some("8"), Some("1")),
+            (Some("7"), Some("0")),
+            (Some("7"), Some("2")),
+            (Some(""), Some("1")),
+        ] {
+            assert!(!passes_one_socket(pid, fds, 7), "{pid:?} {fds:?}");
+        }
     }
 }

@@ -8,19 +8,21 @@
 //! | `SignRelayProof` | The proof to the one configured relay |
 //! | `PhoneConnected`, `PhoneMessage`, `PhoneGone` | An event for [`Phones`], which has to check all of it (6.5) |
 //! | `WakeResult` | An event for [`Phones`]. It is only ever shown to the requester |
+//! | No `WakeResult` in time | The end of the connection, and [`Event::WakeUnanswered`] |
 //! | Anything else, or a frame that is not exact | The end of the connection |
 //! | More than it may | It waits ([`allowance`]) |
 //!
-//! The core never waits for it. A connection that ends, for whatever reason, is replaced by the next
-//! one, and nothing is carried over. Without one, [`Link::send`] fails at once.
+//! Nothing that a caller does here takes longer than [`SEND_TIMEOUT`], and only calls to [`Link`] wait
+//! at all. A connection that ends, for whatever reason, is replaced by the next one. Only the
+//! allowance is carried over. Without a connection, every call to [`Link`] fails at once.
 
-mod allowance;
-mod open_phones;
+pub(super) mod allowance;
+mod state;
 #[cfg(test)]
 mod tests;
 
 use std::{
-    future::Future,
+    future::{pending, Future},
     io,
     os::unix::fs::MetadataExt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -33,21 +35,25 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
         UnixListener, UnixStream,
     },
-    sync::mpsc,
+    sync::{mpsc, Notify},
     task::JoinHandle,
-    time::{sleep, sleep_until, Instant},
+    time::{sleep, sleep_until, timeout_at, Instant},
 };
 
-use self::{allowance::Allowance, open_phones::OpenPhonesState};
+use self::{allowance::Allowance, state::LinkState};
 use super::{keys::HostKey, StoreError};
 use crate::boundary::{
-    read_frame, write_frame, Admission, CallId, ConnectionId, FirebaseId, FrameError, FromNetwork,
-    Payload, PhonePin, PushId, RelayName, SignatureBytes, ToNetwork, Urgency, WakeId, WakeOutcome,
+    read_frame, write_frame, Admission, CallId, Command, ConnectionId, FirebaseId, FrameError,
+    FromNetwork, Payload, PhonePin, PushId, RelayName, SignatureBytes, ToNetwork, Urgency, WakeId,
+    WakeOutcome, IO_TIMEOUT,
 };
 
 /// How long the core waits before it accepts the next connection. A process that connects and fails
 /// in a loop costs it next to nothing.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How long the network process may take for a message, from the call that sends it: for the messages
+/// before it, for a place in the queue, and for reading it.
+pub const SEND_TIMEOUT: Duration = IO_TIMEOUT;
 /// How many messages may wait for the network process. Whoever sends more waits too.
 const QUEUE: usize = 32;
 
@@ -62,6 +68,10 @@ pub enum LinkError {
     UnknownConnection,
     #[error("it reported too many connections")]
     TooManyConnections,
+    #[error("it answered a wake that nobody waits for")]
+    UnknownWake,
+    #[error("it did not say in time what became of a wake")]
+    WakeUnanswered,
     #[error("it does not take what the core sends")]
     NotReading,
     #[error("it runs as user {0}, which is not the network process's")]
@@ -88,17 +98,16 @@ impl NetworkUser {
         let path = address
             .as_pathname()
             .ok_or_else(|| io::Error::other("the socket has no path"))?;
-        match std::fs::symlink_metadata(path)?.uid() {
+        Self::new(std::fs::symlink_metadata(path)?.uid())
+    }
+
+    pub(super) fn new(uid: u32) -> io::Result<Self> {
+        match uid {
             0 => Err(io::Error::other(
                 "the socket belongs to root, and not to the user of the network process",
             )),
             uid => Ok(Self(uid)),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_test(uid: u32) -> Self {
-        Self(uid)
     }
 }
 
@@ -119,6 +128,8 @@ pub enum Event {
     PhoneMessage(PhoneConnection, Payload),
     PhoneGone(PhoneConnection),
     WakeResult(WakeId, WakeOutcome),
+    /// Nobody will say what became of this wake. [`Event::LinkDown`] follows.
+    WakeUnanswered(WakeId),
     /// The network process is gone, and every connection of a phone with it.
     LinkDown,
 }
@@ -133,34 +144,56 @@ pub trait Phones: Send + Sync {
 /// Sends to one network process, for as long as it is connected.
 #[derive(Clone)]
 pub struct Link {
-    queue: mpsc::Sender<ToNetwork>,
-    open: Arc<Mutex<OpenPhonesState>>,
+    queue: mpsc::Sender<Queued>,
+    state: Arc<Mutex<LinkState>>,
+    /// Tells the reader that there is a new deadline.
+    woken: Arc<Notify>,
+}
+
+/// A message, and until when the network process has to have read it.
+struct Queued {
+    message: ToNetwork,
+    deadline: Instant,
 }
 
 impl Link {
-    fn open(&self) -> MutexGuard<'_, OpenPhonesState> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits while the queue is full, for at most as long as one frame may take.
+    /// Waits while the queue is full, but never beyond [`SEND_TIMEOUT`]. The connection ends then:
+    /// messages get their places in the order of their deadlines, so an earlier one has passed too.
     async fn queue(&self, message: ToNetwork) -> Result<(), NoNetwork> {
-        self.queue.send(message).await.map_err(|_| NoNetwork)
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        timeout_at(deadline, self.queue.send(Queued { message, deadline }))
+            .await
+            .map_err(|_| NoNetwork)?
+            .map_err(|_| NoNetwork)
+    }
+
+    async fn command(&self, command: Command) -> Result<(), NoNetwork> {
+        self.queue(ToNetwork::Command(command)).await
+    }
+
+    /// The phones that are connected now. This is the only list: do not keep another.
+    pub fn phones(&self) -> Vec<PhoneConnection> {
+        self.state().phones()
     }
 
     /// Be connected to the relay and let these phones in, instead of those named before.
     pub async fn listen(&self, admission: Admission) -> Result<(), NoNetwork> {
-        self.queue(ToNetwork::Listen(admission)).await
+        self.command(Command::Listen(admission)).await
     }
 
     /// Be reachable for nobody.
     pub async fn disconnect(&self) -> Result<(), NoNetwork> {
-        self.queue(ToNetwork::Disconnect).await
+        self.command(Command::Disconnect).await
     }
 
     /// Gives a phone a `HostMessage`. Without effect if its connection has ended, which
     /// [`Event::PhoneGone`] tells or has told.
     pub async fn send(&self, connection: ConnectionId, message: Payload) -> Result<(), NoNetwork> {
-        self.queue(ToNetwork::Send {
+        self.command(Command::Send {
             connection,
             message,
         })
@@ -170,14 +203,15 @@ impl Link {
     /// Ends a phone's connection. Nothing more arrives from it, not even [`Event::PhoneGone`],
     /// whether or not the network process obeys.
     pub async fn close_phone(&self, connection: ConnectionId) -> Result<(), NoNetwork> {
-        let was_open = matches!(self.open().end(connection), Ok(Some(_)));
+        let was_open = matches!(self.state().end(connection), Ok(Some(_)));
         if was_open {
-            self.queue(ToNetwork::ClosePhone { connection }).await?;
+            self.command(Command::ClosePhone { connection }).await?;
         }
         Ok(())
     }
 
-    /// Sends one push message. [`Event::WakeResult`] says what became of it, or nothing does.
+    /// Sends one push message. Unless this fails, exactly one [`Event::WakeResult`] or
+    /// [`Event::WakeUnanswered`] follows, with this number. Never use a number twice.
     pub async fn wake(
         &self,
         wake: WakeId,
@@ -186,14 +220,19 @@ impl Link {
         ttl_seconds: u32,
         urgency: Urgency,
     ) -> Result<(), NoNetwork> {
-        self.queue(ToNetwork::Wake {
-            wake,
-            push_id,
-            ttl_seconds,
-            urgency,
-            firebase_id,
-        })
-        .await
+        self.state().wake(wake, Instant::now())?;
+        self.woken.notify_one();
+        // If this fails, the connection is ending, and the event says so.
+        let _ = self
+            .command(Command::Wake {
+                wake,
+                push_id,
+                ttl_seconds,
+                urgency,
+                firebase_id,
+            })
+            .await;
+        Ok(())
     }
 }
 
@@ -206,10 +245,13 @@ pub async fn serve<K: AsRef<HostKey>>(
     relay: &RelayName,
     phones: &impl Phones,
 ) -> std::convert::Infallible {
+    // Kept from one connection to the next, or connecting again would refill it.
+    let mut allowance = Allowance::full(Instant::now());
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let end = serve_one(stream, user, keys.as_ref(), relay, phones).await;
+                let end =
+                    serve_one(stream, user, keys.as_ref(), relay, phones, &mut allowance).await;
                 warn!("The connection to the network process ended: {end}");
             }
             Err(error) => warn!("Cannot accept the network process: {error}"),
@@ -225,6 +267,7 @@ pub(super) async fn serve_one(
     key: &HostKey,
     relay: &RelayName,
     phones: &impl Phones,
+    allowance: &mut Allowance,
 ) -> LinkError {
     match begin(stream, user, key, relay).await {
         Err(error) => error,
@@ -233,13 +276,18 @@ pub(super) async fn serve_one(
             let (queue, waiting) = mpsc::channel(QUEUE);
             let link = Link {
                 queue,
-                open: Arc::default(),
+                state: Arc::default(),
+                woken: Arc::default(),
             };
             let mut writer = tokio::spawn(write_all(writer, waiting));
             phones.handle(&link, Event::LinkUp).await;
-            let end = read_all(reader, &mut writer, &link, key, relay, phones).await;
+            let end = read_all(reader, &mut writer, &link, key, relay, phones, allowance).await;
             // Ends the writer, and with it whatever still waits to send.
             writer.abort();
+            let unanswered = link.state().close();
+            for wake in unanswered {
+                phones.handle(&link, Event::WakeUnanswered(wake)).await;
+            }
             phones.handle(&link, Event::LinkDown).await;
             end
         }
@@ -270,10 +318,28 @@ async fn begin(
 }
 
 /// Ends when the network process does not take a message in time.
-async fn write_all(mut writer: OwnedWriteHalf, mut waiting: mpsc::Receiver<ToNetwork>) {
-    while let Some(message) = waiting.recv().await {
-        if write_frame(&mut writer, &message).await.is_err() {
+async fn write_all(mut writer: OwnedWriteHalf, mut waiting: mpsc::Receiver<Queued>) {
+    while let Some(Queued { message, deadline }) = waiting.recv().await {
+        let written = timeout_at(deadline, write_frame(&mut writer, &message)).await;
+        if !matches!(written, Ok(Ok(()))) {
             return;
+        }
+    }
+}
+
+/// Ends when the answer to a wake is overdue.
+async fn overdue(link: &Link) {
+    loop {
+        let deadline = link.state().first_deadline();
+        let passed = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            () = passed => return,
+            () = link.woken.notified() => {}
         }
     }
 }
@@ -285,13 +351,14 @@ async fn read_all(
     key: &HostKey,
     relay: &RelayName,
     phones: &impl Phones,
+    allowance: &mut Allowance,
 ) -> LinkError {
-    let mut allowance = Allowance::full(Instant::now());
     loop {
         // Only reading may be interrupted, never what follows from it.
         let read = tokio::select! {
             read = read_frame::<FromNetwork>(&mut reader) => read,
             _ = &mut *writer => return LinkError::NotReading,
+            () = overdue(link) => return LinkError::WakeUnanswered,
         };
         let (message, bytes) = match read {
             Ok(read) => read,
@@ -303,7 +370,7 @@ async fn read_all(
         );
         let (left, usable_at) =
             allowance.take(allowance::cost(bytes, asks_for_signature), Instant::now());
-        allowance = left;
+        *allowance = left;
         sleep_until(usable_at).await;
 
         if let Err(error) = act_on(message, link, key, relay, phones).await {
@@ -330,21 +397,24 @@ async fn act_on(
             connection: id,
             pin,
         } => {
-            link.open().connect(id, pin)?;
+            link.state().connect(id, pin)?;
             Some(Event::PhoneConnected(PhoneConnection { id, pin }))
         }
         FromNetwork::PhoneMessage {
             connection: id,
             message,
         } => link
-            .open()
+            .state()
             .find(id)?
             .map(|pin| Event::PhoneMessage(PhoneConnection { id, pin }, message)),
         FromNetwork::PhoneGone { connection: id } => link
-            .open()
+            .state()
             .end(id)?
             .map(|pin| Event::PhoneGone(PhoneConnection { id, pin })),
-        FromNetwork::WakeResult { wake, outcome } => Some(Event::WakeResult(wake, outcome)),
+        FromNetwork::WakeResult { wake, outcome } => {
+            link.state().wake_answered(wake)?;
+            Some(Event::WakeResult(wake, outcome))
+        }
     };
     // `None`: the core has closed that connection, and this was still on its way.
     if let Some(event) = event {

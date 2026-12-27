@@ -1,5 +1,7 @@
 //! The messages and their one encoding.
 
+use std::time::Duration;
+
 use super::values::{
     Admission, AdmittedPhone, CallId, ConnectionId, FirebaseId, Payload, PhonePin, PushId,
     RelayName, RelayToken, SignatureBytes, TranscriptHash, Urgency, WakeId, WakeOutcome,
@@ -53,7 +55,14 @@ pub enum ToNetwork {
         call: CallId,
         signature: SignatureBytes,
     },
-    /// Be connected to the relay, and let these phones in.
+    Command(Command),
+}
+
+/// What the core wants done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Be connected to the relay, and let only these phones in. Replaces the admission before it;
+    /// connections of phones that are not in it any more have to end.
     Listen(Admission),
     /// End every connection, and be reachable for nobody.
     Disconnect,
@@ -65,7 +74,8 @@ pub enum ToNetwork {
     ClosePhone {
         connection: ConnectionId,
     },
-    /// Send one push message.
+    /// Send one push message, and answer with a `WakeResult` in time ([`WAKE_TIMEOUT`]). The core
+    /// decides when to wake whom (9.3).
     Wake {
         wake: WakeId,
         push_id: PushId,
@@ -74,6 +84,9 @@ pub enum ToNetwork {
         firebase_id: FirebaseId,
     },
 }
+
+/// How long the network process may take to say what became of a wake, whatever the relay does.
+pub const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One direction's messages.
 pub trait Message: Sized {
@@ -219,6 +232,32 @@ impl Message for ToNetwork {
                 call: CallId(body.number()?),
                 signature: body.array()?,
             },
+            _ => Self::Command(Command::decode(kind, &mut body)?),
+        };
+        body.is_empty().then_some(message)
+    }
+
+    fn encode(&self) -> (u8, Vec<u8>) {
+        match self {
+            Self::Welcome {
+                host_public_key,
+                relay,
+            } => (
+                kind::WELCOME,
+                [&host_public_key[..], relay.as_str().as_bytes()].concat(),
+            ),
+            Self::Signature { call, signature } => (
+                kind::SIGNATURE,
+                [&call.0.to_be_bytes(), &signature[..]].concat(),
+            ),
+            Self::Command(command) => command.encode(),
+        }
+    }
+}
+
+impl Command {
+    fn decode(kind: u8, body: &mut Body) -> Option<Self> {
+        Some(match kind {
             kind::LISTEN => {
                 let pairing = match body.byte()? {
                     0 => None,
@@ -254,23 +293,11 @@ impl Message for ToNetwork {
                 firebase_id: body.text()?.try_into().ok()?,
             },
             _ => return None,
-        };
-        body.is_empty().then_some(message)
+        })
     }
 
     fn encode(&self) -> (u8, Vec<u8>) {
         match self {
-            Self::Welcome {
-                host_public_key,
-                relay,
-            } => (
-                kind::WELCOME,
-                [&host_public_key[..], relay.as_str().as_bytes()].concat(),
-            ),
-            Self::Signature { call, signature } => (
-                kind::SIGNATURE,
-                [&call.0.to_be_bytes(), &signature[..]].concat(),
-            ),
             Self::Listen(admission) => {
                 let pairing = match admission.pairing() {
                     None => vec![0],

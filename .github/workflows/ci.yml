@@ -61,7 +61,7 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --check
       - name: shellcheck
-        run: shellcheck pam/*.sh pam/sudo-alohomora-auth
+        run: shellcheck pam/*.sh pam/sudo-alohomora-auth systemd/protocol-v2/*.sh
 
   # Single stable name for the branch ruleset to require.
   check:

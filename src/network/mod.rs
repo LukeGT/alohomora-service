@@ -18,10 +18,9 @@ use std::{convert::Infallible, future::Future, io, path::Path};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
 
 use crate::boundary::{
-    read_frame, Admission, ConnectionId, FirebaseId, FrameError, Payload, PushId, RelayName,
-    ToNetwork, Urgency, WakeId, WakeOutcome, HOST_PUBLIC_KEY_BYTES,
+    read_frame, Command, FrameError, RelayName, ToNetwork, WakeOutcome, HOST_PUBLIC_KEY_BYTES,
 };
-pub use core::{Core, CoreGone};
+pub use core::{Core, CoreGone, NotConnected};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -45,32 +44,11 @@ pub struct Host {
     pub relay: RelayName,
 }
 
-/// What the core wants done.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-    /// Be connected to the relay, and let only these phones in. Replaces the admission before it;
-    /// connections of phones that are not in it any more have to end.
-    Listen(Admission),
-    /// End every connection.
-    Disconnect,
-    Send {
-        connection: ConnectionId,
-        message: Payload,
-    },
-    ClosePhone(ConnectionId),
-    Wake {
-        wake: WakeId,
-        push_id: PushId,
-        firebase_id: FirebaseId,
-        ttl_seconds: u32,
-        urgency: Urgency,
-    },
-}
-
 /// The way to the phones: the relay, TLS and the frames of 6.13.
 pub trait Transport: Send + 'static {
     /// Does what `commands` say and reports to `core`, for as long as the core is there. It runs as a
-    /// task of its own, which is stopped when the core goes away.
+    /// task of its own, which is stopped when the core goes away. Every wake needs an answer
+    /// within [`crate::boundary::WAKE_TIMEOUT`], or the core ends the connection.
     fn run(
         self,
         host: Host,
@@ -133,30 +111,11 @@ pub async fn run(
                     core.answered(call, signature);
                     continue;
                 }
-                ToNetwork::Listen(admission) => Command::Listen(admission),
-                ToNetwork::Disconnect => Command::Disconnect,
-                ToNetwork::Send {
-                    connection,
-                    message,
-                } => Command::Send {
-                    connection,
-                    message,
-                },
-                ToNetwork::ClosePhone { connection } => Command::ClosePhone(connection),
-                ToNetwork::Wake {
-                    wake,
-                    push_id,
-                    ttl_seconds,
-                    urgency,
-                    firebase_id,
-                } => Command::Wake {
-                    wake,
-                    push_id,
-                    firebase_id,
-                    ttl_seconds,
-                    urgency,
-                },
+                ToNetwork::Command(command) => command,
             };
+            if let Command::ClosePhone { connection } = command {
+                core.closed(connection);
+            }
             give.send(command)
                 .map_err(|_| NetworkError::TransportStopped)?;
         }

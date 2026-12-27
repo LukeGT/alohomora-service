@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -8,12 +8,12 @@ use tokio::{
     net::unix::OwnedWriteHalf,
     sync::{mpsc, oneshot},
     task::block_in_place,
-    time::timeout,
+    time::{timeout_at, Instant},
 };
 
 use crate::boundary::{
     write_frame, CallId, ConnectionId, FrameError, FromNetwork, Payload, PhonePin, SignatureBytes,
-    TranscriptHash, WakeId, WakeOutcome, IO_TIMEOUT,
+    TranscriptHash, WakeId, WakeOutcome, IO_TIMEOUT, MAX_PHONES,
 };
 
 /// How many messages may wait for the core. Whoever sends more waits too.
@@ -24,6 +24,15 @@ const QUEUE: usize = 32;
 #[error("the core does not answer")]
 pub struct CoreGone;
 
+/// Why a phone cannot be reported to the core. Its connection has to be closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotConnected {
+    #[error("{MAX_PHONES} phones are connected already")]
+    Full,
+    #[error(transparent)]
+    CoreGone(#[from] CoreGone),
+}
+
 /// Asks the core and reports to it. Clones share one connection.
 #[derive(Clone)]
 pub struct Core {
@@ -31,11 +40,16 @@ pub struct Core {
     numbers: Arc<Mutex<NumbersState>>,
 }
 
-/// The numbers given out over this connection, and who waits for which answer.
+/// The numbers given out over this connection to the core, and what they still stand for. It lives as
+/// long as that connection.
+///
+/// An answer only repeats the number of its question, so who asked has to be remembered here. The
+/// open connections are counted here because this process has to stop at the core's limit.
 #[derive(Default)]
 struct NumbersState {
     last_call: u32,
     last_connection: u32,
+    open: BTreeSet<ConnectionId>,
     waiting: HashMap<CallId, oneshot::Sender<SignatureBytes>>,
 }
 
@@ -56,13 +70,13 @@ impl Core {
 
     /// Queues the message that `make` returns. The numbers in it are given out in the order of the
     /// queue, as the core requires.
-    async fn queue<R>(
+    async fn queue<R, E: From<CoreGone>>(
         &self,
-        make: impl FnOnce(&mut NumbersState) -> (FromNetwork, R),
-    ) -> Result<R, CoreGone> {
+        make: impl FnOnce(&mut NumbersState) -> Result<(FromNetwork, R), E>,
+    ) -> Result<R, E> {
         let place = self.queue.reserve().await.map_err(|_| CoreGone)?;
         let mut numbers = self.numbers();
-        let (message, result) = make(&mut numbers);
+        let (message, result) = make(&mut numbers)?;
         place.send(message);
         Ok(result)
     }
@@ -71,16 +85,17 @@ impl Core {
         &self,
         question: impl FnOnce(CallId) -> FromNetwork,
     ) -> Result<SignatureBytes, CoreGone> {
-        let (call, answer) = self
-            .queue(|numbers| {
-                numbers.last_call = numbers.last_call.wrapping_add(1);
-                let call = CallId(numbers.last_call);
-                let (tell, answer) = oneshot::channel();
-                numbers.waiting.insert(call, tell);
-                (question(call), (call, answer))
-            })
-            .await?;
-        let answer = timeout(IO_TIMEOUT, answer).await;
+        // One deadline for the place in the queue and for the answer.
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let queued = self.queue(|numbers| {
+            numbers.last_call = numbers.last_call.wrapping_add(1);
+            let call = CallId(numbers.last_call);
+            let (tell, answer) = oneshot::channel();
+            numbers.waiting.insert(call, tell);
+            Ok::<_, CoreGone>((question(call), (call, answer)))
+        });
+        let (call, answer) = timeout_at(deadline, queued).await.map_err(|_| CoreGone)??;
+        let answer = timeout_at(deadline, answer).await;
         self.numbers().waiting.remove(&call);
         answer.map_err(|_| CoreGone)?.map_err(|_| CoreGone)
     }
@@ -109,18 +124,27 @@ impl Core {
             .await
     }
 
+    /// The core closed this phone's connection.
+    pub(super) fn closed(&self, connection: ConnectionId) {
+        self.numbers().open.remove(&connection);
+    }
+
     /// A phone completed TLS with this key. The core refers to it by the number returned.
-    pub async fn phone_connected(&self, pin: PhonePin) -> Result<ConnectionId, CoreGone> {
+    pub async fn phone_connected(&self, pin: PhonePin) -> Result<ConnectionId, NotConnected> {
         self.queue(|numbers| {
+            if numbers.open.len() >= MAX_PHONES {
+                return Err(NotConnected::Full);
+            }
             numbers.last_connection += 1;
             let connection = ConnectionId(numbers.last_connection);
-            (FromNetwork::PhoneConnected { connection, pin }, connection)
+            numbers.open.insert(connection);
+            Ok((FromNetwork::PhoneConnected { connection, pin }, connection))
         })
         .await
     }
 
     async fn tell(&self, message: FromNetwork) -> Result<(), CoreGone> {
-        self.queue(|_| (message, ())).await
+        self.queue(|_| Ok((message, ()))).await
     }
 
     /// What a phone sent, without the padding.
@@ -137,7 +161,11 @@ impl Core {
     }
 
     pub async fn phone_gone(&self, connection: ConnectionId) -> Result<(), CoreGone> {
-        self.tell(FromNetwork::PhoneGone { connection }).await
+        self.queue(|numbers| {
+            numbers.open.remove(&connection);
+            Ok((FromNetwork::PhoneGone { connection }, ()))
+        })
+        .await
     }
 
     pub async fn wake_result(&self, wake: WakeId, outcome: WakeOutcome) -> Result<(), CoreGone> {

@@ -54,8 +54,9 @@ impl HostKey {
         public_key(&self.key)
     }
 
-    /// The server's signature in a TLS 1.3 handshake (5.7). It lets whoever asked pose as the host in
-    /// that handshake, and nothing more.
+    /// The server's signature in a TLS 1.3 handshake (5.7). Whoever may ask without limit can pose
+    /// as the host to phones for as long as it may: read requests, and forge denials and statuses.
+    /// It cannot change a request or make one, because those need [`Self::sign_request`].
     pub fn sign_tls(&self, hash: &TranscriptHash) -> Result<SignatureBytes> {
         self.sign(&hash.server_text())
     }

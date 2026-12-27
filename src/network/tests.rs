@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    boundary::{PhonePin, TranscriptHash},
+    boundary::{PhonePin, PushId, TranscriptHash, Urgency, WakeId, MAX_PHONES},
     root_core::{
         keys::HostKey,
         network_link::{serve, Event, Link, NetworkUser, Phones},
@@ -125,8 +125,35 @@ async fn a_transport_can_do_its_work() {
         core.phone_message(first, vec![1].try_into().unwrap())
             .await
             .unwrap();
-        assert_eq!(commands.recv().await, Some(Command::ClosePhone(first)));
+        assert_eq!(
+            commands.recv().await,
+            Some(Command::ClosePhone { connection: first })
+        );
         core.phone_gone(second).await.unwrap();
+
+        // As many as the core allows, more than once, and never one too many.
+        for _ in 0..2 {
+            let mut open = Vec::new();
+            for _ in 0..MAX_PHONES {
+                open.push(core.phone_connected(PhonePin([3; 32])).await.unwrap());
+                assert!(matches!(commands.recv().await, Some(Command::Send { .. })));
+            }
+            let next = core.phone_connected(PhonePin([4; 32])).await;
+            assert_eq!(next, Err(NotConnected::Full));
+            // Half of them end by themselves, and the core closes the others.
+            for (at, connection) in open.into_iter().enumerate() {
+                if at % 2 == 0 {
+                    core.phone_gone(connection).await.unwrap();
+                } else {
+                    core.phone_message(connection, vec![1].try_into().unwrap())
+                        .await
+                        .unwrap();
+                    let closed = Some(Command::ClosePhone { connection });
+                    assert_eq!(commands.recv().await, closed);
+                }
+            }
+        }
+        core.sign_tls(hashes[0]).await.unwrap();
 
         // The core stops: so does everything here.
         core_task.abort();

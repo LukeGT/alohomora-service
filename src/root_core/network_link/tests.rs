@@ -13,7 +13,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    boundary::{CallId, Message, SignatureBytes, TranscriptHash, IO_TIMEOUT},
+    boundary::{CallId, Message, SignatureBytes, TranscriptHash, IO_TIMEOUT, WAKE_TIMEOUT},
     root_core::ids::RequestHash,
 };
 
@@ -51,7 +51,20 @@ impl Hostile {
         let (record, events) = mpsc::unbounded_channel();
         let end = tokio::spawn({
             let key = key.clone();
-            async move { serve_one(core, user, &key, &relay(), &Recorder(record)).await }
+            async move {
+                {
+                    let mut allowance = Allowance::full(Instant::now());
+                    serve_one(
+                        core,
+                        user,
+                        &key,
+                        &relay(),
+                        &Recorder(record),
+                        &mut allowance,
+                    )
+                    .await
+                }
+            }
         });
         Self {
             stream,
@@ -141,6 +154,20 @@ fn gone(id: u32) -> FromNetwork {
     FromNetwork::PhoneGone {
         connection: ConnectionId(id),
     }
+}
+
+fn wake_result(id: u32) -> FromNetwork {
+    FromNetwork::WakeResult {
+        wake: WakeId(id),
+        outcome: WakeOutcome::Sent,
+    }
+}
+
+async fn wake(link: &Link, id: u32) -> Result<(), NoNetwork> {
+    let firebase_id = "id".to_owned().try_into().unwrap();
+    let push_id = PushId::new([0; 16]);
+    link.wake(WakeId(id), push_id, firebase_id, 60, Urgency::High)
+        .await
 }
 
 fn phone(id: u32) -> PhoneConnection {
@@ -318,15 +345,16 @@ async fn anything_else_ends_the_connection() {
 
 #[tokio::test]
 async fn connections_are_kept_apart() {
-    let cases: [(&[FromNetwork], &str); 7] = [
+    let cases: [(&[FromNetwork], &str); 8] = [
         (&[message(1)], "never there"),
         (&[gone(1)], "never there"),
         (&[connected(1), message(2)], "never there"),
         (&[connected(1), connected(1)], "again"),
         (&[connected(2), connected(1)], "again"),
         (&[connected(1), gone(1), connected(1)], "again"),
+        (&[wake_result(1)], "nobody waits for"),
         (
-            &(1..=17).map(connected).collect::<Vec<_>>(),
+            &(1..=33).map(connected).collect::<Vec<_>>(),
             "too many connections",
         ),
     ];
@@ -350,7 +378,7 @@ async fn nothing_arrives_from_a_connection_that_the_core_closed() {
     link.close_phone(ConnectionId(1)).await.unwrap();
     assert!(matches!(
         hostile.receive().await,
-        ToNetwork::ClosePhone { .. }
+        ToNetwork::Command(Command::ClosePhone { .. })
     ));
 
     // It goes on as if nothing had happened.
@@ -363,8 +391,10 @@ async fn nothing_arrives_from_a_connection_that_the_core_closed() {
         hostile.send(&message(2)).await;
         assert!(matches!(hostile.event().await, Event::PhoneMessage(from, _) if from == phone(2)));
     }
+    assert_eq!(link.phones(), [phone(2)]);
     hostile.send(&gone(2)).await;
     assert_eq!(hostile.event().await, Event::PhoneGone(phone(2)));
+    assert_eq!(link.phones(), []);
 }
 
 #[tokio::test]
@@ -380,10 +410,11 @@ async fn the_network_process_may_not_be_root() {
     let directory = scratch_directory();
     let path = directory.join("socket");
     let listener = UnixListener::bind(&path).unwrap();
-    assert_eq!(
-        NetworkUser::owning(&listener).ok(),
-        (!geteuid().is_root()).then(this_user)
-    );
+    // This process made the socket, so it belongs to this user.
+    let owner = NetworkUser::owning(&listener).ok();
+    assert_eq!(owner, (!geteuid().is_root()).then(this_user));
+    assert!(NetworkUser::new(0).is_err());
+    assert_eq!(NetworkUser::new(1).unwrap(), NetworkUser(1));
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -396,10 +427,6 @@ async fn it_may_disappear_at_any_point() {
         sign_relay_proof([1; 32]),
         message(1),
         gone(1),
-        FromNetwork::WakeResult {
-            wake: WakeId(1),
-            outcome: WakeOutcome::Sent,
-        },
     ]
     .iter()
     .flat_map(|message| {
@@ -448,18 +475,147 @@ async fn one_that_stops_inside_a_frame_is_cut_off() {
     assert!(start.elapsed() < 2 * IO_TIMEOUT);
 }
 
+/// Sends large messages until the connection ends, and returns how long the longest one took.
+async fn longest_send(link: &Link) -> Duration {
+    let large: Payload = vec![0; 200_000].try_into().unwrap();
+    let mut longest = Duration::ZERO;
+    loop {
+        let start = Instant::now();
+        let sent = link.send(ConnectionId(1), large.clone()).await;
+        longest = longest.max(start.elapsed());
+        if sent.is_err() {
+            return longest;
+        }
+    }
+}
+
 #[tokio::test]
 async fn one_that_does_not_read_is_cut_off() {
     let mut hostile = Hostile::new().await;
     hostile.send(&connected(1)).await;
     let (link, _) = hostile.events.recv().await.unwrap();
-    let start = Instant::now();
-    let large: Payload = vec![0; 200_000].try_into().unwrap();
-    // Whoever sends to it waits for a limited time, and then knows.
-    while link.send(ConnectionId(1), large.clone()).await.is_ok() {}
-    assert!(start.elapsed() < 2 * IO_TIMEOUT);
+    let longest = longest_send(&link).await;
+    assert!(
+        longest < SEND_TIMEOUT + Duration::from_secs(1),
+        "{longest:?}"
+    );
     let error = hostile.end.await.unwrap();
     assert!(matches!(error, LinkError::NotReading), "{error}");
+}
+
+/// It takes every single frame in time, but not all that wait before the next one.
+#[tokio::test]
+async fn one_that_reads_slowly_holds_nobody_up_for_longer() {
+    let mut hostile = Hostile::new().await;
+    hostile.send(&connected(1)).await;
+    let (link, _) = hostile.events.recv().await.unwrap();
+    let Hostile {
+        mut stream, end, ..
+    } = hostile;
+    let reading = tokio::spawn(async move {
+        let mut part = vec![0; 40_000];
+        while stream.read(&mut part).await.is_ok_and(|read| read > 0) {
+            sleep(Duration::from_millis(500)).await;
+        }
+    });
+    // Several callers at once: they wait for each other too.
+    let (one, two, three) = tokio::join!(
+        longest_send(&link),
+        longest_send(&link),
+        longest_send(&link)
+    );
+    let longest = one.max(two).max(three);
+    assert!(
+        longest < SEND_TIMEOUT + Duration::from_secs(1),
+        "{longest:?}"
+    );
+    let error = end.await.unwrap();
+    assert!(matches!(error, LinkError::NotReading), "{error}");
+    reading.abort();
+}
+
+#[tokio::test]
+async fn every_wake_gets_one_event() {
+    let mut hostile = Hostile::new().await;
+    hostile.send(&connected(1)).await;
+    let (link, _) = hostile.events.recv().await.unwrap();
+    for id in [1, 2, 3] {
+        wake(&link, id).await.unwrap();
+    }
+    hostile.send(&wake_result(2)).await;
+    let answered = Event::WakeResult(WakeId(2), WakeOutcome::Sent);
+    assert_eq!(hostile.event().await, answered);
+    // The same answer again is one that nobody waits for.
+    hostile.send(&wake_result(2)).await;
+    let (error, _, events) = hostile.end().await;
+    assert!(matches!(error, LinkError::UnknownWake), "{error}");
+    let unanswered = [1, 3].map(|id| Event::WakeUnanswered(WakeId(id)));
+    assert_eq!(events[..2], unanswered);
+    assert_eq!(events[2..], [Event::LinkDown]);
+    assert_eq!(wake(&link, 4).await, Err(NoNetwork));
+}
+
+/// It reads and even talks, but never says what became of the wake.
+#[tokio::test]
+async fn one_that_does_not_answer_a_wake_is_cut_off() {
+    let mut hostile = Hostile::new().await;
+    hostile.send(&connected(1)).await;
+    let (link, _) = hostile.events.recv().await.unwrap();
+    let start = Instant::now();
+    wake(&link, 1).await.unwrap();
+    while !hostile.end.is_finished() {
+        let _ = write_frame(&mut hostile.stream, &message(1)).await;
+        sleep(Duration::from_millis(200)).await;
+        assert!(start.elapsed() < 2 * WAKE_TIMEOUT);
+    }
+    assert!(start.elapsed() >= WAKE_TIMEOUT);
+    let (error, _, events) = hostile.end().await;
+    assert!(matches!(error, LinkError::WakeUnanswered), "{error}");
+    let told = [Event::WakeUnanswered(WakeId(1)), Event::LinkDown];
+    assert!(events.ends_with(&told), "{events:?}");
+}
+
+/// Neither faster nor slower than one connection that lasts.
+#[tokio::test]
+async fn connecting_again_does_not_refill_the_allowance() {
+    let directory = scratch_directory();
+    let path = directory.join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (record, _events) = mpsc::unbounded_channel();
+    let core = tokio::spawn(async move {
+        let key = HostKey::generate().unwrap();
+        match serve(&listener, this_user(), &key, &relay(), &Recorder(record)).await {}
+    });
+    let start = Instant::now();
+    let mut signatures = 0;
+    let mut connections = 0;
+    while start.elapsed() < Duration::from_secs(8) {
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        connections += 1;
+        // Fewer than the burst, then a new connection.
+        for _ in 0..40 {
+            if write_frame(&mut stream, &sign_tls([1; 32])).await.is_err() {
+                break;
+            }
+        }
+        let read = async {
+            for _ in 0..41 {
+                match read_frame::<ToNetwork>(&mut stream).await {
+                    Ok((ToNetwork::Signature { .. }, _)) => signatures += 1,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = timeout(Duration::from_secs(2), read).await;
+    }
+    core.abort();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert!(connections >= 3, "{connections} connections");
+    // The pause between two of them is at least a second.
+    assert!(connections <= 9, "{connections} connections");
+    // A burst of 60, and 2 a second for at most 11 seconds.
+    assert!((40..=85).contains(&signatures), "{signatures} signatures");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

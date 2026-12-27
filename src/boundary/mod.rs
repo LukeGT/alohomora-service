@@ -21,7 +21,7 @@ mod messages;
 mod values;
 
 pub use frame::{read_frame, write_frame, FrameError, IO_TIMEOUT};
-pub use messages::{FromNetwork, Message, ToNetwork};
+pub use messages::{Command, FromNetwork, Message, ToNetwork, WAKE_TIMEOUT};
 pub use values::*;
 
 #[cfg(test)]

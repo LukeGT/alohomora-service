@@ -16,7 +16,7 @@ use crate::{
     },
     root_core::{
         ids::RequestHash,
-        network_link::{serve_one, Event, Link, NetworkUser, Phones},
+        network_link::{allowance::Allowance, serve_one, Event, Link, NetworkUser, Phones},
         store::Device,
     },
 };
@@ -72,7 +72,7 @@ impl Phones for Requests {
             }
             Event::PhoneMessage(connection, _) => link.close_phone(connection.id).await.unwrap(),
             Event::WakeResult(..) => link.disconnect().await.unwrap(),
-            Event::PhoneGone(_) | Event::LinkDown => {}
+            Event::PhoneGone(_) | Event::WakeUnanswered(_) | Event::LinkDown => {}
         }
     }
 }
@@ -146,10 +146,18 @@ async fn no_key_material_is_ever_sent() {
         drop(network);
         received
     };
-    let user = NetworkUser::for_test(geteuid().as_raw());
+    let mut allowance = Allowance::full(tokio::time::Instant::now());
+    let user = NetworkUser::new(geteuid().as_raw()).unwrap();
     let relay = "relay.example".to_owned().try_into().unwrap();
     let (_, received) = tokio::join!(
-        serve_one(core, user, store.host_key(), &relay, &requests),
+        serve_one(
+            core,
+            user,
+            store.host_key(),
+            &relay,
+            &requests,
+            &mut allowance
+        ),
         ask
     );
 
