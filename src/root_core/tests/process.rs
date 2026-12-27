@@ -4,7 +4,7 @@ use std::process::Command;
 
 use rustix::process::{dumpable_behavior, getrlimit, DumpableBehavior, Resource};
 
-use crate::root_core::{process::protect_memory, StoreError};
+use crate::root_core::process::protect_memory;
 
 const CHILD: &str = "root_core::tests::process::in_a_process_of_its_own";
 
@@ -39,7 +39,6 @@ fn in_a_process_of_its_own() {
     match result {
         Ok(()) => assert_ne!(locked.trim(), "0 kB"),
         // Without the capability it depends on the user's limit. It must be an error then.
-        Err(StoreError::Io(_)) => assert!(getrlimit(Resource::Memlock).current.is_some()),
-        Err(error) => panic!("{error}"),
+        Err(error) => assert!(getrlimit(Resource::Memlock).current.is_some(), "{error}"),
     }
 }

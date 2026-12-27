@@ -19,23 +19,21 @@ use rustix::{
     process::{set_dumpable_behavior, setrlimit, DumpableBehavior, Resource, Rlimit},
 };
 
-use super::Result;
-
 /// Disables core dumps and keeps all present and future memory out of swap. The core has to call
 /// this at its start, before it holds any key, and must stop if it fails.
 ///
 /// Locking needs `CAP_IPC_LOCK`, or a memlock limit (`LimitMEMLOCK=`) above all the memory that
 /// the process will ever map, including the 256 MiB of Argon2id.
-pub fn protect_memory() -> Result<()> {
+pub fn protect_memory() -> io::Result<()> {
     let none = Rlimit {
         current: Some(0),
         maximum: Some(0),
     };
-    setrlimit(Resource::Core, none).map_err(io::Error::from)?;
+    setrlimit(Resource::Core, none)?;
     // The limit does not apply to a handler that gets the dump through a pipe. This does.
-    set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(io::Error::from)?;
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     // On fault: pages are locked once they are used, instead of filling every reserved stack.
     let flags = MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT;
-    mlockall(flags).map_err(io::Error::from)?;
+    mlockall(flags)?;
     Ok(())
 }

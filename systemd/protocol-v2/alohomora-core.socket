@@ -1,0 +1,14 @@
+# The private socket between the two processes. Its owner is the network process's user, the only
+# one besides root that can connect, and the core accepts nobody else.
+[Unit]
+Description=Alohomora: socket of the root core for the network process
+
+[Socket]
+ListenStream=/run/alohomora-network.sock
+SocketUser=alohomora-network
+SocketGroup=alohomora-network
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

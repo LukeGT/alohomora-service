@@ -3,6 +3,7 @@
 mod crash;
 mod disk;
 mod faults;
+mod never_sent;
 mod never_stored;
 mod process;
 pub(super) mod sim_disk;

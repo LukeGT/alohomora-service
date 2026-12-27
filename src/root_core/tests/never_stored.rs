@@ -13,7 +13,7 @@ use crate::root_core::{
 
 /// The forms in which bytes could turn up: raw, in hexadecimal, and in base64 at each of the three
 /// positions that they can have in a longer text.
-fn forms(secret: &[u8]) -> Vec<Vec<u8>> {
+pub fn forms(secret: &[u8]) -> Vec<Vec<u8>> {
     let base64 = (0..3).map(|shift| {
         let text = STANDARD.encode([&vec![0; shift][..], secret].concat());
         // Leave out the characters that also depend on what is before or after.
@@ -29,7 +29,7 @@ fn forms(secret: &[u8]) -> Vec<Vec<u8>> {
     .collect()
 }
 
-fn contains(data: &[u8], wanted: &[u8]) -> bool {
+pub fn contains(data: &[u8], wanted: &[u8]) -> bool {
     data.windows(wanted.len()).any(|window| window == wanted)
 }
 

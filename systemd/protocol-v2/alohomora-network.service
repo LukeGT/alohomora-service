@@ -1,0 +1,74 @@
+# The network process: it reads hostile input, so it has no privileges and sees no keys or files.
+[Unit]
+Description=Alohomora network process
+Wants=network-online.target
+After=network-online.target alohomora-core.socket
+# It ends with the core's connection, and always comes back.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/alohomora/alohomora-network --core-socket /run/alohomora-network.sock
+User=alohomora-network
+Group=alohomora-network
+Restart=always
+RestartSec=2
+WatchdogSec=60
+UMask=0077
+
+# A flood fills this and not the machine.
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=32
+LimitNOFILE=256
+LimitCORE=0
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Services on this machine, apart from systemd-resolved, which answers on these two. Another local
+# resolver needs its address here too.
+IPAddressDeny=localhost
+IPAddressAllow=127.0.0.53/32 127.0.0.54/32
+# Cloud metadata services give out credentials there.
+IPAddressDeny=link-local
+IPAddressDeny=multicast
+IPAddressDeny=fd00:ec2::254/128
+SocketBindDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+InaccessiblePaths=-/var/lib/alohomora -/var/lib/alohomora-service -/run/alohomora -/run/credentials
+InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credstore.encrypted
+InaccessiblePaths=-/run/dbus -/run/user -/var/lib/systemd
+# Nothing but its own binary and the directories of shared libraries can be executed.
+NoExecPaths=/
+ExecPaths=/usr/local/lib/alohomora/alohomora-network
+ExecPaths=-/usr/lib/x86_64-linux-gnu -/usr/lib/aarch64-linux-gnu -/usr/lib64
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateUsers=yes
+DevicePolicy=closed
+RemoveIPC=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
