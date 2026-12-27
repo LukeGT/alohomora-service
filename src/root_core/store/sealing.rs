@@ -112,6 +112,25 @@ impl HostKeys {
             .ok_or(StoreError::Damaged("a collection"))
     }
 
+    /// The local key's layer around the check value. It tells a damaged copy from an old one, which
+    /// the master key alone could not.
+    pub fn seal_check(&self, check: &[u8]) -> Result<Vec<u8>> {
+        self.local_key
+            .derive(label::MASTER_CHECK_RECORD_KEY)?
+            .seal(check, &self.check_aad())
+    }
+
+    pub fn open_check(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.local_key
+            .derive(label::MASTER_CHECK_RECORD_KEY)?
+            .open(sealed, &self.check_aad())
+            .ok_or(StoreError::Damaged("the check value"))
+    }
+
+    fn check_aad(&self) -> [&[u8]; 2] {
+        [label::MASTER_CHECK_RECORD.as_bytes(), self.pin().as_bytes()]
+    }
+
     pub fn seal_device(&self, id: &DeviceId, record: &DeviceRecord) -> Result<Vec<u8>> {
         self.local_key
             .derive(label::DEVICE_RECORD_KEY)?

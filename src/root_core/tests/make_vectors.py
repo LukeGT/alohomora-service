@@ -109,11 +109,19 @@ seal(
     bytes.fromhex(KEYS["host"]["privatePkcs8"]),
     b"alohomora host key record",
 )
-seal(
+master_check = seal(
     "masterCheck",
     derive(MASTER_KEY, "alohomora master check key"),
     b"",
     b"alohomora master check",
+    HOST_PIN,
+)
+
+seal(
+    "masterCheckRecord",
+    derive(LOCAL_KEY, "alohomora master check record key"),
+    master_check,
+    b"alohomora master check record",
     HOST_PIN,
 )
 

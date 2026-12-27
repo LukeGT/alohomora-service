@@ -52,7 +52,7 @@ use folder::{Folder, Items};
 use records::DeviceRecord;
 use sealing::{HostKeys, ItemRecord};
 
-pub use folder::{Kind, Problem};
+pub use folder::{CheckConflict, CheckCopy, Kind, Problem};
 pub use records::{Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone};
 pub use rotation::RotatedPassphrase;
 
@@ -388,7 +388,7 @@ impl<D: Disk> Store<D> {
         let folder = self.folder();
         if let Err(error) = folder.finish_replacements(&self.keys) {
             // Without this one, the device that it replaced could approve again.
-            if folder.is_replacement(&self.keys, id) {
+            if folder.is_replacement(&self.keys, id)? {
                 return Err(error);
             }
         }
@@ -404,10 +404,15 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Every device whose record can be read. The others are logged each time.
+    /// Every device whose record is intact. The others are logged each time. If the disk could not
+    /// read one, this fails: that one may have replaced another, which then must not approve.
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
         let _state = self.read()?;
-        Ok(self.folder().devices(&self.keys)?.records)
+        let devices = self.folder().devices(&self.keys)?;
+        match devices.unread {
+            Some(error) => Err(error),
+            None => Ok(devices.records),
+        }
     }
 
     pub fn device(&self, id: &DeviceId) -> Result<Device> {
@@ -423,8 +428,8 @@ impl<D: Disk> Store<D> {
         // A device that was removed can approve nothing.
         folder.device(&self.keys, device)?;
         let master = blob.unwrap(&self.keys.local_key, self.keys.pin(), device)?;
-        folder.require_current(&self.keys, &master)?;
-        if !folder.checks_agree() {
+        let check = folder.require_current(&self.keys, &master)?;
+        if !check.damaged.is_empty() {
             drop(state);
             // The approval is valid either way.
             if let Err(error) = self.repair_checks(&master) {

@@ -267,6 +267,85 @@ fn a_replaced_device_approves_nothing_while_its_file_is_still_there() {
     assert_eq!(sample.store.devices().unwrap().len(), 1);
 }
 
+/// Whether the unread record names another device is not known, so no other may approve.
+#[test]
+fn an_unread_new_record_does_not_let_the_old_device_approve() {
+    let (sample, old) = unfinished_replacement();
+    let new = device_path(&OTHER_PHONE.id());
+    let store = open(&sample.disk).unwrap();
+    let is_named =
+        |error: StoreError| matches!(error, StoreError::File { path, .. } if path == new);
+    let unread = || sample.disk.fail_reads(Some(&new), 0, 1);
+    for store in [&sample.store, &store] {
+        unread();
+        assert!(is_named(store.device(&PHONE.id()).err().unwrap()));
+        unread();
+        let result = store.open_inner_blob(&PHONE.id(), &old);
+        assert!(is_named(result.err().unwrap()));
+        unread();
+        assert!(is_named(store.devices().err().unwrap()));
+        // Nor may the new one be removed, or the old one be added again.
+        sample.disk.fail_reads(Some(&new), 0, 2);
+        let files = sample.disk.all_contents();
+        assert!(store.revoke_device(&OTHER_PHONE.id()).is_err());
+        assert_eq!(sample.disk.all_contents(), files);
+        sample.disk.fail_reads(None, 0, 0);
+        assert_only_the_new_one_approves(store, &old);
+    }
+    sample.disk.repair();
+    let master = OTHER_PHONE.unlock(&store).unwrap();
+    unread();
+    let result = store.add_device(&master, PHONE.new_device(), None);
+    assert!(is_named(result.err().unwrap()));
+}
+
+/// A sync fails, and Linux makes the file system read-only. What was not synced may be lost.
+#[test]
+fn a_failed_sync_that_leaves_a_read_only_file_system() {
+    for_each_operation(|name, sample, operation| {
+        let before = read_all(&sample.store);
+        for steps in 0.. {
+            let disk = sample.disk.copy();
+            let mut store = open(&disk).unwrap();
+            let master = PHONE.unlock(&store).unwrap();
+            disk.fail_after(steps, Fault::BrokenSync);
+            let result = operation(&mut store, &master);
+            if !disk.sync_broke() {
+                result.unwrap();
+                break;
+            }
+            let files = disk.all_contents();
+            match &result {
+                Err(StoreError::Unconfirmed(_)) => {
+                    assert!(matches!(store.items(), Err(StoreError::Closed)));
+                }
+                // After a rotation, only deleting the old folder can fail without an error.
+                result => {
+                    assert!(result.is_err() || name == "rotate", "{name}, step {steps}");
+                    let now = read_all(&store);
+                    assert!(now == before || result.is_ok() || is_allowed(name, &before.0, &now.0));
+                    assert_eq!(read_all(&open(&disk.copy()).unwrap()), now);
+                }
+            }
+            // Nothing more is changed, and a start does not trust what may still be lost.
+            let _ = store.create_collection(&collection("later", &[]));
+            assert_eq!(disk.all_contents(), files, "{name}, step {steps}");
+            assert!(open(&disk).is_err());
+
+            for crash in [Crash::Process, Crash::PowerCut, Crash::PartlyWritten(1)] {
+                let store = open(&disk.after(crash)).unwrap();
+                assert_eq!(store.problems().unwrap(), []);
+                let now = read_all(&store);
+                let rotated = name == "rotate" && now.0 == before.0;
+                assert!(
+                    now == before || rotated || is_allowed(name, &before.0, &now.0),
+                    "{name}, step {steps}, {crash:?}"
+                );
+            }
+        }
+    });
+}
+
 /// The disk works again, except that this one file cannot be deleted.
 #[test]
 fn the_new_device_stays_until_the_old_one_is_gone() {

@@ -25,6 +25,8 @@ pub mod label {
     pub const MASTER_WRAP: &str = "alohomora master wrap";
     pub const MASTER_CHECK_KEY: &str = "alohomora master check key";
     pub const MASTER_CHECK: &str = "alohomora master check";
+    pub const MASTER_CHECK_RECORD_KEY: &str = "alohomora master check record key";
+    pub const MASTER_CHECK_RECORD: &str = "alohomora master check record";
     pub const EMERGENCY_KEY: &str = "alohomora emergency key";
     pub const EMERGENCY_RECORD: &str = "alohomora emergency record";
     pub const SECRET_KEY: &str = "alohomora secret key";

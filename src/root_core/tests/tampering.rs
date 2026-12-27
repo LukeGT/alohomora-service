@@ -6,7 +6,8 @@ use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
     disk::{Disk, ROOT},
     ids::{CollectionId, DeviceId, ItemId},
-    store::{records, Kind, Problem, Store, SEALED_LOCAL_KEY, STORE},
+    keys::InnerBlob,
+    store::{records, CheckConflict, CheckCopy, Kind, Problem, Store, SEALED_LOCAL_KEY, STORE},
     StoreError,
 };
 
@@ -329,6 +330,90 @@ fn one_bad_copy_of_the_check_value_is_reported_and_repaired() {
             .rotate(&master, &keep(sample.emergency, PASSPHRASE))
             .unwrap();
         assert_eq!(store.problems().unwrap(), []);
+    }
+}
+
+/// One copy comes from before a rotation. Both are intact, so nothing can tell which is current.
+#[test]
+fn a_restored_copy_of_the_check_value_stops_secrets_and_changes_nothing() {
+    let mut sample = Sample::new();
+    let old_disk = sample.disk.copy();
+    let old_blob = InnerBlob::from_answer(PHONE.raw_blob(&sample.store)).unwrap();
+    let old = PHONE.unlock(&sample.store).unwrap();
+    let passphrases = keep(sample.emergency, PASSPHRASE);
+    sample.store.rotate(&old, &passphrases).unwrap();
+    let new = PHONE.unlock(&sample.store).unwrap();
+    let id = sample.items[0];
+
+    for (path, other) in [
+        (MASTER_CHECK, MASTER_CHECK_COPY),
+        (MASTER_CHECK_COPY, MASTER_CHECK),
+    ] {
+        let disk = sample.disk.copy();
+        disk.put(path, old_disk.contents(path));
+        let files = disk.all_contents();
+        let mut store = open(&disk).unwrap();
+        assert_sudo_works(&store, &sample);
+        let conflict = CheckConflict([MASTER_CHECK, MASTER_CHECK_COPY].map(|path| {
+            let modified = disk.modified(ROOT, path).unwrap();
+            CheckCopy {
+                path: path.to_owned(),
+                modified: Some(modified),
+            }
+        }));
+        let text = conflict.to_string();
+        for part in [
+            MASTER_CHECK,
+            MASTER_CHECK_COPY,
+            "1970-01-01T00:0",
+            "Move the restored copy out of the store; don't delete it.",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(
+            store.problems().unwrap(),
+            [Problem::ConflictingCheckValues(conflict.clone())]
+        );
+
+        // Neither key is accepted for anything.
+        let mut results = vec![
+            store.open_inner_blob(&PHONE.id(), &old_blob).map(drop),
+            PHONE.unlock(&store).map(drop),
+        ];
+        for master in [&old, &new] {
+            let place = &sample.collections[0];
+            results.extend([
+                store.read_secret(master, &id).map(drop),
+                store.replace_secret(master, &id, &metadata("x"), b"x"),
+                store.update_metadata(master, &id, &metadata("x")),
+                store
+                    .create_item(master, place, &metadata("x"), b"x")
+                    .map(drop),
+                store
+                    .add_device(master, OTHER_PHONE.new_device(), None)
+                    .map(drop),
+                store.rotate(master, &passphrases),
+            ]);
+        }
+        for result in results {
+            assert!(
+                matches!(&result, Err(StoreError::ConflictingCheckValues(of)) if *of == conflict),
+                "{result:?}"
+            );
+        }
+        assert_eq!(disk.all_contents(), files);
+
+        // The restored copy is moved away, and the next unlock writes it again.
+        disk.take(path);
+        assert_eq!(store.problems().unwrap(), [Problem::BadCheckValueCopy]);
+        assert!(matches!(
+            store.open_inner_blob(&PHONE.id(), &old_blob),
+            Err(StoreError::OutdatedKey)
+        ));
+        PHONE.unlock(&store).unwrap();
+        assert_eq!(store.problems().unwrap(), []);
+        assert_eq!(disk.contents(path), disk.contents(other));
+        assert_eq!(disk.all_contents(), sample.disk.all_contents());
     }
 }
 

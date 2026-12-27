@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+use jiff::Timestamp;
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
@@ -36,6 +37,8 @@ pub trait Disk {
     fn list(&self, directory: &str) -> io::Result<Vec<String>>;
     /// `InvalidData` for anything that is not a regular file, or is too large.
     fn read(&self, directory: &str, name: &str) -> io::Result<Vec<u8>>;
+    /// When the contents last changed.
+    fn modified(&self, directory: &str, name: &str) -> io::Result<Timestamp>;
     /// Creates a file that must not exist.
     fn create(&self, directory: &str, name: &str) -> io::Result<Self::File>;
     /// Creates a directory that must not exist.
@@ -224,6 +227,11 @@ impl Disk for PrivateDirectory {
             .take(MOST_BYTES)
             .read_to_end(&mut contents)?;
         Ok(contents)
+    }
+
+    fn modified(&self, directory: &str, name: &str) -> io::Result<Timestamp> {
+        let stat = fs::statat(self.directory(directory)?, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Timestamp::from_second(stat.st_mtime).map_err(io::Error::other)
     }
 
     fn create(&self, directory: &str, name: &str) -> io::Result<File> {
