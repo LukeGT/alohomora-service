@@ -19,6 +19,8 @@ Alohomora requires root privileges to access `/var/lib/alohomora-service` and de
 
 `pass-secret-service.service` and `org.freedesktop.secrets.service` are the upstream project's user-service files. Alohomora does not use them, so do not install them.
 
+`protocol-v2/` holds the units of the next version, which are not in use yet; see [its README](protocol-v2/README.md).
+
 ## Setup Instructions
 
 The unit assumes user `ubuntu` with uid 1000. For any other user, edit `DBUS_SESSION_BUS_ADDRESS` in it first.

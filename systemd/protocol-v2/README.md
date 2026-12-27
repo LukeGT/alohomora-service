@@ -1,0 +1,15 @@
+# Units for Protocol v2
+
+**Not in use yet, and nothing installs them.** The running daemon is `../alohomora-service.service`.
+
+| File | What it is |
+| --- | --- |
+| `alohomora-core.service` | The root core: keys, store and requests. No network |
+| `alohomora-core.socket` | The socket between the two. **`SocketUser=` decides who the core talks to** |
+| `alohomora-network.service` | The network process: its own user, no privileges, no access to the store |
+| `alohomora.sysusers` | Creates that user |
+
+- systemd keeps the socket open, so either process can restart without the other. The network process ends when the core does, and connects again.
+- `ALOHOMORA_RELAY` is the relay's host name. The core names it in its proof and tells the network process, which has no setting of its own.
+- The local key must be sealed with the name `local_key` (`systemd-creds encrypt --name=local_key`), or it does not unseal.
+- `tests/protocol_v2_processes.rs` checks both sandboxes with `systemd-analyze security --offline`.

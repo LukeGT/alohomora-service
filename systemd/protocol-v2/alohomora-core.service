@@ -1,0 +1,58 @@
+# The root core: it holds every key and has no network. The network process is a separate unit.
+[Unit]
+Description=Alohomora root core
+Requires=alohomora-core.socket
+After=alohomora-core.socket
+# Not Requires=: the core works without it.
+Wants=alohomora-network.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/alohomora/alohomora-core
+Restart=on-failure
+RestartSec=3
+WatchdogSec=60
+Environment=ALOHOMORA_RELAY=relay.invalid
+StateDirectory=alohomora
+StateDirectoryMode=0700
+LoadCredentialEncrypted=local_key:/var/lib/alohomora/current/local_key.cred
+UMask=0077
+
+# The core locks all its memory, and stops if it cannot.
+LimitMEMLOCK=infinity
+LimitCORE=0
+OOMScoreAdjust=-500
+
+# It needs no capability to read its own files. Reading other users' processes and connecting to
+# their session bus will need some, and an exception from ProtectHome=. Add only those, with a reason.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

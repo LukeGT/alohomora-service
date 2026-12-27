@@ -21,6 +21,8 @@ pub enum StoreError {
     Argon2(argon2::Error),
     #[error("could not encrypt")]
     Encrypt,
+    #[error("could not sign")]
+    Sign,
 
     #[error("the store's directory must be owned by this user, with mode 0700")]
     UnsafeDirectory,

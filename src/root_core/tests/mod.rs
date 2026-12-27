@@ -2,6 +2,7 @@
 
 mod crash;
 mod disk;
+mod never_sent;
 mod never_stored;
 mod process;
 mod sim_disk;

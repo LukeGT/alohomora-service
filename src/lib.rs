@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub mod auth_gate;
+pub mod boundary;
 pub mod caller_command;
 pub mod cli;
 pub mod config;
@@ -26,11 +27,13 @@ pub mod error;
 pub mod http_server;
 pub mod key_store;
 pub mod local_device;
+pub mod network;
 pub mod pass;
 pub mod process_cmdline;
 pub mod process_tree;
 pub mod root_core;
 pub mod secret_store;
+pub mod service_manager;
 pub mod store_location;
 pub mod sudo_auth;
 #[cfg(test)]

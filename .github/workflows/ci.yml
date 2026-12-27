@@ -38,7 +38,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Includes the pam/ script tests (tests/pam_install.rs, tests/sudo_auth.rs).
       - name: cargo test
-        run: cargo test --all-targets
+        # The core of Protocol v2 locks all its memory (tests/protocol_v2_processes.rs).
+        run: |
+          sudo prlimit --memlock=unlimited:unlimited --pid $$
+          cargo test --all-targets
       # Warnings are not denied yet: the tree has ~200 existing ones. Clippy's deny-by-default
       # lints still fail the build.
       - name: cargo clippy

@@ -1,0 +1,2 @@
+# For sysusers.d(5): the network process's own user. It has no home, shell or files.
+u alohomora-network - "Alohomora network process"

@@ -78,6 +78,12 @@ fn open_existing(disk: &impl Disk, name: &str) -> Result<Database> {
     open_database(file)
 }
 
+impl<D: Disk> AsRef<HostKey> for Store<D> {
+    fn as_ref(&self) -> &HostKey {
+        self.host_key()
+    }
+}
+
 impl<D: Disk> Store<D> {
     /// Makes a store with a new local key and host key. It has no master key until
     /// [`Self::enrol_first_device`].

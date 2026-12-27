@@ -34,6 +34,8 @@ pub mod label {
     pub const COLLECTION: &str = "alohomora collection";
     pub const DEVICE_RECORD_KEY: &str = "alohomora device record key";
     pub const DEVICE_RECORD: &str = "alohomora device record";
+    pub const RELAY_HOST: &str = "alohomora relay host";
+    pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
 }
 
 /// A key made for one purpose, in locked memory and wiped when dropped.

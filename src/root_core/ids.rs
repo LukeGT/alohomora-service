@@ -57,6 +57,12 @@ define_id!(
     32
 );
 
+define_id!(
+    /// `H("alohomora request" || host_pin || device_id || request_bytes)` (6.1).
+    RequestHash,
+    32
+);
+
 impl ItemId {
     pub(super) fn generate() -> Result<Self> {
         crypto::random_bytes().map(Self)
