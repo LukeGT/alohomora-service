@@ -483,7 +483,9 @@ async fn one_that_stops_inside_a_frame_is_cut_off() {
 async fn longest_send(link: &Link) -> Duration {
     let large: Payload = vec![0; 200_000].try_into().unwrap();
     let mut longest = Duration::ZERO;
+    let begun = Instant::now();
     loop {
+        assert!(begun.elapsed() < Duration::from_secs(60), "it never ends");
         let start = Instant::now();
         let sent = link.send(ConnectionId(1), large.clone()).await;
         longest = longest.max(start.elapsed());
