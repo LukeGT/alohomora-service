@@ -147,6 +147,19 @@ enum StoredDevice {
     },
 }
 
+/// An item's file. The metadata is under the local key and the secret under the master key, and
+/// the secret is bound to this collection and to exactly this metadata.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredItem {
+    #[serde(with = "base64_bytes")]
+    pub collection: [u8; 16],
+    #[serde(with = "base64_bytes")]
+    pub metadata: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub secret: Vec<u8>,
+}
+
 mod base64_bytes {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};

@@ -1,6 +1,6 @@
 use std::io;
 
-use super::ids::DeviceId;
+use super::{ids::DeviceId, store::Problem};
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -9,8 +9,6 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum StoreError {
     #[error("the store's directory: {0}")]
     Io(#[from] io::Error),
-    #[error("the store's database: {0}")]
-    Database(Box<redb4::Error>),
     #[error("the operating system gave no random bytes")]
     Random,
     #[error("no locked memory for a key: {0}")]
@@ -60,30 +58,32 @@ pub enum StoreError {
     #[error("{0} is not an emergency device")]
     NotAnEmergencyDevice(DeviceId),
 
-    /// The disk did not confirm that the rotated store took the old one's place. One of the two is
+    /// A rotation deletes the old folder, so it must not start while something in there cannot be
+    /// carried over. Restore each from a backup, delete it, or move it away.
+    #[error("the master key cannot be changed yet: {}", list(.0))]
+    RotationBlocked(Vec<Problem>),
+    #[error("the file system cannot exchange two folders in one step, so nothing was changed")]
+    ExchangeUnsupported,
+    /// The new device is in place, but the one that it replaces is still there, and can approve.
+    /// It has to be removed.
+    #[error("the new device was added, but {device} could not be removed, so remove it: {cause}")]
+    NotReplaced {
+        device: DeviceId,
+        cause: Box<StoreError>,
+    },
+    #[error("this is too large to be stored")]
+    TooLarge,
+
+    /// The disk did not confirm that the new folder took the old one's place. One of the two is
     /// there, complete, but anything written now could be lost with the change of name. So the
     /// store is closed, and has to be opened again.
-    #[error("the disk did not confirm the rotated store, so it has to be opened again: {0}")]
+    #[error("the disk did not confirm the new folder, so the store has to be opened again: {0}")]
     Unconfirmed(io::Error),
     #[error("the store is closed, and has to be opened again")]
     Closed,
 }
 
-/// `redb` has one error type for each operation. All of them convert into `redb4::Error`.
-macro_rules! from_redb {
-    ($($error:ty),+) => {
-        $(impl From<$error> for StoreError {
-            fn from(error: $error) -> Self {
-                Self::Database(Box::new(error.into()))
-            }
-        })+
-    };
+fn list(problems: &[Problem]) -> String {
+    let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    problems.join("; ")
 }
-
-from_redb!(
-    redb4::DatabaseError,
-    redb4::TransactionError,
-    redb4::TableError,
-    redb4::StorageError,
-    redb4::CommitError
-);

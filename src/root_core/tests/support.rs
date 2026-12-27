@@ -3,7 +3,6 @@ use std::{
     sync::LazyLock,
 };
 
-use redb4::ReadableDatabase;
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey};
 use serde::Deserialize;
 use sha1::Sha1;
@@ -12,16 +11,14 @@ use zeroize::Zeroizing;
 
 use super::sim_disk::SimDisk;
 use crate::root_core::{
-    disk::Disk,
     ids::{CollectionId, DeviceId, ItemId},
     keys::{
         Argon2Cost, FingerprintKey, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey,
         Passphrase, TransportKey,
     },
     store::{
-        open_database,
         records::{Attestation, SecurityLevel},
-        tables::{HostKeys, HOST_KEY, SINGLE},
+        sealing::HostKeys,
         Collection, CollectionInfo, Device, ItemMetadata, Label, NewDevice, Phone,
         RotatedPassphrase, Store, SEALED_LOCAL_KEY, STORE,
     },
@@ -44,6 +41,7 @@ pub struct Vectors {
     pub phones: BTreeMap<String, PhoneVector>,
     pub emergency: EmergencyVector,
     pub records: BTreeMap<String, RecordVector>,
+    pub item_file: String,
 }
 
 #[derive(Deserialize)]
@@ -211,25 +209,33 @@ pub fn create(disk: &SimDisk) -> Result<Store<SimDisk>> {
 }
 
 pub fn open(disk: &SimDisk) -> Result<Store<SimDisk>> {
-    if !disk
-        .file_names()
-        .iter()
-        .any(|name| name == SEALED_LOCAL_KEY)
-    {
+    if !disk.files().contains(&SEALED_LOCAL_KEY.to_owned()) {
         return Err(StoreError::Missing);
     }
     let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY))?;
     Store::open_with_cost(disk.clone(), local_key, CHEAP)
 }
 
+pub const HOST_KEY: &str = "store/host_key";
+pub const MASTER_CHECK: &str = "store/master_check";
+
+pub fn item_path(id: &ItemId) -> String {
+    format!("{STORE}/items/{id}")
+}
+
+pub fn collection_path(id: &CollectionId) -> String {
+    format!("{STORE}/collections/{id}")
+}
+
+pub fn device_path(id: &DeviceId) -> String {
+    format!("{STORE}/devices/{id}")
+}
+
 /// The keys that a store's local key gives access to.
 pub fn host_keys_of(disk: &SimDisk) -> HostKeys {
     let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY)).unwrap();
-    let db = open_database(disk.copy().open(STORE).unwrap()).unwrap();
-    let tx = db.begin_read().unwrap();
-    let record = tx.open_table(SINGLE).unwrap().get(HOST_KEY).unwrap();
     HostKeys {
-        host_key: HostKey::from_record(record.unwrap().value(), &local_key).unwrap(),
+        host_key: HostKey::from_record(&disk.contents(HOST_KEY), &local_key).unwrap(),
         local_key,
         emergency_cost: CHEAP,
     }

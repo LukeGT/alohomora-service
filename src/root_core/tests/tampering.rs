@@ -1,36 +1,13 @@
-//! What someone who can write to the disk, but has no key, can do.
+//! What damage costs, and what someone who can write to the disk, but has no key, can do.
 
-use redb4::{ReadableDatabase, ReadableTable, WriteTransaction};
+use std::collections::BTreeSet;
 
 use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
-    disk::Disk,
-    store::{
-        open_database, records,
-        tables::{
-            self, RecordTable, COLLECTIONS, DEVICES, HOST_KEY, ITEMS, MASTER_CHECK, SECRETS, SINGLE,
-        },
-        STORE,
-    },
+    ids::{CollectionId, DeviceId, ItemId},
+    store::{records, Kind, Problem, Store, SEALED_LOCAL_KEY, STORE},
     StoreError,
 };
-
-/// Changes the database directly, past the store.
-pub fn edit(disk: &SimDisk, change: impl FnOnce(&WriteTransaction)) {
-    let db = open_database(disk.open(STORE).unwrap()).unwrap();
-    tables::write(&db, |tx| {
-        change(tx);
-        Ok(())
-    })
-    .unwrap();
-}
-
-pub fn read_raw<const N: usize>(disk: &SimDisk, table: RecordTable<N>, id: &[u8; N]) -> Vec<u8> {
-    let db = open_database(disk.copy().open(STORE).unwrap()).unwrap();
-    let tx = db.begin_read().unwrap();
-    let record = tx.open_table(table).unwrap().get(id).unwrap().unwrap();
-    record.value().to_vec()
-}
 
 fn assert_does_not_open(disk: &SimDisk, what: &str) {
     assert!(
@@ -40,275 +17,555 @@ fn assert_does_not_open(disk: &SimDisk, what: &str) {
     );
 }
 
-/// Exchanges two records of a table.
-fn swap<const N: usize>(disk: &SimDisk, table: RecordTable<N>, a: &[u8; N], b: &[u8; N]) {
-    let (of_a, of_b) = (read_raw(disk, table, a), read_raw(disk, table, b));
-    edit(disk, |tx| {
-        let mut table = tx.open_table(table).unwrap();
-        table.insert(a, of_b.as_slice()).unwrap();
-        table.insert(b, of_a.as_slice()).unwrap();
-    });
+fn unexpected(directory: &str, name: &str) -> Problem {
+    Problem::UnexpectedName {
+        directory: directory.into(),
+        name: name.into(),
+    }
 }
 
-fn remove<const N: usize>(disk: &SimDisk, table: RecordTable<N>, id: &[u8; N]) {
-    edit(disk, |tx| {
-        tx.open_table(table).unwrap().remove(id).unwrap();
-    });
+/// What damage of any kind leaves in place of a file.
+fn damaged(contents: &[u8]) -> Vec<Vec<u8>> {
+    let flipped = |at: usize| {
+        let mut contents = contents.to_vec();
+        contents[at] ^= 1;
+        contents
+    };
+    vec![
+        vec![],
+        b"something else".to_vec(),
+        contents[..contents.len() / 2].to_vec(),
+        contents[..contents.len() - 1].to_vec(),
+        [contents, b"x"].concat(),
+        flipped(0),
+        flipped(contents.len() / 2),
+        flipped(contents.len() - 1),
+    ]
+}
+
+/// What a sudo approval needs: a phone's keys and the host key.
+fn assert_sudo_works(store: &Store<SimDisk>, sample: &Sample) {
+    assert_eq!(store.host_key().pin(), sample.store.host_key().pin());
+    assert!(store.device(&PHONE.id()).is_ok());
+    let devices: BTreeSet<_> = store
+        .devices()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(devices, [PHONE.id(), sample.emergency].into());
 }
 
 #[test]
-fn a_changed_record_is_noticed() {
+fn a_damaged_item_costs_only_that_item() {
     let sample = Sample::new();
-    let flip = |bytes: &[u8]| {
-        let mut bytes = bytes.to_vec();
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 1;
-        bytes
-    };
-
-    let changed = sample.disk.copy();
-    let id = sample.collections[0].as_bytes();
-    let record = flip(&read_raw(&changed, COLLECTIONS, id));
-    edit(&changed, |tx| {
-        let mut table = tx.open_table(COLLECTIONS).unwrap();
-        table.insert(id, record.as_slice()).unwrap();
-    });
-    assert_does_not_open(&changed, "collection");
-
-    let changed = sample.disk.copy();
-    let id = PHONE.id();
-    let record = flip(&read_raw(&changed, DEVICES, id.as_bytes()));
-    edit(&changed, |tx| {
-        let mut table = tx.open_table(DEVICES).unwrap();
-        table.insert(id.as_bytes(), record.as_slice()).unwrap();
-    });
-    assert_does_not_open(&changed, "device");
-
-    // An item's metadata, and its move to another collection.
-    let id = sample.items[0].as_bytes();
-    for move_it in [false, true] {
-        let changed = sample.disk.copy();
-        edit(&changed, |tx| {
-            let mut table = tx.open_table(ITEMS).unwrap();
-            let (collection, record) = {
-                let stored = table.get(id).unwrap().unwrap();
-                let (collection, record) = stored.value();
-                (*collection, record.to_vec())
-            };
-            let (collection, record) = if move_it {
-                (*sample.collections[1].as_bytes(), record)
-            } else {
-                (collection, flip(&record))
-            };
-            table.insert(id, (&collection, record.as_slice())).unwrap();
-        });
-        assert_does_not_open(&changed, "item");
+    let [bad, good, _] = sample.items;
+    let path = item_path(&bad);
+    for contents in damaged(&sample.disk.contents(&path)) {
+        let disk = sample.disk.copy();
+        disk.put(&path, contents.clone());
+        let mut store = open(&disk).unwrap();
+        assert_sudo_works(&store, &sample);
+        assert_eq!(store.problems().unwrap(), [Problem::UnreadableItem(bad)]);
+        assert_eq!(store.items().unwrap().len(), 2);
+        let master = PHONE.unlock(&store).unwrap();
+        assert!(store.read_secret(&master, &good).is_ok());
+        // It is not reported as missing, and nothing replaces it.
+        for result in [
+            store.read_secret(&master, &bad).map(drop),
+            store.replace_secret(&master, &bad, &metadata("x"), b"x"),
+            store.update_metadata(&master, &bad, &metadata("x")),
+        ] {
+            assert!(matches!(result, Err(StoreError::Damaged(_))), "{result:?}");
+        }
+        // A rotation would lose it, so it is refused until somebody deletes it.
+        let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert!(
+            matches!(&result, Err(StoreError::RotationBlocked(all)) if *all == [Problem::UnreadableItem(bad)])
+        );
+        assert_eq!(disk.contents(&path), contents);
+        store.delete_item(&bad).unwrap();
+        assert_eq!(store.problems().unwrap(), []);
+        store
+            .rotate(&master, &keep(sample.emergency, PASSPHRASE))
+            .unwrap();
     }
+}
 
-    // Only M opens these two, so they are noticed when it is there.
-    let changed = sample.disk.copy();
-    let record = flip(&read_raw(&changed, SECRETS, id));
-    edit(&changed, |tx| {
-        let mut table = tx.open_table(SECRETS).unwrap();
-        table.insert(id, record.as_slice()).unwrap();
-    });
-    let store = open(&changed).unwrap();
+/// Only M can tell, so it is noticed when it is there.
+#[test]
+fn a_damaged_secret_with_an_intact_label() {
+    let sample = Sample::new();
+    let [bad, good, _] = sample.items;
+    let disk = sample.disk.copy();
+    let file = disk.contents(&item_path(&bad));
+    let mut stored: records::StoredItem = records::decode(&file, "").unwrap();
+    stored.secret[20] ^= 1;
+    disk.put(&item_path(&bad), records::encode(&stored).to_vec());
+
+    let mut store = open(&disk).unwrap();
+    assert_eq!(store.items().unwrap().len(), 3);
     let master = PHONE.unlock(&store).unwrap();
     assert!(matches!(
-        store.read_secret(&master, &sample.items[0]),
+        store.read_secret(&master, &bad),
         Err(StoreError::Damaged(_))
     ));
-    assert!(store.read_secret(&master, &sample.items[1]).is_ok());
+    assert!(store.read_secret(&master, &good).is_ok());
+    let files = disk.all_contents();
+    let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+    assert!(
+        matches!(&result, Err(StoreError::RotationBlocked(all)) if *all == [Problem::UnreadableSecret(bad)])
+    );
+    assert_eq!(disk.all_contents(), files);
+}
 
-    for name in [HOST_KEY, MASTER_CHECK] {
-        let changed = sample.disk.copy();
-        edit(&changed, |tx| {
-            let mut table = tx.open_table(SINGLE).unwrap();
-            let record = flip(table.get(name).unwrap().unwrap().value());
-            table.insert(name, record.as_slice()).unwrap();
-        });
-        if name == HOST_KEY {
-            assert_does_not_open(&changed, name);
-        } else {
-            let store = open(&changed).unwrap();
-            assert!(matches!(PHONE.unlock(&store), Err(StoreError::OutdatedKey)));
+#[test]
+fn a_damaged_or_missing_collection_keeps_its_items() {
+    let sample = Sample::new();
+    let [bad, other] = sample.collections;
+    let path = collection_path(&bad);
+    let damages = damaged(&sample.disk.contents(&path)).into_iter();
+    for contents in damages.map(Some).chain([None]) {
+        let disk = sample.disk.copy();
+        let problem = match &contents {
+            Some(contents) => {
+                disk.put(&path, contents.clone());
+                Problem::UnreadableCollection(bad)
+            }
+            None => {
+                disk.take(&path);
+                Problem::MissingCollection(bad)
+            }
+        };
+        let mut store = open(&disk).unwrap();
+        assert_sudo_works(&store, &sample);
+        assert_eq!(store.problems().unwrap(), [problem]);
+        let ids: Vec<_> = store.collections().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [other]);
+
+        // Its items can still be found, read and carried over, and say where they belong.
+        let master = PHONE.unlock(&store).unwrap();
+        let items = store.items().unwrap();
+        assert_eq!(items.iter().filter(|i| i.collection == bad).count(), 2);
+        for item in &items {
+            store.read_secret(&master, &item.id).unwrap();
         }
+        let rotated = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert_eq!(rotated.is_ok(), contents.is_none(), "{rotated:?}");
+
+        // A new label repairs it.
+        store
+            .update_collection(&bad, &collection("Repaired", &["default"]))
+            .unwrap();
+        assert_eq!(store.problems().unwrap(), []);
+        assert_eq!(store.collections().unwrap().len(), 2);
+        // And it can be deleted as a whole.
+        disk.put(&path, "damaged");
+        store.delete_collection(&bad).unwrap();
+        assert_eq!(store.items().unwrap().len(), 1);
+        assert_eq!(store.problems().unwrap(), []);
     }
 }
 
 #[test]
-fn swapped_records_are_noticed() {
+fn a_damaged_device_costs_only_that_device() {
     let sample = Sample::new();
-    let [one, two, three] = sample.items.map(|id| *id.as_bytes());
+    let blob = crate::root_core::keys::InnerBlob::from_answer(PHONE.raw_blob(&sample.store));
+    let blob = blob.unwrap();
+    let path = device_path(&PHONE.id());
+    for contents in damaged(&sample.disk.contents(&path)) {
+        let disk = sample.disk.copy();
+        disk.put(&path, contents.clone());
+        let mut store = open(&disk).unwrap();
+        assert_eq!(
+            store.problems().unwrap(),
+            [Problem::UnreadableDevice(PHONE.id())]
+        );
+        let ids: Vec<_> = store.devices().unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [sample.emergency]);
+        // It can approve nothing.
+        for result in [
+            store.device(&PHONE.id()).map(drop),
+            store.open_inner_blob(&PHONE.id(), &blob).map(drop),
+        ] {
+            assert!(matches!(result, Err(StoreError::Damaged(_))), "{result:?}");
+        }
+        let master = store
+            .open_emergency(&sample.emergency, &passphrase(PASSPHRASE))
+            .unwrap();
+        assert_eq!(super::support::contents(&store, &master).items.len(), 3);
+        assert!(matches!(
+            store.rotate(&master, &keep(sample.emergency, PASSPHRASE)),
+            Err(StoreError::RotationBlocked(_))
+        ));
+        assert_eq!(disk.contents(&path), contents);
+
+        // Pairing it again, with the same key or a new one, and removing it, all work. But it does
+        // not count as a device that is left.
+        assert!(matches!(
+            store.revoke_device(&sample.emergency),
+            Err(StoreError::LastDevice)
+        ));
+        store.add_device(&master, PHONE.new_device(), None).unwrap();
+        assert!(PHONE.unlock(&store).is_ok());
+        disk.put(&path, contents);
+        store
+            .add_device(&master, OTHER_PHONE.new_device(), Some(&PHONE.id()))
+            .unwrap();
+        assert_eq!(store.problems().unwrap(), []);
+        assert!(OTHER_PHONE.unlock(&store).is_ok());
+    }
+}
+
+/// Phone approval for sudo must not depend on the secrets at all.
+#[test]
+fn sudo_works_without_any_secret_or_collection() {
+    let sample = Sample::new();
+    let paths: Vec<_> = sample
+        .items
+        .iter()
+        .map(item_path)
+        .chain(sample.collections.iter().map(collection_path))
+        .collect();
+
+    let disk = sample.disk.copy();
+    for path in &paths {
+        disk.put(path, "damaged");
+    }
+    let store = open(&disk).unwrap();
+    assert_sudo_works(&store, &sample);
+    assert_eq!(store.problems().unwrap().len(), 5);
+    assert!(store.items().unwrap().is_empty());
+
+    let disk = sample.disk.copy();
+    for path in &paths {
+        disk.take(path);
+    }
+    assert_sudo_works(&open(&disk).unwrap(), &sample);
+
+    // Even the folders, and the check value.
+    let disk = sample.disk.copy();
+    for name in ["items", "collections", "master_check"] {
+        disk.take(&format!("{STORE}/{name}"));
+    }
+    let mut store = open(&disk).unwrap();
+    assert_sudo_works(&store, &sample);
+    assert_eq!(
+        store.problems().unwrap(),
+        [
+            Problem::UnusableCheckValue,
+            Problem::UnusableFolder(Kind::Collections),
+            Problem::UnusableFolder(Kind::Items),
+        ]
+    );
+    let master = PHONE.unlock(&sample.store).unwrap();
+    assert!(store.create_collection(&collection("x", &[])).is_err());
+    assert!(store
+        .rotate(&master, &keep(sample.emergency, PASSPHRASE))
+        .is_err());
+
+    // A disk that reads but cannot confirm anything in them.
+    for directory in ["store/items", "store/collections"] {
+        let disk = sample.disk.copy();
+        disk.fail_syncs_of(Some(directory));
+        assert_sudo_works(&open(&disk).unwrap(), &sample);
+    }
+}
+
+#[test]
+fn without_the_host_key_or_the_devices_it_does_not_open() {
+    let sample = Sample::new();
+    for contents in damaged(&sample.disk.contents(HOST_KEY)) {
+        let disk = sample.disk.copy();
+        disk.put(HOST_KEY, contents);
+        assert_does_not_open(&disk, "host key");
+    }
+    for path in [HOST_KEY, "store/devices"] {
+        let disk = sample.disk.copy();
+        disk.take(path);
+        assert_does_not_open(&disk, path);
+    }
+
+    let other = Sample::new();
+    let disk = sample.disk.copy();
+    disk.put(SEALED_LOCAL_KEY, other.disk.contents(SEALED_LOCAL_KEY));
+    assert_does_not_open(&disk, "local key");
+}
+
+#[test]
+fn without_the_check_value_no_secret_is_released() {
+    let sample = Sample::new();
+    let changes = damaged(&sample.disk.contents(MASTER_CHECK)).into_iter();
+    for change in changes.map(Some).chain([None]) {
+        let disk = sample.disk.copy();
+        match change {
+            Some(contents) => disk.put(MASTER_CHECK, contents),
+            None => disk.take(MASTER_CHECK),
+        }
+        let store = open(&disk).unwrap();
+        assert_sudo_works(&store, &sample);
+        assert!(matches!(
+            PHONE.unlock(&store),
+            Err(StoreError::Damaged(_) | StoreError::OutdatedKey)
+        ));
+        // It must not look like a new store: that would lose every secret.
+        let files = disk.all_contents();
+        assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
+        assert_eq!(disk.all_contents(), files);
+    }
+
+    // The same if every device is gone.
+    let disk = sample.disk.copy();
+    for id in [PHONE.id(), sample.emergency] {
+        disk.take(&device_path(&id));
+    }
+    let store = open(&disk).unwrap();
+    assert_eq!(store.problems().unwrap(), [Problem::NoDevice]);
+    assert!(matches!(
+        store.enrol_first_device(PHONE.new_device()),
+        Err(StoreError::AlreadyInitialised)
+    ));
+    disk.take(MASTER_CHECK);
+    assert!(matches!(
+        open(&disk).unwrap().enrol_first_device(PHONE.new_device()),
+        Err(StoreError::Damaged(_))
+    ));
+}
+
+#[test]
+fn unexpected_files_are_left_alone() {
+    let sample = Sample::new();
+    let id = sample.items[0].to_string();
+    let strays = [
+        ("store", "notes"),
+        ("store/items", "notes.txt"),
+        // Almost our names.
+        ("store/items", &id[1..]),
+        ("store/items", &id.to_uppercase()),
+        ("store/items", &format!("{id}.new.new")),
+        ("store/items", &format!("{id}.bak")),
+        ("store/collections", "x.new"),
+        ("store/devices", &id),
+        (".", "store.redb"),
+    ];
+    for (directory, name) in strays {
+        let disk = sample.disk.copy();
+        let path = match directory {
+            "." => name.to_owned(),
+            _ => format!("{directory}/{name}"),
+        };
+        disk.put(&path, "a stray file");
+        let mut store = open(&disk).unwrap();
+        assert_eq!(store.problems().unwrap(), [unexpected(directory, name)]);
+        assert_eq!(store.items().unwrap().len(), 3);
+        assert_sudo_works(&store, &sample);
+        let master = PHONE.unlock(&store).unwrap();
+        // The folder is replaced as a whole, so nothing in it may be forgotten.
+        let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert_eq!(result.is_ok(), directory == ".", "{path}: {result:?}");
+        assert_eq!(disk.contents(&path), b"a stray file");
+    }
+
+    // One that turns up in a folder that is being deleted is not deleted either.
+    let disk = sample.disk.copy();
+    disk.put("store.new", "a stray file");
+    let mut store = open(&disk).unwrap();
+    assert_eq!(store.problems().unwrap(), [unexpected(".", "store.new")]);
+    let master = PHONE.unlock(&store).unwrap();
+    assert!(store
+        .rotate(&master, &keep(sample.emergency, PASSPHRASE))
+        .is_err());
+    assert_eq!(disk.contents("store.new"), b"a stray file");
+}
+
+#[test]
+fn unfinished_files_are_removed() {
+    let sample = Sample::new();
+    let before = sample.disk.all_contents();
+    let paths = [
+        item_path(&sample.items[0]),
+        collection_path(&CollectionId::from_bytes([1; 16])),
+        device_path(&PHONE.id()),
+    ];
+    for path in &paths {
+        sample.disk.put(&format!("{path}.new"), "half a fi");
+    }
+    // Also by the next write, without a restart.
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let [item, ..] = sample.items;
+    let value = sample.store.read_secret(&master, &item).unwrap();
+    let store = &sample.store;
+    store
+        .replace_secret(&master, &item, &metadata("one"), &value)
+        .unwrap();
+    assert_eq!(sample.disk.files().len(), before.len() + 2);
+    open(&sample.disk).unwrap();
+    assert!(sample.disk.files().iter().eq(before.keys()));
+}
+
+/// Every record is bound to the name of its file, and to the kind of its folder.
+#[test]
+fn swapped_files_are_noticed() {
+    let sample = Sample::new();
+    let [one, two, three] = sample.items;
+    let [a, b] = sample.collections;
+    let (phone, emergency) = (PHONE.id(), sample.emergency);
 
     // In the same collection, and across two.
     for other in [two, three] {
-        let swapped = sample.disk.copy();
-        swap(&swapped, SECRETS, &one, &other);
-        let store = open(&swapped).unwrap();
-        let master = PHONE.unlock(&store).unwrap();
-        assert!(matches!(
-            store.read_secret(&master, &sample.items[0]),
-            Err(StoreError::Damaged(_))
-        ));
-
-        let swapped = sample.disk.copy();
-        edit(&swapped, |tx| {
-            let mut table = tx.open_table(ITEMS).unwrap();
-            let mut read = |id: &[u8; 16]| {
-                let stored = table.remove(id).unwrap().unwrap();
-                let (collection, record) = stored.value();
-                (*collection, record.to_vec())
-            };
-            let (of_one, of_other) = (read(&one), read(&other));
-            table
-                .insert(&one, (&of_other.0, of_other.1.as_slice()))
-                .unwrap();
-            table
-                .insert(&other, (&of_one.0, of_one.1.as_slice()))
-                .unwrap();
-        });
-        assert_does_not_open(&swapped, "items");
+        let disk = sample.disk.copy();
+        disk.swap(&item_path(&one), &item_path(&other));
+        let problems = open(&disk).unwrap().problems().unwrap();
+        let expected: BTreeSet<ItemId> = [one, other].into();
+        let expected: Vec<_> = expected.into_iter().map(Problem::UnreadableItem).collect();
+        assert_eq!(problems, expected);
     }
 
-    let swapped = sample.disk.copy();
-    let [a, b] = sample.collections.map(|id| *id.as_bytes());
-    swap(&swapped, COLLECTIONS, &a, &b);
-    assert_does_not_open(&swapped, "collections");
+    let disk = sample.disk.copy();
+    disk.swap(&collection_path(&a), &collection_path(&b));
+    let store = open(&disk).unwrap();
+    assert!(store.collections().unwrap().is_empty());
+    assert_eq!(store.problems().unwrap().len(), 2);
 
-    let swapped = sample.disk.copy();
-    let (phone, emergency) = (PHONE.id(), sample.emergency);
-    swap(&swapped, DEVICES, phone.as_bytes(), emergency.as_bytes());
-    assert_does_not_open(&swapped, "devices");
+    let disk = sample.disk.copy();
+    disk.swap(&device_path(&phone), &device_path(&emergency));
+    let store = open(&disk).unwrap();
+    assert!(store.devices().unwrap().is_empty());
+    assert!(store.problems().unwrap().contains(&Problem::NoDevice));
+
+    // Between folders, under a name that is right there.
+    let disk = sample.disk.copy();
+    let as_item = ItemId::from_bytes(*a.as_bytes());
+    let as_collection = CollectionId::from_bytes(*one.as_bytes());
+    disk.put(&item_path(&as_item), disk.contents(&collection_path(&a)));
+    disk.put(
+        &collection_path(&as_collection),
+        disk.contents(&item_path(&one)),
+    );
+    let store = open(&disk).unwrap();
+    assert_eq!(
+        store.problems().unwrap(),
+        [
+            Problem::UnreadableCollection(as_collection),
+            Problem::UnreadableItem(as_item),
+        ]
+    );
+
+    // From one store to another with the same ids.
+    let other = Sample::new();
+    let disk = sample.disk.copy();
+    disk.put(
+        &device_path(&phone),
+        other.disk.contents(&device_path(&phone)),
+    );
+    assert_eq!(
+        open(&disk).unwrap().problems().unwrap(),
+        [Problem::UnreadableDevice(phone)]
+    );
 }
 
+/// The parts of one item's file belong together, and to no other item.
 #[test]
-fn an_old_label_put_back_makes_the_secret_unreadable() {
+fn swapped_parts_of_files_are_noticed() {
     let sample = Sample::new();
-    let old = sample.disk.copy();
+    let [one, two, _] = sample.items;
+    let read = |id| -> records::StoredItem {
+        records::decode(&sample.disk.contents(&item_path(id)), "").unwrap()
+    };
+    let assert_refused = |stored: records::StoredItem, label_opens: bool| {
+        let disk = sample.disk.copy();
+        disk.put(&item_path(&one), records::encode(&stored).to_vec());
+        let store = open(&disk).unwrap();
+        let master = PHONE.unlock(&store).unwrap();
+        assert_eq!(store.items().unwrap().len(), 2 + usize::from(label_opens));
+        assert!(matches!(
+            store.read_secret(&master, &one),
+            Err(StoreError::Damaged(_))
+        ));
+        assert!(store.read_secret(&master, &two).is_ok());
+    };
+    // Another's secret, another's label, and a move to another collection.
+    let mut stored = read(&one);
+    stored.secret = read(&two).secret;
+    assert_refused(stored, true);
+    let mut stored = read(&one);
+    stored.metadata = read(&two).metadata;
+    assert_refused(stored, false);
+    let mut stored = read(&one);
+    stored.collection = *sample.collections[1].as_bytes();
+    assert_refused(stored, false);
+
+    // An earlier label with the present secret.
+    let mut old = read(&one);
     let master = PHONE.unlock(&sample.store).unwrap();
-    let [id, ..] = sample.items;
     sample
         .store
-        .update_metadata(&master, &id, &metadata("new label"))
+        .update_metadata(&master, &one, &metadata("new label"))
         .unwrap();
-    drop(sample.store);
+    old.secret = read(&one).secret;
+    assert_refused(old, true);
+}
 
-    let mixed = sample.disk.copy();
-    let db = open_database(old.open(STORE).unwrap()).unwrap();
-    let old_items = db.begin_read().unwrap().open_table(ITEMS).unwrap();
-    edit(&mixed, |tx| {
-        let stored = old_items.get(id.as_bytes()).unwrap().unwrap();
-        let mut table = tx.open_table(ITEMS).unwrap();
-        table.insert(id.as_bytes(), stored.value()).unwrap();
-    });
-    let store = open(&mixed).unwrap();
-    let master = PHONE.unlock(&store).unwrap();
+/// The user approved what the memory says. If the file says something else by now, its secret is
+/// not what they approved.
+#[test]
+fn a_file_that_changes_behind_the_store_is_refused() {
+    let sample = Sample::new();
+    let [id, ..] = sample.items;
+    let old = sample.disk.contents(&item_path(&id));
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let store = &sample.store;
+    store
+        .replace_secret(&master, &id, &metadata("new label"), b"new")
+        .unwrap();
+    sample.disk.put(&item_path(&id), old);
     assert!(matches!(
         store.read_secret(&master, &id),
         Err(StoreError::Damaged(_))
     ));
-}
-
-#[test]
-fn a_missing_record_is_noticed() {
-    let sample = Sample::new();
-    let item = *sample.items[0].as_bytes();
-    let disk = sample.disk.copy();
-    remove(&disk, SECRETS, &item);
-    assert_does_not_open(&disk, "secret");
-
-    let disk = sample.disk.copy();
-    edit(&disk, |tx| {
-        tx.open_table(ITEMS).unwrap().remove(&item).unwrap();
-    });
-    assert_does_not_open(&disk, "item");
-
-    let disk = sample.disk.copy();
-    remove(&disk, COLLECTIONS, sample.collections[0].as_bytes());
-    assert_does_not_open(&disk, "collection");
-
-    let disk = sample.disk.copy();
-    remove(&disk, DEVICES, PHONE.id().as_bytes());
-    remove(&disk, DEVICES, sample.emergency.as_bytes());
-    assert_does_not_open(&disk, "devices");
-
-    for name in [HOST_KEY, MASTER_CHECK] {
-        let disk = sample.disk.copy();
-        edit(&disk, |tx| {
-            tx.open_table(SINGLE).unwrap().remove(name).unwrap();
-        });
-        assert_does_not_open(&disk, name);
-    }
-}
-
-#[test]
-fn another_local_key_opens_nothing() {
-    let sample = Sample::new();
-    let other = Sample::new();
-    drop((sample.store, other.store));
-    sample.disk.replace(
-        crate::root_core::store::SEALED_LOCAL_KEY,
-        other
-            .disk
-            .contents(crate::root_core::store::SEALED_LOCAL_KEY),
+    assert!(store
+        .update_metadata(&master, &id, &metadata("other"))
+        .is_err());
+    // It is a complete older item, so after a restart nothing can tell (8).
+    let store = open(&sample.disk).unwrap();
+    assert_eq!(
+        *store.read_secret(&master, &id).unwrap(),
+        b"secret value one"
     );
-    assert_does_not_open(&sample.disk, "local key");
 }
 
-/// Damage anywhere in the file is an error or has no effect. It never gives other contents.
+/// Two collections with one alias, each correctly encrypted, as after restoring one file.
 #[test]
-fn a_damaged_file_never_gives_other_contents() {
+fn an_alias_of_two_collections_belongs_to_one() {
     let sample = Sample::new();
-    let before = contents(&sample.store, &PHONE.unlock(&sample.store).unwrap());
-    drop(sample.store);
-    let file = sample.disk.contents(STORE);
-    let is_noticed = |file: Vec<u8>| {
-        let disk = sample.disk.copy();
-        disk.replace(STORE, file);
-        let Ok(store) = open(&disk) else { return true };
-        let Ok(master) = PHONE.unlock(&store) else {
-            return true;
-        };
-        assert_eq!(contents(&store, &master), before);
-        false
-    };
-
-    for file in [
-        &[][..],
-        b"not a database",
-        &file[..file.len() / 2],
-        &file[..4096],
-    ] {
-        assert!(is_noticed(file.to_vec()));
-    }
-    // Every bit of the header, and several bytes of each page after it that is in use: records,
-    // trees and lists of free pages.
-    let header = (0..512 * 8).map(|bit| (bit / 8, 1 << (bit % 8)));
-    let used = (512..file.len()).filter(|at| file[*at] != 0).step_by(97);
-    let noticed = header
-        .chain(used.map(|at| (at, 0x10)))
-        .filter(|(at, change)| {
-            let mut file = file.clone();
-            file[*at] ^= change;
-            is_noticed(file)
-        })
-        .count();
-    assert!(noticed > 100, "only {noticed} were noticed");
-}
-
-/// Two collections with one alias, each correctly encrypted.
-#[test]
-fn an_alias_of_two_collections_is_noticed() {
-    let sample = Sample::new();
-    drop(sample.store);
     let keys = host_keys_of(&sample.disk);
-    let id = sample.collections[1];
-    let info = collection("Other", &["default"]);
-    let sealed = keys.seal_collection(&id, &records::encode(&info)).unwrap();
-    edit(&sample.disk, |tx| {
-        let mut table = tx.open_table(COLLECTIONS).unwrap();
-        table.insert(id.as_bytes(), sealed.as_slice()).unwrap();
-    });
-    assert_does_not_open(&sample.disk, "alias");
+    let mut ids = sample.collections;
+    ids.sort();
+    for id in ids {
+        let info = collection("Same", &["default"]);
+        let sealed = keys.seal_collection(&id, &records::encode(&info)).unwrap();
+        sample.disk.put(&collection_path(&id), sealed);
+    }
+    let store = open(&sample.disk).unwrap();
+    assert_eq!(store.collections().unwrap()[0].id, ids[0]);
+    assert_eq!(
+        store.problems().unwrap(),
+        [Problem::UnreadableCollection(ids[1])]
+    );
+    store
+        .update_collection(&ids[1], &collection("Other", &[]))
+        .unwrap();
+    assert_eq!(store.problems().unwrap(), []);
+}
+
+#[test]
+fn names_are_parsed_strictly() {
+    use crate::root_core::ids::parse_hex;
+    let id = DeviceId::from_bytes([0xa9; 32]);
+    assert_eq!(parse_hex(&id.to_string()), Some([0xa9; 32]));
+    for name in [
+        "", "a", "a9", "A9A9", "a9a9 ", "+9a9", "a9g9", "a9a9a9", "é9a",
+    ] {
+        assert_eq!(parse_hex::<2>(name), None, "{name}");
+    }
 }

@@ -126,8 +126,8 @@ metadata = compact(
         "modified": 1766800000000,
     }
 )
-seal("item", metadata_key, metadata, b"alohomora item", ITEM_ID, COLLECTION_ID)
-seal(
+item = seal("item", metadata_key, metadata, b"alohomora item", ITEM_ID, COLLECTION_ID)
+secret = seal(
     "secret",
     derive(MASTER_KEY, "alohomora secret key"),
     b"correct horse battery staple",
@@ -223,6 +223,10 @@ seal(
     EMERGENCY_ID,
 )
 
+item_file = compact(
+    {"collection": b64(COLLECTION_ID), "metadata": b64(item), "secret": b64(secret)}
+)
+
 vectors = {
     "localKey": LOCAL_KEY.hex(),
     "masterKey": MASTER_KEY.hex(),
@@ -241,6 +245,7 @@ vectors = {
         "record": emergency_record.hex(),
     },
     "records": records,
+    "itemFile": item_file.decode(),
 }
 output = Path(__file__).parent / "storage_vectors.json"
 output.write_text(json.dumps(vectors, indent=2, ensure_ascii=False) + "\n")
