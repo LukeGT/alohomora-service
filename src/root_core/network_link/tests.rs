@@ -36,6 +36,13 @@ impl Phones for Recorder {
     }
 }
 
+async fn ended(end: JoinHandle<LinkError>) -> LinkError {
+    timeout(Duration::from_secs(60), end)
+        .await
+        .expect("the core did not end the connection")
+        .unwrap()
+}
+
 struct Hostile {
     stream: UnixStream,
     events: mpsc::UnboundedReceiver<(Link, Event)>,
@@ -107,10 +114,7 @@ impl Hostile {
 
     /// Why the core ended the connection, and all that it still sent.
     async fn end(mut self) -> (LinkError, Vec<u8>, Vec<Event>) {
-        let end = timeout(Duration::from_secs(60), self.end)
-            .await
-            .expect("the core did not end the connection")
-            .unwrap();
+        let end = ended(self.end).await;
         let mut rest = Vec::new();
         // The core may have closed it with bytes unread, which is a reset.
         let _ = self.stream.read_to_end(&mut rest).await;
@@ -444,7 +448,7 @@ async fn it_may_disappear_at_any_point() {
         } = Hostile::new().await;
         stream.write_all(&session[..sent]).await.unwrap();
         drop(stream);
-        let error = end.await.unwrap();
+        let error = ended(end).await;
         // If it is gone before the answer, the core may notice that first.
         assert!(
             matches!(
@@ -499,7 +503,7 @@ async fn one_that_does_not_read_is_cut_off() {
         longest < SEND_TIMEOUT + Duration::from_secs(1),
         "{longest:?}"
     );
-    let error = hostile.end.await.unwrap();
+    let error = ended(hostile.end).await;
     assert!(matches!(error, LinkError::NotReading), "{error}");
 }
 
@@ -529,7 +533,7 @@ async fn one_that_reads_slowly_holds_nobody_up_for_longer() {
         longest < SEND_TIMEOUT + Duration::from_secs(1),
         "{longest:?}"
     );
-    let error = end.await.unwrap();
+    let error = ended(end).await;
     assert!(matches!(error, LinkError::NotReading), "{error}");
     reading.abort();
 }
@@ -573,6 +577,26 @@ async fn one_that_does_not_answer_a_wake_is_cut_off() {
     assert!(matches!(error, LinkError::WakeUnanswered), "{error}");
     let told = [Event::WakeUnanswered(WakeId(1)), Event::LinkDown];
     assert!(events.ends_with(&told), "{events:?}");
+}
+
+#[tokio::test]
+async fn the_core_pauses_before_the_next_connection() {
+    let directory = scratch_directory();
+    let path = directory.join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (record, _events) = mpsc::unbounded_channel();
+    let core = tokio::spawn(async move {
+        let key = HostKey::generate().unwrap();
+        match serve(&listener, this_user(), &key, &relay(), &Recorder(record)).await {}
+    });
+    let start = Instant::now();
+    for _ in 0..3 {
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        read_frame::<ToNetwork>(&mut stream).await.unwrap();
+    }
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    core.abort();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Neither faster nor slower than one connection that lasts.
