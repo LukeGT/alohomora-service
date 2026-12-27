@@ -289,6 +289,37 @@ fn only_a_push_that_may_have_arrived_counts() {
     }
 }
 
+#[test]
+fn under_a_limit_the_requests_that_were_never_heard_of_come_first() {
+    let settings = Settings {
+        requests_per_minute: 100,
+        ..Settings::default()
+    };
+    let mut run = Run::with(settings);
+    let ask = |run: &mut Run, count| (0..count).map(|_| run.ask()).collect::<Vec<_>>();
+    ask(&mut run, 3);
+    run.until(60);
+    let new = ask(&mut run, 5);
+    run.until(61);
+    // Three are due again, five for the first time, and seven may go.
+    assert_eq!(run.urgent_wakes(), [&[1; 3][..], &[61; 7]].concat());
+    for request in new {
+        assert_eq!(run.times_of(&Effect::Status(request, Status::Sent)), [61]);
+    }
+}
+
+#[test]
+fn a_connected_phone_is_not_woken_whatever_it_says() {
+    let mut run = Run::new();
+    run.step(Event::Connected(ConnectionId(1), PHONE));
+    run.ask();
+    run.until(30);
+    assert_eq!(run.wakes(), []);
+    // It went without a word, so it may not have the request.
+    run.step(Event::Gone(ConnectionId(1)));
+    assert_eq!(run.urgent_wakes(), [30]);
+}
+
 /// An outage must not use up what may be sent after it.
 #[test]
 fn what_was_never_sent_is_not_held_against_the_user() {

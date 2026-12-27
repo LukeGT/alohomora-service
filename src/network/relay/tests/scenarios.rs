@@ -327,13 +327,18 @@ async fn the_last_thing_that_a_phone_says_arrives(kind: Kind) {
 
 async fn a_stopping_core_says_goodbye(kind: Kind) {
     let mut world = World::new(kind).await;
-    let ticket = world.ask(sudo()).await;
+    let mut tickets = Vec::new();
+    for _ in 0..5 {
+        tickets.push(world.ask(sudo()).await);
+    }
     let mut session = world.way.connect(&PHONE).await.unwrap();
-    session.fetch().await;
+    assert_eq!(session.list().await.len(), 5);
     world.requests.stop().await;
-    assert_eq!(session.settled().await.outcome(), Outcome::Cancelled);
+    for ticket in tickets {
+        assert_eq!(session.settled().await.outcome(), Outcome::Cancelled);
+        assert!(matches!(ticket.ended().await, Ended::Cancelled));
+    }
     assert!(session.next().await.is_none());
-    assert!(matches!(ticket.ended().await, Ended::Cancelled));
     // The work is done once the phone is gone, and nobody can ask any more.
     let end = timeout(Duration::from_secs(5), &mut world.worker).await;
     end.expect("it went on").unwrap().unwrap();

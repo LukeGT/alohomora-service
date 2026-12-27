@@ -6,7 +6,12 @@ use alohomora_protocol::{
     host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, Shown,
 };
 use rustix::process::geteuid;
-use tokio::{net::UnixStream, sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    net::UnixStream,
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
 
 use super::{
     super::*,
@@ -34,6 +39,7 @@ struct Hostile {
     host: Vec<u8>,
     /// Everything that the core sent.
     received: Vec<u8>,
+    worker: JoinHandle<io::Result<()>>,
     _tasks: JoinSet<()>,
 }
 
@@ -48,7 +54,6 @@ impl Hostile {
         let (stream, core) = UnixStream::pair().unwrap();
         let (requests, worker) = Requests::new(store.clone(), Settings::default());
         let mut tasks = JoinSet::new();
-        tasks.spawn(async { drop(worker.await) });
         tasks.spawn({
             let (requests, store) = (requests.clone(), store.clone());
             async move {
@@ -65,6 +70,7 @@ impl Hostile {
             host: store.host_key().public_key().unwrap(),
             store,
             received: Vec::new(),
+            worker: tokio::spawn(worker),
             _tasks: tasks,
         };
         assert!(matches!(hostile.next().await, ToNetwork::Welcome { .. }));
@@ -311,6 +317,22 @@ async fn a_request_ends_with_its_requester() {
     let (ticket, _) = hostile.asked(sudo()).await;
     drop(ticket);
     assert_eq!(hostile.outcome().await, Outcome::Cancelled);
+}
+
+#[tokio::test]
+async fn a_core_that_stops_waits_until_the_phones_are_gone() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let (ticket, _) = hostile.asked(sudo()).await;
+    hostile.requests.stop().await;
+    assert_eq!(hostile.outcome().await, Outcome::Cancelled);
+    assert!(matches!(ticket.ended().await, Ended::Cancelled));
+    let wait = timeout(Duration::from_millis(300), &mut hostile.worker).await;
+    assert!(wait.is_err(), "it did not wait");
+    let connection = PHONES_CONNECTION;
+    hostile.send(FromNetwork::PhoneGone { connection }).await;
+    let end = timeout(Duration::from_secs(10), &mut hostile.worker).await;
+    end.expect("it went on").unwrap().unwrap();
 }
 
 fn sleeping_process() -> Child {

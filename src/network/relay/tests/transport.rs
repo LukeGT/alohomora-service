@@ -239,6 +239,17 @@ async fn a_wake_that_the_relay_never_got_is_given_up_and_not_sent_later() {
     assert_eq!(play.result().await, (2, WakeOutcome::Sent));
 }
 
+/// Otherwise the phone could come before the relay knows its token.
+#[tokio::test(start_paused = true)]
+async fn the_relay_hears_who_may_connect_before_anybody_is_woken() {
+    for _ in 0..20 {
+        let mut play = Play::new();
+        play.wake(1);
+        // This looks at the order.
+        assert_eq!(play.registered().await.wake().await, 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wake_that_the_relay_got_may_have_been_sent() {
     let mut play = Play::new();
