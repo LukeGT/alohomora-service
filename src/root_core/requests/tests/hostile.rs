@@ -320,35 +320,52 @@ fn sleeping_process() -> Child {
         .unwrap()
 }
 
-/// The answer is there before the core has noticed that the requester is gone. That is certain here:
-/// everything runs in one thread, and the requester ends while the core judges another answer.
+/// The answer is there before the core has noticed that the requester is gone. So this asks the check
+/// itself: which of the two the core hears first is chance.
 #[tokio::test]
 async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_count() {
-    let mut hostile = Hostile::new().await;
-    hostile.connect(PHONES_CONNECTION, &PHONE).await;
-    let child = sleeping_process();
-    let asks = Question {
+    let settings = Settings::default();
+    let mut worker = Worker {
+        store: Arc::new(Sample::new().store),
+        lifetime: settings.lifetime,
+        state: RequestsState::new(settings),
+        link: None,
+        leaving: JoinSet::new(),
+    };
+    let mut child = sleeping_process();
+    let question = Question {
         process: process(child.id()),
         ..sudo()
     };
-    let (ticket, shows) = hostile.asked(asks).await;
-    let child = std::sync::Mutex::new(child);
-    let other = Question {
-        is_unchanged: Box::new(move || {
-            let mut child = child.lock().unwrap();
-            child.kill().unwrap();
-            // Its number is free after this.
-            child.wait().is_ok()
-        }),
-        ..sudo()
+    let _ticket = worker.ask(question).await.unwrap();
+    let device = PHONE.id();
+    let prepared = &worker
+        .state
+        .prepared(worker.state.newest())
+        .unwrap()
+        .prepared;
+    let pending = prepared
+        .pending_for(&device, Duration::from_secs(1))
+        .unwrap();
+    let message: HostMessage = load(pending.as_bytes()).unwrap();
+    let Some(Body::Pending(pending)) = message.body else {
+        panic!("not a request");
     };
-    let (other_ticket, other_shows) = hostile.asked(other).await;
-    let answers = [other_shows.approve(&PHONE), shows.approve(&PHONE)];
-    for answer in answers {
-        hostile.say(PHONES_CONNECTION, answer).await;
-    }
-    assert!(matches!(other_ticket.ended().await, Ended::Approved(_)));
-    assert!(matches!(ticket.ended().await, Ended::Cancelled));
+    let host = worker.store.host_key().public_key().unwrap();
+    let answer = check(&PHONE, &host, pending).unwrap().approve(&PHONE);
+    let phone = PhoneConnection {
+        id: PHONES_CONNECTION,
+        pin: PhonePin(PHONE.phone.transport_key.pin()),
+    };
+
+    let verdict = worker.judge(phone, &device, &answer).unwrap();
+    assert_eq!(verdict.outcome, Outcome::Approved);
+    child.kill().unwrap();
+    // Its number is free after this.
+    child.wait().unwrap();
+    let verdict = worker.judge(phone, &device, &answer).unwrap();
+    assert_eq!(verdict.outcome, Outcome::Cancelled);
+    assert!(verdict.approval.is_none());
 }
 
 #[tokio::test]
