@@ -11,7 +11,7 @@ use super::{
     },
     folder::{self, Folder, Items, Problem},
     next,
-    records::{Device, DeviceRecord},
+    records::Device,
     State, Store, NEW_STORE, STORE,
 };
 
@@ -51,6 +51,7 @@ impl<D: Disk> Store<D> {
         let folder = self.folder();
         folder.require_current(&self.keys, current)?;
         folder.clean_all();
+        self.finish_replacements();
         folder.require_complete(&self.keys, &state.items)?;
         let devices = folder.devices(&self.keys)?;
         // Asked again, in case one could be read a moment ago: it would be dropped without a word.
@@ -238,12 +239,7 @@ impl<D: Disk> Store<D> {
         }
 
         for (id, device) in devices {
-            // The new folder has no file of a device that was replaced.
-            let record = DeviceRecord {
-                device: device.clone(),
-                replaces: None,
-            };
-            new.create(id, &self.keys.seal_device(id, &record)?)?;
+            new.create(id, &self.keys.seal_device(id, device)?)?;
             old.copy_address(new, id)?;
         }
         new.create_check(&self.keys, &new_master.make_check(self.keys.pin())?)?;

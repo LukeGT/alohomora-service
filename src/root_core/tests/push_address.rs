@@ -89,6 +89,20 @@ fn a_replaced_device_gets_none_even_if_its_file_is_left() {
     let result = sample.store.set_push_address(&PHONE.id(), &another());
     assert!(matches!(result, Err(StoreError::NotFound(_))));
     assert_eq!(sample.disk.all_contents(), before);
+
+    // The new one has its own, although its file does not have its plain name yet.
+    let id = OTHER_PHONE.id();
+    sample.store.set_push_address(&id, &another()).unwrap();
+    let store = open(&sample.disk).unwrap();
+    assert!(!sample.disk.files().contains(&device_path(&id)));
+    assert_eq!(store.push_address(&id).unwrap(), another());
+    sample.disk.fail_removal_of(None);
+    for disk in [&sample.disk, &sample.disk.copy()] {
+        let store = open(disk).unwrap();
+        assert!(disk.files().contains(&device_path(&id)));
+        assert_eq!(store.push_address(&id).unwrap(), another());
+        assert_eq!(addresses(&disk.files()), 1);
+    }
 }
 
 #[test]

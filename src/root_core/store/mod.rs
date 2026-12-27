@@ -21,7 +21,7 @@
 //! | Operation | How | After a crash |
 //! | --- | --- | --- |
 //! | [`Store::create`], [`Store::enrol_first_device`], [`Store::rotate`] | A complete new folder takes its place in one step | Before or after |
-//! | [`Store::add_device`] that replaces one | Writes the new device, which says whom it replaces, then removes the old | Before or after. The next start removes a file that is left |
+//! | [`Store::add_device`] that replaces one | Writes the new device under a name with both ids, removes the old one, then gives the new one its plain name | Before or after: the first name is enough to refuse the old device. The next start does the rest |
 //! | [`Store::delete_collection`] | Removes the items, then the collection | Before, after, or the collection with fewer items. Never an item without its collection |
 //!
 //! So the check value, the host key and the device records always belong together.
@@ -49,7 +49,7 @@ use super::{
     Result, StoreError,
 };
 use folder::{Folder, Items, PushAddressId, RecordId};
-use records::{DeviceRecord, PushAddress};
+use records::PushAddress;
 use sealing::{HostKeys, ItemRecord};
 
 use crate::boundary::FirebaseId;
@@ -202,11 +202,9 @@ impl<D: Disk> Store<D> {
             log::warn!("Could not delete {NEW_STORE}: {error}");
         }
         folder.clean_all();
-        if let Err(error) = folder.finish_replacements(&keys) {
-            log::error!("Could not delete a device that was replaced: {error}");
-        }
         // Reading the names, and then each file, is what the first use does.
         let store = Self::with_items(disk, keys, Unread::Folder);
+        store.finish_replacements();
         match store.problems() {
             Ok(problems) => {
                 for problem in problems {
@@ -227,6 +225,13 @@ impl<D: Disk> Store<D> {
                 unread,
                 closed: false,
             }),
+        }
+    }
+
+    /// Whatever cannot be finished is one of [`Self::problems`]. The old device stays refused.
+    fn finish_replacements(&self) {
+        if let Err(error) = self.folder().finish_replacements(&self.keys) {
+            log::error!("Could not finish the replacement of a device: {error}");
         }
     }
 
@@ -336,28 +341,35 @@ impl<D: Disk> Store<D> {
         let _state = self.write()?;
         let folder = self.folder();
         folder.require_current(&self.keys, master)?;
-        folder.finish_replacements(&self.keys)?;
+        self.finish_replacements();
         if let Some(old) = replaces {
-            if !folder.exists(old)? {
+            if !folder.device_exists(old)? {
                 return Err(StoreError::NotFound("device"));
             }
         }
-        if replaces != Some(&id) && folder.device(&self.keys, &id).is_ok() {
-            return Err(StoreError::DeviceExists);
+        if replaces != Some(&id) {
+            match folder.device(&self.keys, &id) {
+                Ok(_) => return Err(StoreError::DeviceExists),
+                // It may be intact.
+                Err(error @ StoreError::File { .. }) => return Err(error),
+                Err(_) => {}
+            }
         }
-        let record = DeviceRecord {
-            device,
-            replaces: replaces.copied().filter(|old| *old != id),
+        folder.settle_both(&id)?;
+        let Some(old) = replaces.filter(|old| **old != id) else {
+            folder.write_device(&self.keys, &id, &device)?;
+            return Ok(id);
         };
-        folder.write(&id, &self.keys.seal_device(&id, &record)?)?;
-        if let Some(old) = record.replaces {
-            folder
-                .finish_replacements(&self.keys)
-                .map_err(|cause| StoreError::NotReplaced {
-                    device: old,
-                    cause: Box::new(cause),
-                })?;
-        }
+        folder.settle_both(old)?;
+        // At most a damaged one, which would be in the way.
+        folder.remove([id])?;
+        folder.write_replacement(&self.keys, &id, &device, old)?;
+        folder
+            .finish_replacement(&id, old)
+            .map_err(|cause| StoreError::NotReplaced {
+                device: *old,
+                cause: Box::new(cause),
+            })?;
         Ok(id)
     }
 
@@ -421,33 +433,23 @@ impl<D: Disk> Store<D> {
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
         let _state = self.write()?;
         let folder = self.folder();
-        if let Err(error) = folder.finish_replacements(&self.keys) {
-            // Without this one, the device that it replaced could approve again.
-            if folder.is_replacement(&self.keys, id)? {
-                return Err(error);
-            }
-        }
-        if folder.exists(id)? {
+        let exists = folder.device_exists(id)?;
+        if exists {
             let devices = folder.devices(&self.keys)?.records;
             if !devices.iter().any(|(other, _)| other != id) {
                 return Err(StoreError::LastDevice);
             }
         }
-        match folder.remove_device(id)? {
-            0 => Err(StoreError::NotFound("device")),
-            _ => Ok(()),
-        }
+        // Without this one, the device that it replaced could approve again.
+        folder.settle_new(id)?;
+        folder.remove_device(id)?;
+        exists.then_some(()).ok_or(StoreError::NotFound("device"))
     }
 
-    /// Every device whose record is intact. The others are logged each time. If the disk could not
-    /// read one, this fails: that one may have replaced another, which then must not approve.
+    /// Every device whose record can be read. The others are logged each time.
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
         let _state = self.read()?;
-        let devices = self.folder().devices(&self.keys)?;
-        match devices.unread {
-            Some(error) => Err(error),
-            None => Ok(devices.records),
-        }
+        Ok(self.folder().devices(&self.keys)?.records)
     }
 
     pub fn device(&self, id: &DeviceId) -> Result<Device> {

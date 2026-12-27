@@ -10,7 +10,7 @@ use crate::root_core::{
     Result, StoreError,
 };
 
-const CRASHES: [Crash; 8] = [
+pub const CRASHES: [Crash; 8] = [
     Crash::Process,
     Crash::PowerCut,
     Crash::PartlyWritten(1),
@@ -66,7 +66,10 @@ fn crash_at_every_step(name: &str, sample: &Sample, operation: Operation) -> usi
             }
             // And it works: nothing is left behind, and it can be written to.
             assert_eq!(reopened.problems().unwrap(), []);
-            assert!(!found.files().iter().any(|path| path.contains(".new")));
+            assert!(!found
+                .files()
+                .iter()
+                .any(|path| path.contains(".new") || path.contains(".replaces.")));
             reopened
                 .create_collection(&collection("later", &[]))
                 .unwrap();

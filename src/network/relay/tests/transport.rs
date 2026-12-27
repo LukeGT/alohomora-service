@@ -226,7 +226,8 @@ async fn a_wake_that_the_relay_never_got_is_given_up_and_not_sent_later() {
     let (wake, outcome) = (WakeId(1), WakeOutcome::NotSent);
     assert_eq!(result, FromNetwork::WakeResult { wake, outcome });
 
-    // This one waits only for a while.
+    // This one waits only for a while: the pause could be longer, but a new request ends it.
+    play.listen();
     play.wake(2);
     let mut control = play.registered().await;
     assert_eq!(control.wake().await, 2);

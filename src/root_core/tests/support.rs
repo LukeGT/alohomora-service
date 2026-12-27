@@ -279,6 +279,11 @@ pub fn device_path(id: &DeviceId) -> String {
     format!("{STORE}/devices/{id}")
 }
 
+/// Where a device's file is while it takes another one's place.
+pub fn replacement_path(new: &DeviceId, old: &DeviceId) -> String {
+    format!("{STORE}/devices/{new}.replaces.{old}")
+}
+
 /// The keys that a store's local key gives access to.
 pub fn host_keys_of(disk: &SimDisk) -> HostKeys {
     let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY)).unwrap();

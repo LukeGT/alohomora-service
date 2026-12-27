@@ -10,6 +10,11 @@
 //! | `push_addresses/<device id>` | Where a phone gets its push messages. It changes by itself, so it is not in the device's record, whose loss would cost the device |
 //!
 //! Ids are in lower-case hexadecimal. A file whose name ends in `.new` was never completed.
+//!
+//! A device that takes the place of another is first written as `<its id>.replaces.<old id>`. Then the
+//! old one's file is deleted, and then the new one gets its plain name. **While there is such a name,
+//! the old device can approve nothing.** The list of names alone says so, whatever is in the files, so
+//! a file that cannot be read never says anything about another device.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,9 +31,7 @@ use super::{
         keys::MasterKey,
         Result, StoreError,
     },
-    records::{
-        self, Collection, CollectionInfo, Device, DeviceRecord, Item, ItemMetadata, StoredItem,
-    },
+    records::{self, Collection, CollectionInfo, Device, Item, ItemMetadata, StoredItem},
     sealing::{self, HostKeys, ItemRecord},
 };
 
@@ -132,8 +135,13 @@ pub enum Problem {
     BadCheckValueCopy,
     /// No secret can be read or written until one of the two is moved away.
     ConflictingCheckValues(CheckConflict),
-    /// This device was replaced and can approve nothing, but its file could not be deleted yet.
-    UnfinishedReplacement(DeviceId),
+    /// There is a file with the name `<new>.replaces.<old>`, and so the old device can approve
+    /// nothing. If the new one can be read, the next start deletes the old one's file. If it cannot,
+    /// both files stay: remove either device, or move the file away if it does not belong there.
+    UnfinishedReplacement {
+        new: DeviceId,
+        old: DeviceId,
+    },
     /// Nothing can be approved, except by the Linux password.
     NoDevice,
     /// A name that the store did not make, and leaves alone.
@@ -148,10 +156,7 @@ impl Problem {
     fn blocks_rotation(&self) -> bool {
         !matches!(
             self,
-            Self::MissingCollection(_)
-                | Self::NoDevice
-                | Self::BadCheckValueCopy
-                | Self::UnfinishedReplacement(_)
+            Self::MissingCollection(_) | Self::NoDevice | Self::BadCheckValueCopy
         )
     }
 }
@@ -173,10 +178,11 @@ impl fmt::Display for Problem {
             Self::UnusableCheckValue => write!(f, "the check value is missing or damaged"),
             Self::BadCheckValueCopy => write!(f, "one of the two copies of the check value is bad"),
             Self::ConflictingCheckValues(conflict) => conflict.fmt(f),
-            Self::UnfinishedReplacement(id) => {
+            Self::UnfinishedReplacement { new, old } => {
+                let name = replacement_name(new, old);
                 write!(
                     f,
-                    "the file of the replaced device {id} could not be deleted"
+                    "the device {old} was replaced, and that is not finished: {name}"
                 )
             }
             Self::NoDevice => write!(f, "there is no device that can approve anything"),
@@ -193,6 +199,11 @@ pub trait RecordId: Copy + Ord + fmt::Display {
     const KIND: Kind;
     const NAME: &'static str;
     const DAMAGED: &'static str;
+
+    /// The new and the old one, from the name of a file that is to take the old one's place.
+    fn parse_replacement(_name: &str) -> Option<(Self, Self)> {
+        None
+    }
 
     /// Strict, so that a file has one name only.
     fn parse(name: &str) -> Option<Self>;
@@ -224,7 +235,7 @@ impl RecordId for PushAddressId {
 }
 
 macro_rules! record_id {
-    ($id:ident, $kind:ident, $name:literal, $damaged:literal, $problem:ident) => {
+    ($id:ident, $kind:ident, $name:literal, $damaged:literal, $problem:ident $(, $replacement:item)?) => {
         impl RecordId for $id {
             const KIND: Kind = Kind::$kind;
             const NAME: &'static str = $name;
@@ -233,6 +244,8 @@ macro_rules! record_id {
             fn parse(name: &str) -> Option<Self> {
                 parse_hex(name).map(Self::from_bytes)
             }
+
+            $($replacement)?
         }
 
         impl Reported for $id {
@@ -248,7 +261,12 @@ record_id!(
     Devices,
     "device",
     "a device record",
-    UnreadableDevice
+    UnreadableDevice,
+    fn parse_replacement(name: &str) -> Option<(Self, Self)> {
+        let (new, old) = name.split_once(REPLACES)?;
+        let (new, old) = (Self::parse(new)?, Self::parse(old)?);
+        (new != old).then_some((new, old))
+    }
 );
 record_id!(
     CollectionId,
@@ -259,9 +277,19 @@ record_id!(
 );
 record_id!(ItemId, Items, "item", "an item", UnreadableItem);
 
+const REPLACES: &str = ".replaces.";
+
+fn replacement_name(new: &DeviceId, old: &DeviceId) -> String {
+    format!("{new}{REPLACES}{old}")
+}
+
 /// The names in one of the folders.
 struct Names<I> {
     ids: BTreeSet<I>,
+    /// New and old ids. The new ones are among `ids`, too.
+    replacements: BTreeSet<(I, I)>,
+    /// Every file that is complete.
+    files: Vec<String>,
     /// Of files that were never completed.
     unfinished: Vec<String>,
     unexpected: Vec<String>,
@@ -271,8 +299,6 @@ struct Names<I> {
 pub struct Readable<T> {
     pub records: Vec<T>,
     pub problems: Vec<Problem>,
-    /// An error of the disk, which is not the same as damage: it may be gone the next time.
-    pub unread: Option<StoreError>,
 }
 
 /// One folder on the disk: the store's, or a new one that is to take its place.
@@ -292,6 +318,8 @@ impl<D: Disk> Folder<'_, D> {
     fn names<I: RecordId>(&self) -> Result<Names<I>> {
         let mut names = Names {
             ids: BTreeSet::new(),
+            replacements: BTreeSet::new(),
+            files: vec![],
             unfinished: vec![],
             unexpected: vec![],
         };
@@ -302,11 +330,16 @@ impl<D: Disk> Folder<'_, D> {
             .map_err(about(&directory, ROOT))?
         {
             let is_unfinished = || {
-                let id = name.strip_suffix(disk::TEMPORARY_SUFFIX)?;
-                I::parse(id)
+                let name = name.strip_suffix(disk::TEMPORARY_SUFFIX)?;
+                I::parse(name).or_else(|| Some(I::parse_replacement(name)?.0))
             };
             if let Some(id) = I::parse(&name) {
                 names.ids.insert(id);
+                names.files.push(name);
+            } else if let Some((new, old)) = I::parse_replacement(&name) {
+                names.ids.insert(new);
+                names.replacements.insert((new, old));
+                names.files.push(name);
             } else if is_unfinished().is_some() {
                 names.unfinished.push(name);
             } else {
@@ -329,13 +362,17 @@ impl<D: Disk> Folder<'_, D> {
 
     /// `NotFound` only if there is nothing with this name.
     pub fn read<I: RecordId>(&self, id: &I) -> Result<Vec<u8>> {
-        let (directory, name) = (self.directory(I::KIND), id.to_string());
+        self.read_file::<I>(&id.to_string())
+    }
+
+    fn read_file<I: RecordId>(&self, name: &str) -> Result<Vec<u8>> {
+        let directory = self.directory(I::KIND);
         self.disk
-            .read(&directory, &name)
+            .read(&directory, name)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => StoreError::NotFound(I::NAME),
                 io::ErrorKind::InvalidData => StoreError::Damaged(I::DAMAGED),
-                _ => about(&directory, &name)(error),
+                _ => about(&directory, name)(error),
             })
     }
 
@@ -481,9 +518,10 @@ impl<D: Disk> Folder<'_, D> {
         }
         let directory = self.directory(I::KIND);
         let names = self.names::<I>()?;
-        let ids = names.ids.iter().map(ToString::to_string);
         // Each is tried, also after an error.
-        let results: Vec<_> = ids
+        let results: Vec<_> = names
+            .files
+            .into_iter()
             .chain(names.unfinished)
             .map(|name| disk::remove_if_there(self.disk, &directory, &name).map(drop))
             .collect();
@@ -580,41 +618,32 @@ impl<D: Disk> Folder<'_, D> {
 
     // Devices
 
+    /// Refuses one that was replaced before it reads anything.
     pub fn device(&self, keys: &HostKeys, id: &DeviceId) -> Result<Device> {
-        let device = self.device_record(keys, id)?.device;
-        let replaced = self.replaced_devices(keys)?;
-        (!replaced.contains(id))
-            .then_some(device)
-            .ok_or(StoreError::NotFound(DeviceId::NAME))
-    }
-
-    /// What a device's file says, or `None` if it is damaged or gone. A disk that cannot read it is
-    /// an error: the file may say that another device was replaced, which then must not approve.
-    fn intact_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<Option<DeviceRecord>> {
-        match self.device_record(keys, id) {
-            Err(error @ StoreError::File { .. }) => Err(error),
-            record => Ok(record.ok()),
+        if self.replacements()?.iter().any(|(_, old)| old == id) {
+            return Err(StoreError::NotFound(DeviceId::NAME));
         }
+        self.device_record(keys, id)
     }
 
-    fn device_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<DeviceRecord> {
-        keys.open_device(id, &self.read(id)?)
+    fn device_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<Device> {
+        keys.open_device(id, &self.read_file::<DeviceId>(&self.device_file(id)?)?)
     }
 
-    /// Says how many files of the device itself there were. From then on it can approve nothing.
-    pub fn remove_device(&self, id: &DeviceId) -> Result<usize> {
-        let count = self.remove([*id])?;
+    /// From then on it can approve nothing.
+    pub fn remove_device(&self, id: &DeviceId) -> Result<()> {
+        self.remove([*id])?;
         if let Err(error) = self.remove([PushAddressId(*id)]) {
             // It is of no use without the device, and the next start removes it.
             log::warn!("Could not delete a push address: {error}");
         }
-        Ok(count)
+        Ok(())
     }
 
     /// Those that a crash left without their device.
     fn remove_stray_addresses(&self) -> Result<()> {
         for id in self.ids::<PushAddressId>()? {
-            if !self.exists(&id.0)? {
+            if !self.device_exists(&id.0)? {
                 self.remove([id])?;
             }
         }
@@ -635,61 +664,121 @@ impl<D: Disk> Folder<'_, D> {
         }
     }
 
-    /// Whether this device took the place of one whose file is not known to be gone.
-    pub fn is_replacement(&self, keys: &HostKeys, id: &DeviceId) -> Result<bool> {
-        let record = self.intact_record(keys, id)?;
-        Ok(record.is_some_and(|record| record.replaces.is_some()))
-    }
-
-    /// The devices that another one took the place of, as far as that is not finished.
-    fn replaced_devices(&self, keys: &HostKeys) -> Result<BTreeSet<DeviceId>> {
-        let mut replaced = BTreeSet::new();
-        for id in self.ids::<DeviceId>()? {
-            let record = self.intact_record(keys, &id)?;
-            replaced.extend(record.and_then(|record| record.replaces));
-        }
-        Ok(replaced)
-    }
-
-    /// Without the ones that were replaced. After a read error it is unknown whether one was, so
-    /// the caller has to look at `unread`.
+    /// Without the ones that were replaced.
     pub fn devices(&self, keys: &HostKeys) -> Result<Readable<(DeviceId, Device)>> {
-        let Readable {
-            records,
-            problems,
-            unread,
-        } = self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
-        let replaced: BTreeSet<_> = records.iter().filter_map(|(_, r)| r.replaces).collect();
-        let records = records
-            .into_iter()
-            .filter(|(id, _)| !replaced.contains(id))
-            .map(|(id, record)| (id, record.device))
-            .collect();
-        Ok(Readable {
-            records,
-            problems,
-            unread,
-        })
+        let mut readable = self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
+        let replacements = self.replacements()?;
+        readable
+            .records
+            .retain(|(id, _)| !replacements.iter().any(|(_, old)| old == id));
+        Ok(readable)
     }
 
-    /// Deletes the file of every device that was replaced, and only then forgets that it was. This
-    /// has to come before a device is added, which could be one that was replaced earlier.
-    pub fn finish_replacements(&self, keys: &HostKeys) -> Result<()> {
-        for id in self.ids::<DeviceId>()? {
-            // One that is damaged is reported elsewhere.
-            let Some(record) = self.intact_record(keys, &id)? else {
-                continue;
-            };
-            if let Some(old) = record.replaces {
-                self.remove_device(&old)?;
-                let finished = DeviceRecord {
-                    replaces: None,
-                    ..record
-                };
-                self.write(&id, &keys.seal_device(&id, &finished)?)?;
+    /// The new and the old device of every replacement that is not finished.
+    fn replacements(&self) -> Result<BTreeSet<(DeviceId, DeviceId)>> {
+        self.names().map(|names| names.replacements)
+    }
+
+    /// The name of the file that a device has now, or would get.
+    fn device_file(&self, id: &DeviceId) -> Result<String> {
+        if !self.exists(id)? {
+            if let Some((new, old)) = self.replacements()?.iter().find(|(new, _)| new == id) {
+                return Ok(replacement_name(new, old));
             }
         }
-        Ok(())
+        Ok(id.to_string())
+    }
+
+    pub fn device_exists(&self, id: &DeviceId) -> Result<bool> {
+        self.ids::<DeviceId>().map(|ids| ids.contains(id))
+    }
+
+    /// Adds a device, or changes the record of one, whatever name its file has. **Nothing else may
+    /// write a device's file**: under a second name, it would be in the way of the first.
+    pub fn write_device(&self, keys: &HostKeys, id: &DeviceId, device: &Device) -> Result<()> {
+        self.write_device_file(keys, id, device, &self.device_file(id)?)
+    }
+
+    /// Adds a device in the place of another one, which can approve nothing from then on.
+    /// [`Self::finish_replacement`] has to follow.
+    pub fn write_replacement(
+        &self,
+        keys: &HostKeys,
+        new: &DeviceId,
+        device: &Device,
+        old: &DeviceId,
+    ) -> Result<()> {
+        self.write_device_file(keys, new, device, &replacement_name(new, old))
+    }
+
+    fn write_device_file(
+        &self,
+        keys: &HostKeys,
+        id: &DeviceId,
+        device: &Device,
+        name: &str,
+    ) -> Result<()> {
+        let record = keys.seal_device(id, device)?;
+        disk::write_atomically(self.disk, &self.directory(Kind::Devices), name, &record)
+    }
+
+    /// Deletes the old device's file, and then gives the new one its plain name. The other way round,
+    /// the old one could approve in between.
+    pub fn finish_replacement(&self, new: &DeviceId, old: &DeviceId) -> Result<()> {
+        let directory = self.directory(Kind::Devices);
+        let name = replacement_name(new, old);
+        let error = about(&directory, &name);
+        // The store never leaves either of these behind, so somebody put a file there. In the first
+        // case, an intact file would be overwritten. In the second, the old device would come back.
+        let is_old_a_replacement = self.replacements()?.iter().any(|(new, _)| new == old);
+        if self.exists(new)? || is_old_a_replacement {
+            return Err(error(io::ErrorKind::AlreadyExists.into()));
+        }
+        self.remove_device(old)?;
+        self.disk
+            .rename(&directory, &name, &new.to_string())
+            .and_then(|()| self.disk.sync(&directory))
+            .map_err(error)
+    }
+
+    /// Finishes every replacement whose new device can be read. If it cannot, the old one's file may
+    /// still be of use to somebody, or the name may be a stray one, so both stay and are reported.
+    pub fn finish_replacements(&self, keys: &HostKeys) -> Result<()> {
+        loop {
+            let mut finished = false;
+            let mut result = Ok(());
+            for (new, old) in self.replacements()? {
+                if self.exists(&old)? && self.device_record(keys, &new).is_err() {
+                    continue;
+                }
+                match self.finish_replacement(&new, &old) {
+                    Ok(()) => finished = true,
+                    error => result = error,
+                }
+            }
+            // One may have been in the way of another.
+            if !finished {
+                return result;
+            }
+        }
+    }
+
+    /// Finishes the replacements in which this device is the new one, whatever its file says. The
+    /// old one must not come back when somebody removes or replaces the new one.
+    pub fn settle_new(&self, id: &DeviceId) -> Result<()> {
+        self.settle(|new, _| new == id)
+    }
+
+    /// The same, and also the ones in which it was replaced, so that it can be added again.
+    pub fn settle_both(&self, id: &DeviceId) -> Result<()> {
+        self.settle(|new, old| new == id || old == id)
+    }
+
+    fn settle(&self, applies: impl Fn(&DeviceId, &DeviceId) -> bool) -> Result<()> {
+        self.replacements()?
+            .iter()
+            .filter(|(new, old)| applies(new, old))
+            .try_for_each(|(new, old)| self.finish_replacement(new, old))
     }
 
     /// Everything of one kind, without what cannot be read. That is logged each time.
@@ -697,7 +786,6 @@ impl<D: Disk> Folder<'_, D> {
         let mut readable = Readable {
             records: vec![],
             problems: vec![],
-            unread: None,
         };
         for id in self.ids::<I>()? {
             match read(&id) {
@@ -705,9 +793,6 @@ impl<D: Disk> Folder<'_, D> {
                 Err(error) => {
                     log::error!("Skipped {} {id}: {error}", I::NAME);
                     readable.problems.push(id.unreadable());
-                    if matches!(error, StoreError::File { .. }) {
-                        readable.unread = Some(error);
-                    }
                 }
             }
         }
@@ -801,11 +886,8 @@ impl<D: Disk> Folder<'_, D> {
             }
             Err(_) => problems.push(Problem::UnusableFolder(Kind::Devices)),
         }
-        for id in self.replaced_devices(keys).unwrap_or_default() {
-            if matches!(self.exists(&id), Ok(true)) {
-                problems.push(Problem::UnfinishedReplacement(id));
-            }
-        }
+        let replacements = self.replacements().unwrap_or_default().into_iter();
+        problems.extend(replacements.map(|(new, old)| Problem::UnfinishedReplacement { new, old }));
         if !matches!(self.is_uninitialised(), Ok(true)) {
             match self.check_value(keys) {
                 Ok(Some(check)) if check.damaged.is_empty() => {}

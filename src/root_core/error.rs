@@ -79,8 +79,9 @@ pub enum StoreError {
     #[error("the file system cannot exchange two folders in one step, so nothing was changed")]
     ExchangeUnsupported,
     /// The new device is in place, and the one that it replaces can approve nothing any more, but
-    /// its file is still there. The next start, or the next change of a device, deletes it.
-    #[error("the new device replaced {device}, whose file could not be deleted yet: {cause}")]
+    /// that is not finished: a file has to be deleted or renamed. The next start, or the next
+    /// device that is added, does it.
+    #[error("the new device replaced {device}, but that could not be finished yet: {cause}")]
     NotReplaced {
         device: DeviceId,
         cause: Box<StoreError>,
