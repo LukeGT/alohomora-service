@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use jiff::Timestamp;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::root_core::disk::{Disk, NewFile, ROOT};
@@ -57,6 +58,7 @@ struct SimState {
     /// Which reads fail: how many succeed first, then how many fail, and of which file if not any.
     failing_reads: Option<FailingReads>,
     fail_syncs_of: Option<String>,
+    sync_broke: bool,
     fail_removal_of: Option<String>,
     cannot_exchange: bool,
     /// Contents that turn up in a file whenever it is read.
@@ -73,6 +75,7 @@ impl Default for SimState {
             fault: None,
             failing_reads: None,
             fail_syncs_of: None,
+            sync_broke: false,
             fail_removal_of: None,
             cannot_exchange: false,
             replacement: None,
@@ -96,6 +99,8 @@ pub enum Fault {
     Full,
     /// Nothing can be changed, but syncing works.
     ReadOnly,
+    /// The next sync fails, and from then on the file system is read-only, as Linux does it.
+    BrokenSync,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +124,10 @@ impl SimState {
             }
             Some((_, Fault::ReadOnly)) if step != Step::Sync => {
                 return Err(io::ErrorKind::ReadOnlyFilesystem.into())
+            }
+            Some((_, Fault::BrokenSync)) if self.sync_broke || step == Step::Sync => {
+                self.sync_broke = true;
+                return Err(io::ErrorKind::ReadOnlyFilesystem.into());
             }
             _ => {}
         }
@@ -295,7 +304,9 @@ impl SimDisk {
     }
 
     pub fn repair(&self) {
-        self.state().fault = None;
+        let mut state = self.state();
+        state.fault = None;
+        state.sync_broke = false;
     }
 
     /// Lets `after` reads of this file, or of any file and directory, succeed and then `count` fail.
@@ -330,6 +341,10 @@ impl SimDisk {
     /// A disk that does not give back what was written to it.
     pub fn replace_when_read(&self, path: &str, contents: Vec<u8>) {
         self.state().replacement = Some((path.to_owned(), contents));
+    }
+
+    pub fn sync_broke(&self) -> bool {
+        self.state().sync_broke
     }
 
     pub fn has_crashed(&self) -> bool {
@@ -464,6 +479,12 @@ impl Disk for SimDisk {
             Inode::File { now, .. } => Ok(now.clone()),
             Inode::Directory { .. } => Err(io::ErrorKind::InvalidData.into()),
         }
+    }
+
+    /// A different time for each file, in the order in which they were made.
+    fn modified(&self, directory: &str, name: &str) -> io::Result<Timestamp> {
+        let inode = self.state().find(&format!("{directory}/{name}"))?;
+        Timestamp::from_second(inode as i64).map_err(io::Error::other)
     }
 
     fn create(&self, directory: &str, name: &str) -> io::Result<SimFile> {

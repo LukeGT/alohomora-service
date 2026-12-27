@@ -1,6 +1,9 @@
 use std::io;
 
-use super::{ids::DeviceId, store::Problem};
+use super::{
+    ids::DeviceId,
+    store::{CheckConflict, Problem},
+};
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -41,6 +44,9 @@ pub enum StoreError {
          value damaged. Nothing was read or changed."
     )]
     OutdatedKey,
+    /// Nothing can tell which of the two is the current one, so no key is accepted.
+    #[error("{0}")]
+    ConflictingCheckValues(CheckConflict),
     /// What a device returned does not open. There is deliberately no reason in it (6.4).
     #[error("the approval was refused")]
     Refused,

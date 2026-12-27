@@ -15,11 +15,11 @@ use std::{
     fmt, io,
 };
 
+use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 use super::{
     super::{
-        crypto::OVERHEAD,
         disk::{self, about, Disk, ROOT},
         ids::{parse_hex, CollectionId, DeviceId, ItemId},
         keys::MasterKey,
@@ -33,8 +33,7 @@ use super::{
 
 const HOST_KEY: &str = "host_key";
 const MASTER_CHECK: &str = "master_check";
-/// Written with every new folder, and the same byte for byte. Without it, one changed bit would shut
-/// out every secret.
+/// Written with every new folder. Without it, one changed bit would shut out every secret.
 const MASTER_CHECK_COPY: &str = "master_check_copy";
 const CHECKS: [&str; 2] = [MASTER_CHECK, MASTER_CHECK_COPY];
 const CHECK_VALUE: &str = "the check value";
@@ -62,6 +61,47 @@ impl Kind {
     }
 }
 
+/// The check value, from a copy that is intact.
+pub struct CheckValue {
+    value: Zeroizing<Vec<u8>>,
+    /// The same, as it is in the file.
+    record: Vec<u8>,
+    /// The copies that are damaged or missing.
+    pub damaged: Vec<&'static str>,
+}
+
+/// One copy of the check value, for whoever has to find out which one was restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckCopy {
+    pub path: String,
+    /// `None` if the disk does not say.
+    pub modified: Option<Timestamp>,
+}
+
+/// Two intact copies of the check value that differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckConflict(pub [CheckCopy; 2]);
+
+impl fmt::Display for CheckConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [one, other] = &self.0;
+        write!(
+            f,
+            "Two intact copies of the check value differ, so one was restored: {one} and {other}. \
+             Move the restored copy out of the store; don't delete it."
+        )
+    }
+}
+
+impl fmt::Display for CheckCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.modified {
+            Some(modified) => write!(f, "{} (changed {modified})", self.path),
+            None => write!(f, "{} (date unknown)", self.path),
+        }
+    }
+}
+
 /// Something that the store works without, but that somebody has to look at. Nothing of this is
 /// ever deleted by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +119,11 @@ pub enum Problem {
     UnusableFolder(Kind),
     /// No secret can be read or written, because no master key can be checked.
     UnusableCheckValue,
-    /// One of its two copies is missing or damaged, or they differ. The next time that a device
-    /// opens the master key, the bad one is written again.
+    /// One of its two copies is missing or damaged. The next time that a device opens the master
+    /// key, it is written again.
     BadCheckValueCopy,
+    /// No secret can be read or written until one of the two is moved away.
+    ConflictingCheckValues(CheckConflict),
     /// This device was replaced and can approve nothing, but its file could not be deleted yet.
     UnfinishedReplacement(DeviceId),
     /// Nothing can be approved, except by the Linux password.
@@ -122,6 +164,7 @@ impl fmt::Display for Problem {
             Self::UnusableFolder(kind) => write!(f, "the folder {} cannot be read", kind.name()),
             Self::UnusableCheckValue => write!(f, "the check value is missing or damaged"),
             Self::BadCheckValueCopy => write!(f, "one of the two copies of the check value is bad"),
+            Self::ConflictingCheckValues(conflict) => conflict.fmt(f),
             Self::UnfinishedReplacement(id) => {
                 write!(
                     f,
@@ -194,6 +237,8 @@ struct Names<I> {
 pub struct Readable<T> {
     pub records: Vec<T>,
     pub problems: Vec<Problem>,
+    /// An error of the disk, which is not the same as damage: it may be gone the next time.
+    pub unread: Option<StoreError>,
 }
 
 /// One folder on the disk: the store's, or a new one that is to take its place.
@@ -314,10 +359,11 @@ impl<D: Disk> Folder<'_, D> {
         disk::create_file(self.disk, self.name, HOST_KEY, host_key)
     }
 
-    pub fn create_check(&self, check: &[u8]) -> Result<()> {
+    pub fn create_check(&self, keys: &HostKeys, check: &[u8]) -> Result<()> {
+        let record = keys.seal_check(check)?;
         CHECKS
             .iter()
-            .try_for_each(|name| disk::create_file(self.disk, self.name, name, check))
+            .try_for_each(|name| disk::create_file(self.disk, self.name, name, &record))
     }
 
     /// Makes every name in it permanent, but not its own.
@@ -416,15 +462,6 @@ impl<D: Disk> Folder<'_, D> {
         self.read_single(HOST_KEY, "the host key")
     }
 
-    /// One copy of the check value.
-    fn check(&self, copy: &str) -> Result<Vec<u8>> {
-        let check = self.read_single(copy, CHECK_VALUE)?;
-        // It encrypts an empty text.
-        (check.len() == OVERHEAD)
-            .then_some(check)
-            .ok_or(StoreError::Damaged(CHECK_VALUE))
-    }
-
     fn read_single(&self, name: &str, what: &'static str) -> Result<Vec<u8>> {
         self.disk
             .read(self.name, name)
@@ -446,40 +483,60 @@ impl<D: Disk> Folder<'_, D> {
             .ok_or(StoreError::Damaged(CHECK_VALUE))
     }
 
-    /// Refuses a master key that is not the current one (5.3). It is enough if it opens one of the
-    /// two copies of the check value. No item can stand in for them: one may have been restored
-    /// from before a rotation.
-    pub fn require_current(&self, keys: &HostKeys, master: &MasterKey) -> Result<()> {
-        self.current_check(keys, master).map(drop)
-    }
-
-    /// A copy that this master key opens.
-    fn current_check(&self, keys: &HostKeys, master: &MasterKey) -> Result<Vec<u8>> {
-        let mut refusal = StoreError::OutdatedKey;
+    /// What the two copies of the check value say. `None` if both are damaged.
+    ///
+    /// Both are under the local key, so a copy that opens is one that the store wrote. If the two
+    /// differ, somebody restored one of them, and nothing can tell which.
+    ///
+    /// **Not detected**: two old copies, or an old one beside one that is damaged or missing.
+    fn check_value(&self, keys: &HostKeys) -> Result<Option<CheckValue>> {
+        let mut found: Option<CheckValue> = None;
+        let mut damaged = vec![];
         for name in CHECKS {
-            match self.check(name) {
-                Ok(check) if master.opens_check(&check, keys.pin())? => return Ok(check),
-                Ok(_) | Err(StoreError::Damaged(_)) => {}
-                // It may be the good one, so this says nothing about the key.
-                Err(error) => refusal = error,
+            let record = self.read_single(name, CHECK_VALUE);
+            let value = record.and_then(|record| Ok((keys.open_check(&record)?, record)));
+            match (value, &found) {
+                (Ok((value, _)), Some(other)) if other.value != value => {
+                    return Err(StoreError::ConflictingCheckValues(self.check_conflict()));
+                }
+                (Ok(_), Some(_)) => {}
+                (Ok((value, record)), None) => {
+                    found = Some(CheckValue {
+                        value,
+                        record,
+                        damaged: vec![],
+                    });
+                }
+                (Err(StoreError::Damaged(_)), _) => damaged.push(name),
+                // It may differ from the other one, so that one alone decides nothing.
+                (Err(error), _) => return Err(error),
             }
         }
-        Err(refusal)
+        Ok(found.map(|found| CheckValue { damaged, ..found }))
     }
 
-    /// Whether both copies of the check value can be read and are the same.
-    pub fn checks_agree(&self) -> bool {
-        let [one, other] = CHECKS.map(|name| self.check(name));
-        matches!((one, other), (Ok(one), Ok(other)) if one == other)
+    fn check_conflict(&self) -> CheckConflict {
+        CheckConflict(CHECKS.map(|name| CheckCopy {
+            path: format!("{}/{name}", self.name),
+            modified: self.disk.modified(self.name, name).ok(),
+        }))
     }
 
-    /// Writes a bad copy of the check value again, from the one that this master key opens.
+    /// Refuses a master key that is not the current one (5.3). No item can stand in for the check
+    /// value: one may have been restored from before a rotation.
+    pub fn require_current(&self, keys: &HostKeys, master: &MasterKey) -> Result<CheckValue> {
+        match self.check_value(keys)? {
+            Some(check) if master.opens_check(&check.value, keys.pin())? => Ok(check),
+            _ => Err(StoreError::OutdatedKey),
+        }
+    }
+
+    /// Writes a damaged or missing copy of the check value again, from the one that this master key
+    /// opens. A copy that is intact is never overwritten.
     pub fn repair_checks(&self, keys: &HostKeys, master: &MasterKey) -> Result<()> {
-        let good = self.current_check(keys, master)?;
-        for name in CHECKS {
-            if !matches!(self.check(name), Ok(check) if check == good) {
-                disk::write_atomically(self.disk, self.name, name, &good)?;
-            }
+        let check = self.require_current(keys, master)?;
+        for name in &check.damaged {
+            disk::write_atomically(self.disk, self.name, name, &check.record)?;
         }
         Ok(())
     }
@@ -494,42 +551,62 @@ impl<D: Disk> Folder<'_, D> {
             .ok_or(StoreError::NotFound(DeviceId::NAME))
     }
 
+    /// What a device's file says, or `None` if it is damaged or gone. A disk that cannot read it is
+    /// an error: the file may say that another device was replaced, which then must not approve.
+    fn intact_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<Option<DeviceRecord>> {
+        match self.device_record(keys, id) {
+            Err(error @ StoreError::File { .. }) => Err(error),
+            record => Ok(record.ok()),
+        }
+    }
+
     fn device_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<DeviceRecord> {
         keys.open_device(id, &self.read(id)?)
     }
 
     /// Whether this device took the place of one whose file is not known to be gone.
-    pub fn is_replacement(&self, keys: &HostKeys, id: &DeviceId) -> bool {
-        matches!(self.device_record(keys, id), Ok(record) if record.replaces.is_some())
+    pub fn is_replacement(&self, keys: &HostKeys, id: &DeviceId) -> Result<bool> {
+        let record = self.intact_record(keys, id)?;
+        Ok(record.is_some_and(|record| record.replaces.is_some()))
     }
 
     /// The devices that another one took the place of, as far as that is not finished.
     fn replaced_devices(&self, keys: &HostKeys) -> Result<BTreeSet<DeviceId>> {
-        let ids = self.ids::<DeviceId>()?.into_iter();
-        Ok(ids
-            .filter_map(|id| self.device_record(keys, &id).ok()?.replaces)
-            .collect())
+        let mut replaced = BTreeSet::new();
+        for id in self.ids::<DeviceId>()? {
+            let record = self.intact_record(keys, &id)?;
+            replaced.extend(record.and_then(|record| record.replaces));
+        }
+        Ok(replaced)
     }
 
-    /// Without the ones that were replaced.
+    /// Without the ones that were replaced. After a read error it is unknown whether one was, so
+    /// the caller has to look at `unread`.
     pub fn devices(&self, keys: &HostKeys) -> Result<Readable<(DeviceId, Device)>> {
-        let Readable { records, problems } =
-            self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
+        let Readable {
+            records,
+            problems,
+            unread,
+        } = self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
         let replaced: BTreeSet<_> = records.iter().filter_map(|(_, r)| r.replaces).collect();
         let records = records
             .into_iter()
             .filter(|(id, _)| !replaced.contains(id))
             .map(|(id, record)| (id, record.device))
             .collect();
-        Ok(Readable { records, problems })
+        Ok(Readable {
+            records,
+            problems,
+            unread,
+        })
     }
 
     /// Deletes the file of every device that was replaced, and only then forgets that it was. This
     /// has to come before a device is added, which could be one that was replaced earlier.
     pub fn finish_replacements(&self, keys: &HostKeys) -> Result<()> {
         for id in self.ids::<DeviceId>()? {
-            // One that cannot be read is reported elsewhere.
-            let Ok(record) = self.device_record(keys, &id) else {
+            // One that is damaged is reported elsewhere.
+            let Some(record) = self.intact_record(keys, &id)? else {
                 continue;
             };
             if let Some(old) = record.replaces {
@@ -549,6 +626,7 @@ impl<D: Disk> Folder<'_, D> {
         let mut readable = Readable {
             records: vec![],
             problems: vec![],
+            unread: None,
         };
         for id in self.ids::<I>()? {
             match read(&id) {
@@ -556,6 +634,9 @@ impl<D: Disk> Folder<'_, D> {
                 Err(error) => {
                     log::error!("Skipped {} {id}: {error}", I::NAME);
                     readable.problems.push(id.unreadable());
+                    if matches!(error, StoreError::File { .. }) {
+                        readable.unread = Some(error);
+                    }
                 }
             }
         }
@@ -654,12 +735,15 @@ impl<D: Disk> Folder<'_, D> {
                 problems.push(Problem::UnfinishedReplacement(id));
             }
         }
-        if !matches!(self.is_uninitialised(), Ok(true)) && !self.checks_agree() {
-            problems.push(if CHECKS.iter().any(|name| self.check(name).is_ok()) {
-                Problem::BadCheckValueCopy
-            } else {
-                Problem::UnusableCheckValue
-            });
+        if !matches!(self.is_uninitialised(), Ok(true)) {
+            match self.check_value(keys) {
+                Ok(Some(check)) if check.damaged.is_empty() => {}
+                Ok(None) => problems.push(Problem::UnusableCheckValue),
+                Err(StoreError::ConflictingCheckValues(conflict)) => {
+                    problems.push(Problem::ConflictingCheckValues(conflict));
+                }
+                Ok(Some(_)) | Err(_) => problems.push(Problem::BadCheckValueCopy),
+            }
         }
 
         match self.collections(keys) {

@@ -80,7 +80,7 @@ fn derives_every_key() {
             "{info}"
         );
     }
-    assert_eq!(VECTORS.derived_keys.len(), 7);
+    assert_eq!(VECTORS.derived_keys.len(), 8);
 }
 
 fn open_with(key: &[u8], record: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
@@ -128,6 +128,24 @@ fn check_value() {
     for_each_change(&record("masterCheck"), |changed| {
         assert!(!master.opens_check(changed, &host_pin()).unwrap());
     });
+}
+
+#[test]
+fn check_value_record() {
+    let keys = host_keys();
+    let sealed = record("masterCheckRecord");
+    assert_eq!(*keys.open_check(&sealed).unwrap(), record("masterCheck"));
+    for_each_change(&sealed, |changed| {
+        assert!(keys.open_check(changed).is_err());
+    });
+    let again = keys.seal_check(&record("masterCheck")).unwrap();
+    assert_eq!(*keys.open_check(&again).unwrap(), record("masterCheck"));
+    // Not under another host's key.
+    let other = HostKeys {
+        host_key: HostKey::generate().unwrap(),
+        ..host_keys()
+    };
+    assert!(other.open_check(&sealed).is_err());
 }
 
 #[test]

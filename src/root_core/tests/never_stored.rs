@@ -122,11 +122,12 @@ fn a_rotation_that_crashes_writes_neither() {
 }
 
 /// Every key that can be made from L alone.
-const KEYS_FROM_LOCAL: [&str; 4] = [
+const KEYS_FROM_LOCAL: [&str; 5] = [
     label::HOST_KEY,
     label::MASTER_WRAP_KEY,
     label::METADATA_KEY,
     label::DEVICE_RECORD_KEY,
+    label::MASTER_CHECK_RECORD_KEY,
 ];
 
 /// Every text in a JSON record that is base64.

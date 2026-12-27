@@ -190,6 +190,8 @@ fn exchanges_two_folders() {
     disk.exchange(ROOT, "a", "b").unwrap();
     assert_eq!(disk.read("a", "b").unwrap(), b"b");
     assert_eq!(disk.read("b", "a").unwrap(), b"a");
+    let age = jiff::Timestamp::now().duration_since(disk.modified("b", "a").unwrap());
+    assert!((-2..60).contains(&age.as_secs()), "{age}");
     assert!(disk.exchange(ROOT, "a", "missing").is_err());
     assert_eq!(disk.list(ROOT).unwrap().len(), 2);
 }

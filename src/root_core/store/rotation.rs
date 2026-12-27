@@ -245,7 +245,7 @@ impl<D: Disk> Store<D> {
             };
             new.create(id, &self.keys.seal_device(id, &record)?)?;
         }
-        new.create_check(&new_master.make_check(self.keys.pin())?)?;
+        new.create_check(&self.keys, &new_master.make_check(self.keys.pin())?)?;
         new.sync()
     }
 
@@ -263,8 +263,9 @@ impl<D: Disk> Store<D> {
             same.then_some(())
                 .ok_or(StoreError::Damaged("the new folder"))
         };
-        new.require_current(&self.keys, new_master)?;
-        same(new.checks_agree())?;
+        // Any error here is about the new folder, which the user never sees.
+        let check = new.require_current(&self.keys, new_master);
+        same(check.is_ok_and(|check| check.damaged.is_empty()))?;
         same(old.host_key_record()? == new.host_key_record()?)?;
         same(new.devices(&self.keys)?.records == devices)?;
 
