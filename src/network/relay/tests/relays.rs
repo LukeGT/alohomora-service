@@ -1,7 +1,7 @@
 //! The two relays that the tests run against: the real one's own code, and a stand-in.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     process::Stdio,
     sync::{
@@ -29,7 +29,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    accept_hdr_async,
+    accept_hdr_async_with_config,
     tungstenite::{
         handshake::server::{Request, Response},
         protocol::CloseFrame,
@@ -38,11 +38,16 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
-use super::super::wire::{
-    Challenge, Empty, FromRelay, FromRelayBody, PhoneSecret, RelayWakeOutcome, Secret, ToRelay,
-    ToRelayBody, WakePriority, WakeResult, CLOSED_OVER_LIMIT,
+use super::super::{
+    socket::config,
+    wire::{
+        Challenge, Empty, FromRelay, FromRelayBody, PhoneSecret, RelayWakeOutcome, Secret, ToRelay,
+        ToRelayBody, WakePriority, WakeResult, CLOSED_OVER_LIMIT,
+    },
 };
 
+/// As much as the real one takes at once.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// The name that the host signs for, which is the one that the real relay sees here.
 pub const RELAY: &str = "127.0.0.1";
 
@@ -78,6 +83,8 @@ pub struct Relay {
     pub pushes: Pushes,
     /// Only the stand-in counts them.
     pub refused_wakes: Arc<AtomicUsize>,
+    /// The connections that the host called good. Only the stand-in counts them.
+    pub established: Arc<AtomicUsize>,
     behind: Arc<Mutex<Option<SocketAddr>>>,
     running: Option<Running>,
     connections: Arc<Mutex<JoinSet<()>>>,
@@ -112,6 +119,7 @@ impl Relay {
             address,
             pushes: Pushes::default(),
             refused_wakes: Arc::default(),
+            established: Arc::default(),
             behind,
             running: None,
             connections,
@@ -128,6 +136,7 @@ impl Relay {
                     pushes: self.pushes.clone(),
                     wakes: self.wakes_today,
                     refused: self.refused_wakes.clone(),
+                    established: self.established.clone(),
                 };
                 stand_in(day).await
             }
@@ -260,13 +269,14 @@ async fn real(pushes: Pushes, wakes_today: Option<usize>) -> (SocketAddr, Runnin
 
 // ---- The stand-in ----
 
-/// The wakes of a day.
+/// The wakes of a day, and what else a test asks about.
 #[derive(Clone)]
 struct Day {
     pushes: Pushes,
     /// How many there may be.
     wakes: Option<usize>,
     refused: Arc<AtomicUsize>,
+    established: Arc<AtomicUsize>,
 }
 
 /// As much of the relay as one host needs. It checks what the host sends.
@@ -275,6 +285,8 @@ struct StandIn {
     control: Option<mpsc::UnboundedSender<FromRelayBody>>,
     admitted: Vec<Vec<u8>>,
     waiting: BTreeMap<Secret, oneshot::Sender<Socket>>,
+    /// Those that are not yet called good.
+    joined: BTreeSet<Vec<u8>>,
 }
 
 type Socket = WebSocketStream<TcpStream>;
@@ -322,7 +334,9 @@ async fn serve(stream: TcpStream, shared: Shared, day: Day) {
         token = header.map(|token| token.to_str().unwrap().to_owned());
         Ok(response)
     };
-    let Ok(socket) = accept_hdr_async(stream, look).await else {
+    let Ok(socket) =
+        accept_hdr_async_with_config(stream, look, Some(config(MAX_MESSAGE_BYTES))).await
+    else {
         return;
     };
     let (end, pin) = path
@@ -411,7 +425,11 @@ async fn control(mut socket: Socket, pin: &str, shared: Shared, day: Day) {
                     return close(socket, CLOSED_OVER_LIMIT).await;
                 }
             }
-            Some(ToRelayBody::Established(_)) | None => {}
+            Some(ToRelayBody::Established(phone)) => {
+                assert!(shared.lock().unwrap().joined.remove(&phone.secret));
+                day.established.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
             Some(ToRelayBody::HostProof(_) | ToRelayBody::Accept(_)) => panic!("out of place"),
         }
     }
@@ -471,6 +489,7 @@ async fn data(mut socket: Socket, shared: Shared) {
     let secret: Secret = accept.secret.try_into().unwrap();
     let phone = shared.lock().unwrap().waiting.remove(&secret);
     if let Some(phone) = phone {
+        shared.lock().unwrap().joined.insert(secret.to_vec());
         let _ = phone.send(socket);
     }
 }

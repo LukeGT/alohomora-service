@@ -196,8 +196,9 @@ fn either_process_can_end_and_come_back() {
     let mut core = start_core();
     let _network = start_network(&socket);
     core.wait_for("The network process is connected");
+    // Told to stop, it does so by itself.
     core.signal(Signal::TERM);
-    core.child.wait().unwrap();
+    assert!(core.child.wait().unwrap().success());
 }
 
 /// Makes what the two units need, for `systemd/protocol-v2/test-units.sh`.

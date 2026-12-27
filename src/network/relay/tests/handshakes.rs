@@ -7,12 +7,11 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
     sign::{CertifiedKey, SingleCertAndKey},
     version::TLS13,
-    ClientConfig, ServerConfig,
+    ClientConfig, HandshakeKind, ServerConfig,
 };
 use tokio::{
     io::{duplex, AsyncReadExt},
-    net::UnixStream,
-    sync::watch,
+    sync::{mpsc, watch},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -24,39 +23,36 @@ use super::{
     phone::client,
 };
 use crate::{
-    boundary::{
-        read_frame, write_frame, Admission, AdmittedPhone, FromNetwork, PhonePin, RelayToken,
-        ToNetwork,
-    },
+    boundary::{Admission, AdmittedPhone, FromNetwork, PhonePin, RelayToken},
     network::{Core, Host},
     root_core::{keys::HostKey, tests::support::PHONE},
 };
 
-/// A core that signs, and does nothing else.
-fn core(key: Arc<HostKey>) -> Core {
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    let (mut answers, writer) = ours.into_split();
-    let (core, writing) = Core::new(writer);
-    let network = core.clone();
-    tokio::spawn(writing);
+/// A core that signs. Whatever else it is told comes out of the second value.
+pub fn core(key: Arc<HostKey>) -> (Core, mpsc::UnboundedReceiver<FromNetwork>) {
+    let (core, mut messages) = Core::unconnected();
+    let (tell, told) = mpsc::unbounded_channel();
+    let signer = core.clone();
     tokio::spawn(async move {
-        while let Ok((ToNetwork::Signature { call, signature }, _)) = read_frame(&mut answers).await
-        {
-            network.answered(call, signature);
+        let relay = "relay.example".to_owned().try_into().unwrap();
+        while let Some(message) = messages.recv().await {
+            let (call, signature) = match message {
+                FromNetwork::SignTls { call, hash } => (call, key.sign_tls(&hash)),
+                FromNetwork::SignRelayProof { call, nonce } => {
+                    (call, key.sign_relay_proof(&relay, &nonce))
+                }
+                event => {
+                    let _ = tell.send(event);
+                    continue;
+                }
+            };
+            signer.answered(call, signature.unwrap());
         }
     });
-    tokio::spawn(async move {
-        let (mut questions, mut writer) = theirs.into_split();
-        while let Ok((FromNetwork::SignTls { call, hash }, _)) = read_frame(&mut questions).await {
-            let signature = key.sign_tls(&hash).unwrap();
-            let answer = ToNetwork::Signature { call, signature };
-            write_frame(&mut writer, &answer).await.unwrap();
-        }
-    });
-    core
+    (core, told)
 }
 
-fn admission(pairing: bool) -> Option<Admission> {
+pub fn admission(pairing: bool) -> Option<Admission> {
     let phone = AdmittedPhone {
         pin: PhonePin(PHONE.phone.transport_key.pin()),
         relay_token: RelayToken::new([1; 16]),
@@ -78,7 +74,7 @@ impl TestHost {
             relay: "relay.example".to_owned().try_into().unwrap(),
         };
         let (_, admitted): (_, Admitted) = watch::channel(admission);
-        let acceptor = acceptor(&host, core(key.clone()), admitted).unwrap();
+        let acceptor = acceptor(&host, core(key.clone()).0, admitted).unwrap();
         Self { key, acceptor }
     }
 
@@ -136,6 +132,35 @@ async fn the_host_takes_only_the_phones_that_are_admitted() {
     let host = TestHost::new(None);
     let (pin, _) = shake(&host.acceptor, client(host.pin(), &PHONE.transport_pkcs8)).await;
     assert_eq!(pin, None);
+}
+
+/// Each connection has to prove both keys anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_resumed() {
+    let host = TestHost::new(admission(false));
+    // Either of the first two alone would do, so the behaviour cannot show that one is missing.
+    let config = host.acceptor.config();
+    assert_eq!(config.send_tls13_tickets, 0);
+    assert!(!config.session_storage.can_cache() && !config.ticketer.enabled());
+    assert_eq!(config.max_early_data_size, 0);
+
+    // One client, which keeps every ticket that it gets.
+    let client = client(host.pin(), &PHONE.transport_pkcs8);
+    let connector = TlsConnector::from(Arc::new(client));
+    for _ in 0..2 {
+        let (phone, stream) = duplex(64 * 1024);
+        let name = ServerName::try_from("relayed.invalid").unwrap();
+        let stream: AnyStream = Box::new(stream);
+        let phone = async {
+            let mut phone = connector.connect(name, phone).await.unwrap();
+            let _ = phone.read_to_end(&mut Vec::new()).await;
+            phone.get_ref().1.handshake_kind()
+        };
+        let accept = async { host.acceptor.accept(stream).await.is_ok() };
+        let (kind, is_accepted) = tokio::join!(phone, accept);
+        assert!(is_accepted);
+        assert_eq!(kind, Some(HandshakeKind::Full));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -265,6 +265,8 @@ pub enum WakeOutcome {
     RateLimited,
     /// The wakes that the relay allows for this day are used up, until 00:00 UTC.
     DayUsedUp,
-    /// The relay could not be reached, or could not send it.
+    /// The relay could not send it, or it is not known what became of it.
     Failed,
+    /// The relay never got it.
+    NotSent,
 }

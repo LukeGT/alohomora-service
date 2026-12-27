@@ -192,6 +192,10 @@ async fn carry(
             },
             // The core has changed its mind about this phone.
             () = admission_is(&mut admitted, |now| !admits(now, &pin)) => {
+                // What it said before that still counts, such as that a request has ended.
+                while let Ok(message) = waiting.try_recv() {
+                    socket.send(pad(&message)).await?;
+                }
                 socket.close().await;
                 return Ok(());
             }

@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | [`message`] | How a request is made, hashed, signed and compressed |
 //! | [`approval`] | The key made for one request, and opening an answer with it |
-//! | [`state`] | Requests, limits and the schedule of wakes, as a pure state machine |
+//! | [`state`] | Requests, limits and push messages, as a pure state machine |
 //! | [`clock`], [`process`] | Time, and the process that asks |
 //!
 //! One task ([`Requests::new`]) owns the state, and does one thing after the other. **What arrives
@@ -18,7 +18,9 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{collections::VecDeque, convert::Infallible, io, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque, convert::Infallible, future::Future, io, sync::Arc, time::Duration,
+};
 
 use alohomora_protocol::{
     answer, host_message::Body, load, phone_message, AllPendingSent, Answer, Outcome, PhoneMessage,
@@ -32,7 +34,7 @@ use tokio::{
 
 use self::{
     approval::Returned,
-    clock::{sleep_until, unix_time, until_midnight, BootTime},
+    clock::{sleep_until, unix_time, until_next_day, BootTime},
     message::{payload, Opens, Prepared},
     state::{Effect, Event, RequestNumber, RequestsState},
 };
@@ -125,6 +127,7 @@ impl Ticket {
 enum Call {
     Ask(Box<Question>, oneshot::Sender<Result<Ticket, NotAsked>>),
     Unblock(u32),
+    Stop,
     Network(Link, network_link::Event),
 }
 
@@ -133,11 +136,12 @@ enum Call {
 pub struct Requests(mpsc::Sender<Call>);
 
 impl Requests {
-    /// The second value does the work and has to be run along. It only ends if the clock fails.
+    /// The second value does the work and has to be run along. It ends after [`Self::stop`], or if
+    /// the clock fails.
     pub fn new<D: Disk + Send + Sync>(
         store: Arc<Store<D>>,
         settings: Settings,
-    ) -> (Self, impl std::future::Future<Output = io::Error> + Send) {
+    ) -> (Self, impl Future<Output = io::Result<()>> + Send) {
         let (calls, waiting) = mpsc::channel(QUEUE);
         let worker = Worker {
             store,
@@ -160,6 +164,12 @@ impl Requests {
     /// Ends a user's block, and cancels the user's requests (6.7). For root only.
     pub async fn unblock(&self, uid: u32) {
         let _ = self.0.send(Call::Unblock(uid)).await;
+    }
+
+    /// Cancels every request and tells the phones that are connected (6.8). The work ends once they
+    /// are gone, for which the caller has to set a limit.
+    pub async fn stop(&self) {
+        let _ = self.0.send(Call::Stop).await;
     }
 }
 
@@ -197,7 +207,7 @@ struct Verdict {
 }
 
 impl<D: Disk + Send + Sync> Worker<D> {
-    async fn run(mut self, mut calls: mpsc::Receiver<Call>) -> io::Error {
+    async fn run(mut self, mut calls: mpsc::Receiver<Call>) -> io::Result<()> {
         loop {
             let deadline = self.state.next_deadline(BootTime::now());
             let due = async {
@@ -213,15 +223,31 @@ impl<D: Disk + Send + Sync> Worker<D> {
                         let _ = reply.send(self.ask(*question).await);
                     }
                     Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
+                    Call::Stop => {
+                        self.step(Event::Stop).await;
+                        self.until_phones_are_gone(calls).await;
+                        return Ok(());
+                    }
                     Call::Network(link, event) => self.hear(link, event).await,
                 },
                 Some(Ok(request)) = self.leaving.join_next() => {
                     self.step(Event::Ended(request, Outcome::Cancelled, None)).await;
                 }
-                due = due => match due {
-                    Ok(()) => self.step(Event::Time).await,
-                    Err(error) => return error,
-                },
+                due = due => {
+                    due?;
+                    self.step(Event::Time).await;
+                }
+            }
+        }
+    }
+
+    /// They have been told everything by then. Whoever still asks finds nobody.
+    async fn until_phones_are_gone(mut self, mut calls: mpsc::Receiver<Call>) {
+        while self.state.has_connections() {
+            match calls.recv().await {
+                Some(Call::Network(link, event)) => self.hear(link, event).await,
+                Some(Call::Ask(..) | Call::Unblock(_) | Call::Stop) => {}
+                None => return,
             }
         }
     }
@@ -309,10 +335,9 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 device,
                 request,
                 remaining,
-                remind,
             } => {
                 let prepared = &self.state.prepared(request)?.prepared;
-                let message = prepared.pending_for(&device, remaining, remind)?;
+                let message = prepared.pending_for(&device, remaining)?;
                 self.link.as_ref()?.send(connection, message).await.ok()?;
             }
             Effect::SendAllPendingSent(connection) => {
@@ -344,7 +369,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     None => Err(network_link::NoNetwork),
                 };
                 if sent.is_err() {
-                    return Some(Event::WakeResult(wake, WakeOutcome::Failed));
+                    return Some(Event::WakeResult(wake, WakeOutcome::NotSent));
                 }
             }
             Effect::Ended {
@@ -443,8 +468,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 }
             }
             Heard::WakeResult(wake, WakeOutcome::DayUsedUp) => {
-                let until = BootTime::now() + until_midnight(unix_time());
-                warn!("The relay sends no more push messages until 00:00 UTC");
+                let until = BootTime::now() + until_next_day(unix_time());
+                warn!("The relay sends no more push messages today");
                 self.step(Event::WakesUsedUp(wake, until)).await;
             }
             Heard::WakeResult(wake, outcome) => self.wake_ended(wake, outcome).await,

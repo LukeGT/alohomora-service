@@ -28,16 +28,19 @@ use log::{error, warn};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
-    time::timeout,
+    time::{timeout_at, Instant},
 };
 use tokio_rustls::TlsAcceptor;
 
 use self::{
-    control::WakeOrder,
+    control::{Taken, WakeOrder},
     dial::Dial,
     phone::PhoneQueues,
     tls::{acceptor, Admitted, TlsError},
 };
+#[cfg(test)]
+use dial::Pipes;
+
 use super::{Core, Host, Transport};
 use crate::boundary::{Command, WakeOutcome, WAKE_TIMEOUT};
 
@@ -59,6 +62,8 @@ enum Reach {
     Https,
     #[cfg(test)]
     Local(SocketAddr),
+    #[cfg(test)]
+    Piped(Pipes),
 }
 
 pub struct RelayTransport(Reach);
@@ -75,11 +80,19 @@ impl RelayTransport {
         Self(Reach::Local(address))
     }
 
+    /// Without sockets, so that a test can also let the time pass.
+    #[cfg(test)]
+    fn piped(pipes: Pipes) -> Self {
+        Self(Reach::Piped(pipes))
+    }
+
     fn station(self, host: Host, core: Core, admitted: Admitted) -> Result<Station, TlsError> {
         let dial = match self.0 {
             Reach::Https => Dial::https(&host)?,
             #[cfg(test)]
             Reach::Local(address) => Dial::local(&host, address),
+            #[cfg(test)]
+            Reach::Piped(pipes) => Dial::piped(&host, pipes),
         };
         Ok(Station {
             acceptor: acceptor(&host, core.clone(), admitted.clone())?,
@@ -107,6 +120,19 @@ impl Transport for RelayTransport {
     }
 }
 
+/// What became of a wake, in time for the core.
+async fn outcome_of(has_taken: Taken) -> WakeOutcome {
+    let deadline = Instant::now() + WAKE_ANSWER_TIMEOUT;
+    match timeout_at(deadline, has_taken).await {
+        Ok(Ok(answer)) => match timeout_at(deadline, answer).await {
+            Ok(Ok(outcome)) => outcome,
+            // The relay has it, and may have sent it.
+            _ => WakeOutcome::Failed,
+        },
+        _ => WakeOutcome::NotSent,
+    }
+}
+
 /// Does what the core says, in its order. Nothing here waits for a phone or the relay.
 async fn obey(
     station: &Station,
@@ -122,17 +148,9 @@ async fn obey(
         };
         match command {
             None => return,
-            Some(Command::Listen(admission)) => {
-                // The relay need not hear the same twice.
-                admit.send_if_modified(|current| {
-                    let changes = current.as_ref() != Some(&admission);
-                    *current = Some(admission);
-                    changes
-                });
-            }
-            Some(Command::Disconnect) => {
-                admit.send_replace(None);
-            }
+            // Also if it says the same as before: with each new request, a pause has to end.
+            Some(Command::Listen(admission)) => drop(admit.send_replace(Some(admission))),
+            Some(Command::Disconnect) => drop(admit.send_replace(None)),
             Some(Command::Send {
                 connection,
                 message,
@@ -149,21 +167,19 @@ async fn obey(
                 urgency,
                 firebase_id,
             }) => {
-                let (answer, answered) = oneshot::channel();
-                let order = order.send(WakeOrder {
+                let (taken, has_taken) = oneshot::channel();
+                // If this fails, so does the wait for it.
+                let _ = order.send(WakeOrder {
                     wake,
                     push_id,
                     ttl_seconds,
                     urgency,
                     firebase_id,
-                    answer,
+                    taken,
                 });
                 let core = station.core.clone();
                 wakes.spawn(async move {
-                    let outcome = match (order, timeout(WAKE_ANSWER_TIMEOUT, answered).await) {
-                        (Ok(()), Ok(Ok(outcome))) => outcome,
-                        _ => WakeOutcome::Failed,
-                    };
+                    let outcome = outcome_of(has_taken).await;
                     // Without the core, this process ends anyway.
                     let _ = core.wake_result(wake, outcome).await;
                 });

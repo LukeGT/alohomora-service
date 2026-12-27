@@ -34,7 +34,8 @@ with_each_relay!(
     a_phone_that_vanishes_while_it_answers_can_answer_again,
     nobody_is_reached,
     the_day_of_the_relay_is_used_up,
-    a_forgotten_request_is_brought_back_once,
+    the_last_thing_that_a_phone_says_arrives,
+    a_stopping_core_says_goodbye,
 );
 
 /// The two phones of a host, each with a key of its own.
@@ -77,13 +78,24 @@ async fn a_secret_is_released_after_a_wake(kind: Kind) {
     let secret = world.store.read_secret(&master, item).unwrap();
     assert_eq!(&secret[..], b"secret value one");
 
+    if let Kind::StandIn = kind {
+        // The relay has to know which attempts came to something, or it gives them up under a flood.
+        for _ in 0..100 {
+            if world.relay.established.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(world.relay.established.load(Ordering::Relaxed), 1);
+    }
+
     // Once nothing is pending any more, the host can no longer be reached.
     assert!(session.next().await.is_none());
 }
 
 async fn sudo_is_approved_on_a_later_connection(kind: Kind) {
     let world = World::new(kind).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let first = session.fetch().await;
     session.leave().await;
@@ -100,12 +112,12 @@ async fn sudo_is_approved_on_a_later_connection(kind: Kind) {
 
 async fn a_denial_ends_the_request(kind: Kind) {
     let world = World::new(kind).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let shows = session.fetch().await;
     assert_eq!(session.answer(shows.deny(true)).await, Outcome::Denied);
     assert!(matches!(ticket.ended().await, Ended::Denied));
-    let blocked = world.requests.ask(sudo("true")).await;
+    let blocked = world.requests.ask(sudo()).await;
     assert!(blocked.is_err());
 }
 
@@ -115,7 +127,7 @@ async fn a_request_expires(kind: Kind) {
         ..settings()
     };
     let world = World::with(kind, Sample::new().store, settings, None).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let shows = session.fetch().await;
     assert!(shows.remaining_ms <= 3000);
@@ -127,7 +139,7 @@ async fn a_request_expires(kind: Kind) {
 
 async fn a_cancelled_request_leaves_the_phone(kind: Kind) {
     let world = World::new(kind).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     session.fetch().await;
     reaches(&mut ticket.status(), Status::Reached).await;
@@ -144,7 +156,7 @@ async fn a_cancelled_request_leaves_the_phone(kind: Kind) {
 
 async fn a_stranger_reaches_nobody(kind: Kind) {
     let world = World::new(kind).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     // Without a token that the host knows, the relay is the end.
     let mut stranger = OTHER_PHONE.with_another_transport_key();
     let end = world.way.connect(&stranger).await;
@@ -166,7 +178,7 @@ async fn a_stranger_reaches_nobody(kind: Kind) {
 
 async fn an_answer_cannot_be_replayed_or_moved(kind: Kind) {
     let world = World::new(kind).await;
-    let tickets = [world.ask(sudo("true")).await, world.ask(sudo("true")).await];
+    let tickets = [world.ask(sudo()).await, world.ask(sudo()).await];
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let list = session.list().await;
     let answer = list[0].approve(&PHONE);
@@ -228,7 +240,7 @@ async fn a_request_outlives_the_relay(kind: Kind) {
 
 async fn a_phone_that_vanishes_while_it_answers_can_answer_again(kind: Kind) {
     let world = World::new(kind).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let first = session.fetch().await;
     let answer = first.approve(&PHONE);
@@ -256,14 +268,15 @@ async fn a_phone_that_vanishes_while_it_answers_can_answer_again(kind: Kind) {
 async fn nobody_is_reached(kind: Kind) {
     let mut settings = settings();
     settings.times.not_reached = Duration::from_secs(2);
-    settings.times.repeats[0] = Duration::from_secs(1);
     let world = World::with(kind, Sample::new().store, settings, None).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut status = ticket.status();
     reaches(&mut status, Status::Sent).await;
-    // The push is repeated.
-    assert_eq!(world.relay.pushed(2).await.len(), 2);
     reaches(&mut status, Status::NotReached).await;
+    // There is one more push, and then none.
+    world.relay.pushed(2).await;
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(world.relay.pushed(2).await.len(), 2);
     // It still can be.
     let mut session = world.way.connect(&PHONE).await.unwrap();
     session.fetch().await;
@@ -272,9 +285,9 @@ async fn nobody_is_reached(kind: Kind) {
 
 async fn the_day_of_the_relay_is_used_up(kind: Kind) {
     let mut settings = settings();
-    settings.times.repeats = [1, 2, 3, 4].map(Duration::from_secs);
+    settings.times.not_reached = Duration::from_secs(1);
     let world = World::with(kind, Sample::new().store, settings, Some(1)).await;
-    let ticket = world.ask(sudo("true")).await;
+    let ticket = world.ask(sudo()).await;
     let mut status = ticket.status();
     reaches(&mut status, Status::Sent).await;
     reaches(&mut status, Status::PushLimit).await;
@@ -296,24 +309,33 @@ async fn the_day_of_the_relay_is_used_up(kind: Kind) {
     assert_eq!(world.relay.pushes.lock().unwrap().len(), 1);
 }
 
-async fn a_forgotten_request_is_brought_back_once(kind: Kind) {
-    let mut settings = settings();
-    settings.times.reminder = Duration::from_secs(1);
+/// Most phones fetch a request, say so and leave at once.
+async fn the_last_thing_that_a_phone_says_arrives(kind: Kind) {
+    let settings = Settings {
+        requests_per_minute: 100,
+        ..settings()
+    };
     let world = World::with(kind, Sample::new().store, settings, None).await;
-    let _ticket = world.ask(sudo("true")).await;
-    world.relay.pushed(1).await;
-    for expected in [false, true, false] {
+    for _ in 0..10 {
+        let ticket = world.ask(sudo()).await;
         let mut session = world.way.connect(&PHONE).await.unwrap();
-        assert_eq!(session.fetch().await.remind, expected);
+        session.fetch().await;
         session.leave().await;
-        // The reminder, and nothing after it.
-        assert!(world
-            .relay
-            .pushed(2)
-            .await
-            .iter()
-            .all(|push| push.is_urgent));
+        reaches(&mut ticket.status(), Status::Reached).await;
     }
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(world.relay.pushes.lock().unwrap().len(), 2);
+}
+
+async fn a_stopping_core_says_goodbye(kind: Kind) {
+    let mut world = World::new(kind).await;
+    let ticket = world.ask(sudo()).await;
+    let mut session = world.way.connect(&PHONE).await.unwrap();
+    session.fetch().await;
+    world.requests.stop().await;
+    assert_eq!(session.settled().await.outcome(), Outcome::Cancelled);
+    assert!(session.next().await.is_none());
+    assert!(matches!(ticket.ended().await, Ended::Cancelled));
+    // The work is done once the phone is gone, and nobody can ask any more.
+    let end = timeout(Duration::from_secs(5), &mut world.worker).await;
+    end.expect("it went on").unwrap().unwrap();
+    assert!(world.requests.ask(sudo()).await.is_err());
 }

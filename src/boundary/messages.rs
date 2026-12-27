@@ -159,6 +159,7 @@ impl Message for FromNetwork {
                     3 => WakeOutcome::RateLimited,
                     4 => WakeOutcome::Failed,
                     5 => WakeOutcome::DayUsedUp,
+                    6 => WakeOutcome::NotSent,
                     _ => return None,
                 },
             },
@@ -198,6 +199,7 @@ impl Message for FromNetwork {
                     WakeOutcome::RateLimited => 3,
                     WakeOutcome::Failed => 4,
                     WakeOutcome::DayUsedUp => 5,
+                    WakeOutcome::NotSent => 6,
                 };
                 (
                     kind::WAKE_RESULT,

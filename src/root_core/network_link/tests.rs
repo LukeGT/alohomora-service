@@ -319,7 +319,7 @@ async fn anything_else_ends_the_connection() {
         frame(4, &[0; 4]),
         frame(5, &[0; 5]),
         frame(6, &[0, 0, 0, 0, 0]),
-        frame(6, &[0, 0, 0, 0, 6]),
+        frame(6, &[0, 0, 0, 0, 7]),
         vec![0; 5],
         vec![0xff; 5],
         vec![0xff; 100_000],

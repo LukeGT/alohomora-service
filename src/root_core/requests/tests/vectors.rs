@@ -3,16 +3,19 @@
 use std::{collections::HashMap, io::Read, time::Duration};
 
 use alohomora_protocol::{
-    load, ApprovalRequest, Attribute, ChainEnd, LoadError, Process, ReadSecrets, Requester, Target,
-    TargetKind,
+    load, ApprovalRequest, Attribute, ChainEnd, LoadError, Process, ReadSecrets, Requester, Spoof,
+    Sudo, Target, TargetKind,
 };
 use flate2::bufread::DeflateDecoder;
 use serde::Deserialize;
 
-use super::super::{
-    approval::{AnswerKey, Returned},
-    message::{request_hash, text, Kind, MessageError, RequestBytes},
-    Action,
+use super::{
+    super::{
+        approval::{AnswerKey, Returned},
+        message::{request_hash, text, Kind, MessageError, RequestBytes},
+        Action,
+    },
+    questions::true_as_root,
 };
 use crate::root_core::{
     crypto,
@@ -238,4 +241,36 @@ fn a_request_that_a_phone_would_refuse_is_not_sent() {
     assert!(made(named(256), read("one")).is_ok());
     let end = made(named(257), read("one"));
     assert!(matches!(end, Err(MessageError::TooLong(_))));
+}
+
+/// Both those that ask and those that write to a pipe.
+#[test]
+fn the_path_of_a_program_has_a_limit_wherever_it_is() {
+    let program = |length| Process {
+        pid: 7,
+        comm: "example".into(),
+        command_line: Some(text(b"example")),
+        spoof: Some(Spoof {
+            real_executable: Some(vec![b'a'; length]),
+            arguments_moved: false,
+        }),
+    };
+    let piped = |input_writers| {
+        Action::Sudo(Sudo {
+            input_writers,
+            ..true_as_root()
+        })
+    };
+    for (length, is_sent) in [(4096, true), (4097, false)] {
+        for end in [
+            made(requester(vec![program(length)]), piped(vec![])),
+            made(requester(vec![]), piped(vec![program(length)])),
+        ] {
+            match end {
+                Ok(_) => assert!(is_sent),
+                Err(MessageError::TooLong(_)) => assert!(!is_sent),
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
 }

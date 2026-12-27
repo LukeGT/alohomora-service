@@ -97,7 +97,7 @@ impl RequestBytes {
         lifetime: Duration,
         answer_key: &AnswerKey,
     ) -> Result<Self, MessageError> {
-        check_names(&requester)?;
+        check_names(&requester, &action)?;
         let mut request = ApprovalRequest {
             request_id: crypto::random_bytes::<32>()?.to_vec(),
             created_at_unix_ms: milliseconds(unix_time()),
@@ -153,14 +153,16 @@ pub fn request_hash(host: &HostPin, device: &DeviceId, request_bytes: &[u8]) -> 
     RequestHash::from_bytes(crypto::hash(&parts.concat()))
 }
 
-fn check_names(requester: &Requester) -> Result<(), MessageError> {
+fn check_names(requester: &Requester, action: &Action) -> Result<(), MessageError> {
     if requester.username.len() > MAX_NAME_BYTES {
         return Err(MessageError::TooLong("the user's name"));
     }
-    let spoofs = requester
-        .chain
-        .iter()
-        .filter_map(|process| process.spoof.as_ref());
+    let writers = match action {
+        Action::Sudo(sudo) => &sudo.input_writers[..],
+        _ => &[],
+    };
+    let processes = requester.chain.iter().chain(writers);
+    let spoofs = processes.filter_map(|process| process.spoof.as_ref());
     let mut paths = spoofs.filter_map(|spoof| spoof.real_executable.as_ref());
     if paths.any(|path| path.len() > MAX_PATH_BYTES) {
         return Err(MessageError::TooLong("the path of a program"));
@@ -235,13 +237,8 @@ impl Prepared {
         })
     }
 
-    /// The same every time, but for the time that is left and whether to alert again.
-    pub fn pending_for(
-        &self,
-        device: &DeviceId,
-        remaining: Duration,
-        remind: bool,
-    ) -> Option<Payload> {
+    /// The same every time, but for the time that is left.
+    pub fn pending_for(&self, device: &DeviceId, remaining: Duration) -> Option<Payload> {
         let copy = self.copies.get(device)?;
         let opens = match &copy.opens {
             Opens::SealedMaster(sealed) => WireOpens::SealedMaster(sealed.as_bytes().to_vec()),
@@ -251,7 +248,8 @@ impl Prepared {
             compressed_request: self.compressed.clone(),
             remaining_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
             opens: Some(opens),
-            remind,
+            // One request never alerts twice (9.3).
+            remind: false,
             host_signature: copy.signature.to_vec(),
         }))
     }

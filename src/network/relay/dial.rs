@@ -37,7 +37,13 @@ enum Way {
     /// To a relay in the same test, without TLS.
     #[cfg(test)]
     Local(SocketAddr),
+    /// The other end of each connection goes to the test.
+    #[cfg(test)]
+    Piped(Pipes),
 }
+
+#[cfg(test)]
+pub type Pipes = tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>;
 
 pub struct Dial {
     relay: String,
@@ -70,6 +76,11 @@ impl Dial {
         Self::new(host, Way::Local(address))
     }
 
+    #[cfg(test)]
+    pub fn piped(host: &Host, pipes: Pipes) -> Self {
+        Self::new(host, Way::Piped(pipes))
+    }
+
     /// The caller has to limit the time.
     pub async fn connect(&self, end: End) -> Result<Socket, Ended> {
         let path = match end {
@@ -92,6 +103,12 @@ impl Dial {
             }
             #[cfg(test)]
             Way::Local(address) => Box::new(TcpStream::connect(address).await?),
+            #[cfg(test)]
+            Way::Piped(pipes) => {
+                let (ours, theirs) = tokio::io::duplex(64 * 1024);
+                pipes.send(theirs).map_err(io::Error::other)?;
+                Box::new(ours)
+            }
         })
     }
 }

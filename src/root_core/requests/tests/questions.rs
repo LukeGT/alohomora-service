@@ -30,14 +30,18 @@ fn question(action: Action) -> Question {
     }
 }
 
-pub fn sudo(command: &str) -> Question {
-    question(Action::Sudo(Sudo {
-        argv: vec![text(b"sudo"), text(command.as_bytes())],
+pub fn true_as_root() -> Sudo {
+    Sudo {
+        argv: vec![text(b"sudo"), text(b"true")],
         working_directory: b"/home/alice".to_vec(),
         standard_input: Input::Empty.into(),
         operation: Operation::Run.into(),
         ..Sudo::default()
-    }))
+    }
+}
+
+pub fn sudo() -> Question {
+    question(Action::Sudo(true_as_root()))
 }
 
 /// Asks for the item "one" of [`crate::root_core::tests::support::Sample`].

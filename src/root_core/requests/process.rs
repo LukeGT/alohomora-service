@@ -43,3 +43,47 @@ pub async fn until_readable(fd: OwnedFd) -> io::Result<()> {
         .await
         .map(drop)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command};
+
+    use super::*;
+
+    fn sleeping() -> (Child, Pid) {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = Pid::from_child(&child);
+        (child, pid)
+    }
+
+    /// Only root can choose the number of the next process. CI does this in a step of its own.
+    #[test]
+    #[ignore = "needs root"]
+    fn another_process_with_the_same_number_is_not_taken_for_it() {
+        let (mut child, pid) = sleeping();
+        let process = RequesterProcess::open(pid).unwrap();
+        assert!(process.is_running());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!process.is_running());
+
+        let before = (pid.as_raw_nonzero().get() - 1).to_string();
+        let mut other = (0..1000)
+            .find_map(|_| {
+                std::fs::write("/proc/sys/kernel/ns_last_pid", &before).unwrap();
+                let (mut other, number) = sleeping();
+                if number == pid {
+                    return Some(other);
+                }
+                // Something else was faster.
+                other.kill().unwrap();
+                other.wait().unwrap();
+                None
+            })
+            .expect("the number was never free");
+        assert!(RequesterProcess::open(pid).unwrap().is_running());
+        assert!(!process.is_running());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+}

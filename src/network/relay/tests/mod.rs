@@ -12,11 +12,17 @@ mod handshakes;
 mod phone;
 mod relays;
 mod scenarios;
+mod transport;
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use rustix::process::geteuid;
-use tokio::{net::UnixListener, sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    net::UnixListener,
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
 
 use self::{
     phone::Way,
@@ -39,6 +45,7 @@ struct World {
     requests: Requests,
     store: Arc<Store<SimDisk>>,
     way: Way,
+    worker: JoinHandle<io::Result<()>>,
     _host: JoinSet<()>,
     _directory: Directory,
 }
@@ -54,7 +61,7 @@ impl Drop for Directory {
 /// The real times, but for those that a test would have to wait for.
 fn settings() -> Settings {
     let mut settings = Settings::default();
-    settings.times.first_wake = Duration::from_millis(100);
+    settings.times.first_push = Duration::from_millis(100);
     settings.times.linger = Duration::from_secs(2);
     settings
 }
@@ -80,9 +87,7 @@ impl World {
         let (requests, worker) = Requests::new(store.clone(), settings);
 
         let mut host = JoinSet::new();
-        host.spawn(async {
-            worker.await;
-        });
+        let worker = tokio::spawn(worker);
         host.spawn({
             let (store, requests) = (store.clone(), requests.clone());
             async move {
@@ -110,6 +115,7 @@ impl World {
             requests,
             store,
             way,
+            worker,
             _host: host,
             _directory: directory,
         }

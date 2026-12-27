@@ -30,7 +30,10 @@ const BLOCK: Duration = Duration::from_secs(10 * 60);
 /// Push messages to one phone in an hour (9.3).
 const MAX_PUSHES: usize = 400;
 const MAX_PUSHES_PER_USER: usize = 300;
-const MAX_REPEATS: usize = 20;
+/// And in a minute. The relay sends a phone ten in a minute, and the rest are for the other users.
+const MAX_PUSHES_PER_USER_A_MINUTE: usize = 7;
+/// Push messages to one phone for one request (9.3).
+const MAX_PUSHES_PER_REQUEST: usize = 2;
 /// After as many refused answers, a phone's connection is closed (6.5).
 const MAX_REFUSED_ANSWERS: u32 = 5;
 /// As long as the relay lets a push message wait for a phone.
@@ -47,12 +50,11 @@ pub struct Settings {
 /// Not for configuration. Tests cannot wait for the real ones.
 #[derive(Clone, Debug)]
 pub struct Times {
-    /// Before a phone is woken, so that a request that is cancelled at once wakes nobody.
-    pub first_wake: Duration,
-    /// Later wakes, counted from the first.
-    pub repeats: [Duration; 4],
-    /// From when a phone fetched a request until it is reminded.
-    pub reminder: Duration,
+    /// Before the first push message, so that a request that is cancelled at once sends none.
+    pub first_push: Duration,
+    /// How long a phone has to fetch a request, before the requester is told that it has not been
+    /// reached, and the second push message is sent. One that was never sent is also tried again
+    /// after this.
     pub not_reached: Duration,
     /// How long the host can still be reached after the last request ended.
     pub linger: Duration,
@@ -64,9 +66,7 @@ impl Default for Settings {
             requests_per_minute: 5,
             lifetime: HOUR,
             times: Times {
-                first_wake: Duration::from_secs(1),
-                repeats: [15, 60, 5 * 60, 20 * 60].map(Duration::from_secs),
-                reminder: Duration::from_secs(20 * 60),
+                first_push: Duration::from_secs(1),
                 not_reached: MINUTE,
                 linger: MINUTE,
             },
@@ -95,7 +95,7 @@ pub enum Status {
     Reached,
     /// A phone fetched it, but its notifications are turned off.
     NotificationsOff,
-    /// No phone has fetched it for a minute. The core goes on trying.
+    /// No phone has fetched it for a minute. It is still there if the app is opened.
     NotReached,
     /// It takes opening the app, because no more push messages may be sent.
     PushLimit,
@@ -125,6 +125,8 @@ pub enum Event<P> {
     Unblock(u32),
     LinkUp,
     LinkDown,
+    /// The core is stopping: every request ends, and nobody can connect any more.
+    Stop,
     Connected(ConnectionId, DeviceId),
     Gone(ConnectionId),
     Received(ConnectionId, RequestNumber, Shown),
@@ -148,7 +150,6 @@ pub enum Effect<P> {
         device: DeviceId,
         request: RequestNumber,
         remaining: Duration,
-        remind: bool,
     },
     SendAllPendingSent(ConnectionId),
     Close(ConnectionId),
@@ -180,20 +181,17 @@ struct Request<P> {
     prepared: P,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct CopyState {
-    fetched: Option<(BootTime, Shown)>,
-    reminder: Reminder,
+    /// What the phone did with it. `None` until it has said so.
+    fetched: Option<Shown>,
+    /// How many push messages for it the phone may have got.
+    pushes: usize,
+    /// When the next is due. `None` while one is on its way, and after the last.
+    next_push: Option<BootTime>,
+    /// What became of the last one.
+    push_outcome: Option<WakeOutcome>,
     has_outdated_key: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Reminder {
-    #[default]
-    NotDue,
-    /// The next time that the phone gets the request, it alerts again.
-    Due,
-    Given,
 }
 
 struct ConnectionState {
@@ -203,29 +201,16 @@ struct ConnectionState {
 
 #[derive(Default)]
 struct PhoneState {
-    /// While the phone has requests that it has not fetched.
-    round: Option<Round>,
-    /// A request that it had fetched has ended, and it should notice: when, and whose it was.
-    farewell: Option<(BootTime, u32)>,
+    /// A request that it had fetched has ended, and it should notice: when, whose and which.
+    farewell: Option<(BootTime, u32, RequestNumber)>,
     /// In the last hour.
-    pushes: VecDeque<(BootTime, u32, Push)>,
+    pushes: VecDeque<Push>,
 }
 
-/// One schedule of wakes for one phone (9.3).
-struct Round {
-    first: BootTime,
-    /// How many of its wakes are over, whether or not they were sent.
-    done: usize,
-    last: Option<BootTime>,
-    result: Option<WakeOutcome>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Push {
-    First,
-    /// A repeat or a reminder.
-    Again,
-    Farewell,
+struct Push {
+    at: BootTime,
+    uid: u32,
+    wake: WakeId,
 }
 
 #[derive(Default)]
@@ -252,8 +237,8 @@ pub struct RequestsState<P> {
     connections: BTreeMap<ConnectionId, ConnectionState>,
     phones: BTreeMap<DeviceId, PhoneState>,
     users: BTreeMap<u32, UserState>,
-    /// Whom each wake without an answer is for.
-    wakes: BTreeMap<WakeId, DeviceId>,
+    /// For which request, and to which phone, each wake is that has no answer yet.
+    wakes: BTreeMap<WakeId, (RequestNumber, DeviceId)>,
     no_wakes_until: Option<BootTime>,
     reach: Reach,
 }
@@ -270,14 +255,11 @@ fn forget_before<T>(
 }
 
 impl PhoneState {
-    fn may_push(&self, uid: u32, push: Push) -> bool {
-        let count = |counts: &dyn Fn(u32, Push) -> bool| {
-            let sent = self.pushes.iter();
-            sent.filter(|(_, uid, push)| counts(*uid, *push)).count()
-        };
-        count(&|_, _| true) < MAX_PUSHES
-            && count(&|other, _| other == uid) < MAX_PUSHES_PER_USER
-            && (push != Push::Again || count(&|_, other| other == Push::Again) < MAX_REPEATS)
+    fn may_push(&self, uid: u32, now: BootTime) -> bool {
+        let own = || self.pushes.iter().filter(|push| push.uid == uid);
+        self.pushes.len() < MAX_PUSHES
+            && own().count() < MAX_PUSHES_PER_USER
+            && own().filter(|push| push.at + MINUTE > now).count() < MAX_PUSHES_PER_USER_A_MINUTE
     }
 }
 
@@ -323,6 +305,10 @@ impl<P> RequestsState<P> {
         Some(self.connections.get(&connection)?.device)
     }
 
+    pub fn has_connections(&self) -> bool {
+        !self.connections.is_empty()
+    }
+
     /// The requests that wait and have not expired, with what the caller prepared for each.
     pub fn waiting(&self, now: BootTime) -> impl Iterator<Item = (RequestNumber, &P)> {
         self.requests
@@ -340,9 +326,8 @@ impl<P> RequestsState<P> {
         self.forget(now);
         self.apply(event, now, &mut effects);
         self.expire(now, &mut effects);
-        self.remind(now, &mut effects);
-        self.plan_rounds(now);
         self.wake(now, &mut effects);
+        self.say_farewell(now, &mut effects);
         self.change_reach(now, &mut effects);
         self.tell_statuses(now, &mut effects);
         effects
@@ -351,11 +336,10 @@ impl<P> RequestsState<P> {
     /// Lets go of what no limit needs any more.
     fn forget(&mut self, now: BootTime) {
         for phone in self.phones.values_mut() {
-            forget_before(&mut phone.pushes, |push| push.0, now, HOUR);
+            forget_before(&mut phone.pushes, |push| push.at, now, HOUR);
         }
-        self.phones.retain(|_, phone| {
-            phone.round.is_some() || phone.farewell.is_some() || !phone.pushes.is_empty()
-        });
+        self.phones
+            .retain(|_, phone| phone.farewell.is_some() || !phone.pushes.is_empty());
         for user in self.users.values_mut() {
             forget_before(&mut user.asked, |at| *at, now, MINUTE);
             forget_before(&mut user.denied, |at| *at, now, BLOCK);
@@ -391,10 +375,12 @@ impl<P> RequestsState<P> {
                     user.blocked_until = None;
                     user.denied.clear();
                 }
-                let own = self.requests.iter().filter(|(_, own)| own.uid == uid);
-                for request in own.map(|(number, _)| *number).collect::<Vec<_>>() {
-                    self.end(request, Outcome::Cancelled, None, now, effects);
-                }
+                self.end_all(
+                    |request| request.uid == uid,
+                    Outcome::Cancelled,
+                    now,
+                    effects,
+                );
             }
             Event::LinkUp => {
                 if self.reach != Reach::Nobody {
@@ -402,6 +388,10 @@ impl<P> RequestsState<P> {
                 }
             }
             Event::LinkDown => self.connections.clear(),
+            Event::Stop => {
+                self.end_all(|_| true, Outcome::Cancelled, now, effects);
+                self.reach = Reach::Until(now);
+            }
             Event::Connected(connection, device) => {
                 let state = ConnectionState {
                     device,
@@ -422,11 +412,7 @@ impl<P> RequestsState<P> {
             }
             Event::Received(connection, request, shown) => {
                 if let Some(copy) = self.copy_of(connection, request) {
-                    let at = copy.fetched.map_or(now, |(at, _)| at);
-                    copy.fetched = Some((at, shown));
-                    if copy.reminder == Reminder::Due {
-                        copy.reminder = Reminder::Given;
-                    }
+                    copy.fetched = Some(shown);
                 }
             }
             Event::OutdatedKey(connection, request) => {
@@ -436,10 +422,10 @@ impl<P> RequestsState<P> {
                 self.refuse_answer(connection, effects);
             }
             Event::AnswerRefused(connection) => self.refuse_answer(connection, effects),
-            Event::WakeResult(wake, outcome) => self.wake_answered(wake, outcome),
+            Event::WakeResult(wake, outcome) => self.wake_answered(wake, outcome, now),
             Event::WakesUsedUp(wake, until) => {
                 self.no_wakes_until = Some(until);
-                self.wake_answered(wake, WakeOutcome::DayUsedUp);
+                self.wake_answered(wake, WakeOutcome::DayUsedUp, now);
             }
             Event::Time => {}
         }
@@ -457,7 +443,14 @@ impl<P> RequestsState<P> {
         let number = RequestNumber(self.last_request);
         let user = self.users.entry(uid).or_default();
         user.asked.push_back(now);
-        let copies = devices.into_iter().map(|id| (id, CopyState::default()));
+        let copy = CopyState {
+            fetched: None,
+            pushes: 0,
+            next_push: Some(now + self.settings.times.first_push),
+            push_outcome: None,
+            has_outdated_key: false,
+        };
+        let copies = devices.into_iter().map(|id| (id, copy));
         let request = Request {
             uid,
             asked_at: now,
@@ -496,14 +489,13 @@ impl<P> RequestsState<P> {
         now: BootTime,
     ) -> Option<Effect<P>> {
         let request = self.requests.get(&number)?;
-        let copy = request.copies.get(&device)?;
         let remaining = request.expires_at.since(now);
-        (!remaining.is_zero()).then_some(Effect::SendPending {
+        let was_asked = request.copies.contains_key(&device);
+        (was_asked && !remaining.is_zero()).then_some(Effect::SendPending {
             connection,
             device,
             request: number,
             remaining,
-            remind: copy.reminder == Reminder::Due,
         })
     }
 
@@ -537,9 +529,9 @@ impl<P> RequestsState<P> {
             let is_connected = told.iter().any(|(_, connected)| connected == device);
             if copy.fetched.is_some() && !is_connected {
                 // Together with others that end about now.
-                let due = now + self.settings.times.first_wake;
+                let due = now + self.settings.times.first_push;
                 let phone = self.phones.entry(*device).or_default();
-                phone.farewell.get_or_insert((due, request.uid));
+                phone.farewell.get_or_insert((due, request.uid, number));
             }
         }
         effects.push(Effect::Ended {
@@ -562,20 +554,47 @@ impl<P> RequestsState<P> {
         }
     }
 
-    fn wake_answered(&mut self, wake: WakeId, outcome: WakeOutcome) {
-        let phone = self.wakes.remove(&wake);
-        let phone = phone.and_then(|device| self.phones.get_mut(&device));
-        if let Some(round) = phone.and_then(|phone| phone.round.as_mut()) {
-            round.result = Some(outcome);
+    fn wake_answered(&mut self, wake: WakeId, outcome: WakeOutcome, now: BootTime) {
+        let Some((request, device)) = self.wakes.remove(&wake) else {
+            return;
+        };
+        if let (WakeOutcome::NotSent, Some(phone)) = (outcome, self.phones.get_mut(&device)) {
+            phone.pushes.retain(|push| push.wake != wake);
+        }
+        let request = self.requests.get_mut(&request);
+        let Some(copy) = request.and_then(|request| request.copies.get_mut(&device)) else {
+            return;
+        };
+        copy.push_outcome = Some(outcome);
+        copy.pushes += match outcome {
+            // Only what certainly did not reach the phone is tried again without being counted.
+            WakeOutcome::NotSent | WakeOutcome::RateLimited | WakeOutcome::DayUsedUp => 0,
+            WakeOutcome::Sent | WakeOutcome::Unregistered | WakeOutcome::Failed => 1,
+        };
+        let next = now + self.settings.times.not_reached;
+        copy.next_push = (copy.pushes < MAX_PUSHES_PER_REQUEST).then_some(next);
+    }
+
+    fn end_all(
+        &mut self,
+        is_over: impl Fn(&Request<P>) -> bool,
+        outcome: Outcome,
+        now: BootTime,
+        effects: &mut Vec<Effect<P>>,
+    ) {
+        let over = self.requests.iter().filter(|(_, request)| is_over(request));
+        for number in over.map(|(number, _)| *number).collect::<Vec<_>>() {
+            self.end(number, outcome, None, now, effects);
         }
     }
 
     fn expire(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
-        let over = self.requests.iter();
-        let over = over.filter(|(_, request)| request.expires_at <= now);
-        for number in over.map(|(number, _)| *number).collect::<Vec<_>>() {
-            self.end(number, Outcome::Expired, None, now, effects);
-        }
+        self.end_all(
+            |request| request.expires_at <= now,
+            Outcome::Expired,
+            now,
+            effects,
+        );
     }
 
     fn is_connected(&self, device: DeviceId) -> bool {
@@ -583,187 +602,87 @@ impl<P> RequestsState<P> {
         connections.any(|connection| connection.device == device)
     }
 
-    /// When a phone that has fetched a request is to be reminded of it.
-    fn reminder_at(&self, copy: &CopyState) -> Option<BootTime> {
-        let (fetched_at, _) = copy.fetched?;
-        (copy.reminder == Reminder::NotDue).then_some(fetched_at + self.settings.times.reminder)
-    }
-
-    fn remind(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
-        let due: Vec<_> = self
-            .requests
-            .iter()
-            .flat_map(|(number, request)| request.copies.iter().map(move |copy| (*number, copy)))
-            .filter(|(_, (_, copy))| self.reminder_at(copy).is_some_and(|at| at <= now))
-            .map(|(number, (device, _))| (number, *device))
-            .collect();
-        let mut woken = BTreeSet::new();
-        for (number, device) in due {
-            let Some(request) = self.requests.get_mut(&number) else {
-                continue;
-            };
-            if let Some(copy) = request.copies.get_mut(&device) {
-                copy.reminder = Reminder::Due;
-            }
-            let (uid, ttl) = (request.uid, request.expires_at.since(now));
-            if self.is_connected(device) {
-                for (connection, state) in &self.connections {
-                    if state.device == device {
-                        effects.extend(self.pending(*connection, device, number, now));
-                    }
-                }
-            } else if self.no_wakes_until.is_none() && woken.insert(device) {
-                self.push(device, &[uid], Push::Again, ttl, now, effects);
-            }
-        }
-    }
-
-    /// The requests that a phone has not fetched, from the oldest.
-    fn unfetched(&self, device: DeviceId) -> impl Iterator<Item = &Request<P>> {
-        self.requests.values().filter(move |request| {
-            let copy = request.copies.get(&device);
-            copy.is_some_and(|copy| copy.fetched.is_none())
-        })
-    }
-
-    /// A phone has a round while it has something to fetch. Requests that arrive during a round are
-    /// covered by its later wakes. If there are none left, the request begins a new one.
-    fn plan_rounds(&mut self, now: BootTime) {
-        let asked = self
-            .requests
-            .values()
-            .flat_map(|request| request.copies.keys());
-        let devices: BTreeSet<_> = self.phones.keys().chain(asked).copied().collect();
-        for device in devices {
-            let newest = self
-                .unfetched(device)
-                .map(|request| request.asked_at)
-                .last();
-            let is_connected = self.is_connected(device);
-            let phone = self.phones.entry(device).or_default();
-            let covered = match (&phone.round, newest) {
-                (None, _) => false,
-                (Some(round), Some(newest)) => {
-                    round.done <= self.settings.times.repeats.len()
-                        || round.last.is_some_and(|last| newest <= last)
-                }
-                (Some(_), None) => true,
-            };
-            if newest.is_none() {
-                phone.round = None;
-            } else if !covered && !is_connected {
-                phone.round = Some(Round {
-                    first: now + self.settings.times.first_wake,
-                    done: 0,
-                    last: None,
-                    result: None,
-                });
-            }
-        }
-    }
-
-    /// When each wake of a round is due.
-    fn wake_times(&self, round: &Round) -> impl Iterator<Item = BootTime> {
-        let first = round.first;
-        let repeats = self.settings.times.repeats;
-        std::iter::once(first).chain(repeats.into_iter().map(move |after| first + after))
-    }
-
-    fn next_wake(&self, device: DeviceId, phone: &PhoneState) -> Option<BootTime> {
-        if self.is_connected(device) {
+    /// When the next push message for this phone's copy of a request is due.
+    fn push_at(&self, device: DeviceId, copy: &CopyState) -> Option<BootTime> {
+        if copy.fetched.is_some() || self.is_connected(device) {
             return None;
         }
-        let round = phone.round.as_ref()?;
-        let due = self.wake_times(round).nth(round.done)?;
+        let due = copy.next_push?;
         Some(self.no_wakes_until.map_or(due, |until| due.max(until)))
     }
 
     fn wake(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
-        let due: Vec<_> = self
-            .phones
-            .iter()
-            .filter(|(device, phone)| self.next_wake(**device, phone).is_some_and(|at| at <= now))
-            .map(|(device, _)| *device)
+        let requests = self.requests.iter();
+        let copies = requests.flat_map(|(number, request)| {
+            let copies = request.copies.iter();
+            copies.map(move |(device, copy)| (*number, request, *device, copy))
+        });
+        let mut due: Vec<_> = copies
+            .filter(|(_, _, device, copy)| self.push_at(*device, copy).is_some_and(|at| at <= now))
+            .map(|(number, request, device, copy)| {
+                let ttl = request.expires_at.since(now);
+                (copy.pushes, number, device, request.uid, ttl)
+            })
             .collect();
-        for device in due {
-            let uids: Vec<_> = self.unfetched(device).map(|request| request.uid).collect();
-            let left = self
-                .unfetched(device)
-                .map(|each| each.expires_at.since(now));
-            let ttl = left.max().unwrap_or_default();
-            let Some(round) = self
-                .phones
-                .get(&device)
-                .and_then(|phone| phone.round.as_ref())
-            else {
-                continue;
-            };
-            let push = if round.done == 0 {
-                Push::First
-            } else {
-                Push::Again
-            };
-            // Those that were missed, during a suspend for example, are one wake.
-            let done = self.wake_times(round).filter(|at| *at <= now).count();
-            let is_sent = self.push(device, &uids, push, ttl, now, effects);
-            let phone = self.phones.get_mut(&device);
-            if let Some(round) = phone.and_then(|phone| phone.round.as_mut()) {
-                round.done = done;
-                round.last = Some(now);
-                if !is_sent {
-                    round.result = Some(WakeOutcome::RateLimited);
+        // Under a limit, the requests that the phone knows nothing of come first.
+        due.sort();
+        for (_, number, device, uid, ttl) in due {
+            let is_sent = self.push(device, number, uid, ttl, Urgency::High, now, effects);
+            let request = self.requests.get_mut(&number);
+            if let Some(copy) = request.and_then(|request| request.copies.get_mut(&device)) {
+                if is_sent {
+                    copy.next_push = None;
+                } else {
+                    copy.push_outcome = Some(WakeOutcome::RateLimited);
+                    copy.next_push = Some(now + self.settings.times.not_reached);
                 }
             }
         }
-        self.say_farewell(now, effects);
     }
 
-    /// Lets phones notice that a request which they had fetched has ended.
+    /// Lets phones notice that a request which they had fetched has ended. It alerts nobody.
     fn say_farewell(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
         let due: Vec<_> = self
             .phones
             .iter_mut()
             .filter_map(|(device, phone)| {
-                let (_, uid) = phone.farewell.take_if(|(at, _)| *at <= now)?;
-                Some((*device, uid))
+                let (_, uid, request) = phone.farewell.take_if(|(at, _, _)| *at <= now)?;
+                Some((*device, uid, request))
             })
             .collect();
-        for (device, uid) in due {
+        for (device, uid, request) in due {
             if self.no_wakes_until.is_none() && !self.is_connected(device) {
-                self.push(device, &[uid], Push::Farewell, LONGEST_TTL, now, effects);
+                let urgency = Urgency::Normal;
+                self.push(device, request, uid, LONGEST_TTL, urgency, now, effects);
             }
         }
     }
 
-    /// Counts it for the first of the users who may still send one. `false` if none may.
+    /// `false` if this user may not send the phone any more for now.
+    #[allow(clippy::too_many_arguments)] // One place counts and orders every push message.
     fn push(
         &mut self,
         device: DeviceId,
-        uids: &[u32],
-        push: Push,
+        request: RequestNumber,
+        uid: u32,
         ttl: Duration,
+        urgency: Urgency,
         now: BootTime,
         effects: &mut Vec<Effect<P>>,
     ) -> bool {
         let phone = self.phones.entry(device).or_default();
-        let Some(uid) = uids.iter().find(|uid| phone.may_push(**uid, push)) else {
+        if !phone.may_push(uid, now) {
             return false;
-        };
-        phone.pushes.push_back((now, *uid, push));
+        }
         self.last_wake = self.last_wake.wrapping_add(1);
         let wake = WakeId(self.last_wake);
-        // What became of a farewell matters to nobody.
-        if push != Push::Farewell {
-            self.wakes.insert(wake, device);
-        }
+        phone.pushes.push_back(Push { at: now, uid, wake });
+        self.wakes.insert(wake, (request, device));
         effects.push(Effect::Wake {
             wake,
             device,
             ttl: ttl.min(LONGEST_TTL),
-            urgency: match push {
-                Push::First | Push::Again => Urgency::High,
-                Push::Farewell => Urgency::Normal,
-            },
+            urgency,
         });
         true
     }
@@ -783,7 +702,7 @@ impl<P> RequestsState<P> {
 
     fn status_of(&self, request: &Request<P>, now: BootTime) -> Status {
         let copies = request.copies.values();
-        let shown: Vec<_> = copies.filter_map(|copy| Some(copy.fetched?.1)).collect();
+        let shown: Vec<_> = copies.filter_map(|copy| copy.fetched).collect();
         if request.copies.values().any(|copy| copy.has_outdated_key) {
             return Status::OutdatedKey;
         }
@@ -795,10 +714,8 @@ impl<P> RequestsState<P> {
                 Status::Reached
             };
         }
-        let phones = request.copies.keys().filter_map(|id| self.phones.get(id));
-        let results: Vec<_> = phones
-            .filter_map(|phone| phone.round.as_ref()?.result)
-            .collect();
+        let copies = request.copies.values();
+        let results: Vec<_> = copies.filter_map(|copy| copy.push_outcome).collect();
         let is_sent = results.contains(&WakeOutcome::Sent);
         let limits = [WakeOutcome::RateLimited, WakeOutcome::DayUsedUp];
         let is_limited =
@@ -835,19 +752,17 @@ impl<P> RequestsState<P> {
     /// When something happens by itself. `None` if nothing will.
     pub fn next_deadline(&self, now: BootTime) -> Option<BootTime> {
         let requests = self.requests.values().flat_map(|request| {
-            let reminders = request.copies.values();
-            let reminders = reminders.filter_map(|copy| self.reminder_at(copy));
+            let copies = request.copies.iter();
+            let pushes = copies.filter_map(|(device, copy)| self.push_at(*device, copy));
             let not_reached = Some(self.not_reached_at(request)).filter(|at| *at > now);
-            reminders.chain(not_reached).chain([request.expires_at])
+            pushes.chain(not_reached).chain([request.expires_at])
         });
-        let phones = self.phones.iter().flat_map(|(device, phone)| {
-            let farewell = phone.farewell.map(|(at, _)| at);
-            [self.next_wake(*device, phone), farewell]
-        });
+        let phones = self.phones.values();
+        let farewells = phones.filter_map(|phone| Some(phone.farewell?.0));
         let reach = match self.reach {
             Reach::Until(until) => Some(until),
             Reach::Nobody | Reach::WhilePending => None,
         };
-        requests.chain(phones.flatten()).chain(reach).min()
+        requests.chain(farewells).chain(reach).min()
     }
 }

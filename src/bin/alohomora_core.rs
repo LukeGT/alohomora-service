@@ -13,6 +13,7 @@
 use std::{
     env,
     error::Error,
+    io,
     ops::RangeInclusive,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -32,8 +33,13 @@ use pass_secret_service::{
     },
     service_manager,
 };
-use tokio::net::UnixListener;
+use tokio::{
+    net::UnixListener,
+    signal::unix::{signal, SignalKind},
+};
 use zeroize::Zeroizing;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     // Before anything else, also before there are threads: no key may exist without it.
@@ -69,10 +75,20 @@ fn run() -> Result<(), Box<dyn Error>> {
             let (requests, worker) = Requests::new(store.clone(), settings);
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
-                error = worker => Err(error.into()),
+                end = worker => Ok(end?),
+                end = stop_when_told(&requests) => Ok(end?),
                 end = service_manager::ready_and_alive() => match end? {},
             }
         })
+}
+
+/// When systemd stops the service, every request ends, and the phones are told so (6.8).
+async fn stop_when_told(requests: &Requests) -> io::Result<()> {
+    signal(SignalKind::terminate())?.recv().await;
+    requests.stop().await;
+    // The work ends by itself before that, unless a phone does not take the message.
+    tokio::time::sleep(STOP_TIMEOUT).await;
+    Ok(())
 }
 
 /// One that systemd made for this service.

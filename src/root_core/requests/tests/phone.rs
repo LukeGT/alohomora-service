@@ -29,10 +29,9 @@ use crate::root_core::{
 pub struct Shows {
     pub request: ApprovalRequest,
     pub hash: RequestHash,
-    /// Exactly as it came, but for the time that is left and the reminder.
+    /// Exactly as it came, but for the time that is left.
     pub fixed: Pending,
     pub remaining_ms: u32,
-    pub remind: bool,
 }
 
 /// The checks before anything is shown (6.2). `host` is the pinned key.
@@ -70,10 +69,13 @@ pub fn check(phone: &TestPhone, host: &[u8], pending: Pending) -> Result<Shows, 
     if expected != found {
         return Err("kind");
     }
-    let (remaining_ms, remind) = (pending.remaining_ms, pending.remind);
+    // One request never alerts twice (9.3).
+    if pending.remind {
+        return Err("a reminder");
+    }
+    let remaining_ms = pending.remaining_ms;
     let fixed = Pending {
         remaining_ms: 0,
-        remind: false,
         ..pending
     };
     Ok(Shows {
@@ -81,7 +83,6 @@ pub fn check(phone: &TestPhone, host: &[u8], pending: Pending) -> Result<Shows, 
         hash,
         fixed,
         remaining_ms,
-        remind,
     })
 }
 

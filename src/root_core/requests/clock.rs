@@ -64,10 +64,14 @@ pub fn unix_time() -> Duration {
 }
 
 const DAY: u64 = 24 * 60 * 60;
+/// By how much this machine's clock may be ahead of the relay's. Without this, a refusal at the end
+/// of the relay's day would count for the whole of the next.
+const MARGIN: u64 = 5 * 60;
 
-/// How long it is until 00:00 UTC, by a clock that shows `unix_time`.
-pub fn until_midnight(unix_time: Duration) -> Duration {
-    Duration::from_secs(DAY - unix_time.as_secs() % DAY)
+/// How long it is until the relay's next day has certainly begun (00:05 UTC), by a clock that shows
+/// `unix_time`.
+pub fn until_next_day(unix_time: Duration) -> Duration {
+    Duration::from_secs(DAY - (unix_time.as_secs() + DAY - MARGIN) % DAY)
 }
 
 #[cfg(test)]
@@ -87,8 +91,11 @@ mod tests {
     }
 
     #[test]
-    fn the_day_ends_at_midnight() {
-        let at = |seconds| until_midnight(Duration::from_secs(seconds)).as_secs();
-        assert_eq!((at(0), at(1), at(DAY - 1), at(DAY)), (DAY, DAY - 1, 1, DAY));
+    fn the_next_day_begins_five_minutes_late() {
+        let at = |seconds| until_next_day(Duration::from_secs(seconds)).as_secs();
+        assert_eq!(at(DAY - 1), 1 + MARGIN);
+        // It is just past midnight here, and perhaps not yet at the relay.
+        assert_eq!((at(0), at(2), at(MARGIN - 1)), (MARGIN, MARGIN - 2, 1));
+        assert_eq!((at(MARGIN), at(DAY + MARGIN + 1)), (DAY, DAY - 1));
     }
 }

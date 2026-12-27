@@ -1,6 +1,6 @@
 //! The real requests behind a hostile network process, which holds the phones' end of the wire.
 
-use std::{sync::Arc, time::Duration};
+use std::{process::Child, sync::Arc, time::Duration};
 
 use alohomora_protocol::{
     host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, Shown,
@@ -48,9 +48,7 @@ impl Hostile {
         let (stream, core) = UnixStream::pair().unwrap();
         let (requests, worker) = Requests::new(store.clone(), Settings::default());
         let mut tasks = JoinSet::new();
-        tasks.spawn(async {
-            worker.await;
-        });
+        tasks.spawn(async { drop(worker.await) });
         tasks.spawn({
             let (requests, store) = (requests.clone(), store.clone());
             async move {
@@ -158,8 +156,8 @@ async fn is_closed(hostile: &mut Hostile) {
 async fn an_answer_counts_only_for_its_own_request_and_kind() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
-    let (first, first_shows) = hostile.asked(sudo("true")).await;
-    let (second, second_shows) = hostile.asked(sudo("true")).await;
+    let (first, first_shows) = hostile.asked(sudo()).await;
+    let (second, second_shows) = hostile.asked(sudo()).await;
     let (secret, secret_shows) = hostile.asked(read_one()).await;
     let nonce = first_shows.open(&PHONE);
     let blob = secret_shows.open(&PHONE);
@@ -262,7 +260,7 @@ async fn a_key_from_before_a_rotation_approves_nothing() {
 async fn a_phone_that_was_removed_approves_nothing() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
-    let (ticket, shows) = hostile.asked(sudo("true")).await;
+    let (ticket, shows) = hostile.asked(sudo()).await;
     hostile.store.revoke_device(&PHONE.id()).unwrap();
     for _ in 0..5 {
         hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
@@ -284,7 +282,7 @@ async fn what_changed_after_it_was_shown_is_refused() {
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
     let changed = Question {
         is_unchanged: Box::new(|| false),
-        ..sudo("true")
+        ..sudo()
     };
     let (ticket, shows) = hostile.asked(changed).await;
     hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
@@ -296,13 +294,10 @@ async fn what_changed_after_it_was_shown_is_refused() {
 async fn a_request_ends_with_its_requester() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
+    let mut child = sleeping_process();
     let question = Question {
         process: process(child.id()),
-        ..sudo("true")
+        ..sudo()
     };
     let (ticket, shows) = hostile.asked(question).await;
     child.kill().unwrap();
@@ -313,9 +308,47 @@ async fn a_request_ends_with_its_requester() {
     hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;
 
     // Whoever holds the ticket can also just let go of it.
-    let (ticket, _) = hostile.asked(sudo("true")).await;
+    let (ticket, _) = hostile.asked(sudo()).await;
     drop(ticket);
     assert_eq!(hostile.outcome().await, Outcome::Cancelled);
+}
+
+fn sleeping_process() -> Child {
+    std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap()
+}
+
+/// The answer is there before the core has noticed that the requester is gone. That is certain here:
+/// everything runs in one thread, and the requester ends while the core judges another answer.
+#[tokio::test]
+async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_count() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let child = sleeping_process();
+    let asks = Question {
+        process: process(child.id()),
+        ..sudo()
+    };
+    let (ticket, shows) = hostile.asked(asks).await;
+    let child = std::sync::Mutex::new(child);
+    let other = Question {
+        is_unchanged: Box::new(move || {
+            let mut child = child.lock().unwrap();
+            child.kill().unwrap();
+            // Its number is free after this.
+            child.wait().is_ok()
+        }),
+        ..sudo()
+    };
+    let (other_ticket, other_shows) = hostile.asked(other).await;
+    let answers = [other_shows.approve(&PHONE), shows.approve(&PHONE)];
+    for answer in answers {
+        hostile.say(PHONES_CONNECTION, answer).await;
+    }
+    assert!(matches!(other_ticket.ended().await, Ended::Approved(_)));
+    assert!(matches!(ticket.ended().await, Ended::Cancelled));
 }
 
 #[tokio::test]
@@ -356,7 +389,7 @@ async fn a_phone_says_by_which_id_it_is_found() {
         firebase_id: "not an id".into(),
     };
     hostile.say(PHONES_CONNECTION, wrong).await;
-    let (ticket, shows) = hostile.asked(sudo("true")).await;
+    let (ticket, shows) = hostile.asked(sudo()).await;
     assert_eq!(id_in(&hostile.store), old);
 
     hostile.say(PHONES_CONNECTION, hello()).await;
@@ -370,7 +403,7 @@ async fn a_phone_says_by_which_id_it_is_found() {
 #[tokio::test]
 async fn the_wake_names_only_the_phone() {
     let mut hostile = Hostile::new().await;
-    let mut status = hostile.requests.ask(sudo("true")).await.unwrap();
+    let mut status = hostile.requests.ask(sudo()).await.unwrap();
     let listen = hostile.next().await;
     assert!(
         matches!(&listen, ToNetwork::Command(Command::Listen(admission))
@@ -396,7 +429,7 @@ async fn no_secret_of_a_request_reaches_the_network_process() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
     let mut secrets = vec![b"secret value one".to_vec()];
-    for question in [sudo("true"), read_one()] {
+    for question in [sudo(), read_one()] {
         let (ticket, shows) = hostile.asked(question).await;
         secrets.push(shows.open(&PHONE)[1..].to_vec());
         hostile.say(PHONES_CONNECTION, shows.approve(&PHONE)).await;

@@ -43,12 +43,15 @@ pub struct WakeOrder {
     pub ttl_seconds: u32,
     pub urgency: Urgency,
     pub firebase_id: FirebaseId,
-    /// Dropping it means [`WakeOutcome::Failed`].
-    pub answer: oneshot::Sender<WakeOutcome>,
+    /// Told when the order goes to the relay, with where the outcome will come. Dropping this one
+    /// means [`WakeOutcome::NotSent`], and dropping that one [`WakeOutcome::Failed`].
+    pub taken: oneshot::Sender<oneshot::Receiver<WakeOutcome>>,
 }
 
+pub type Taken = oneshot::Receiver<oneshot::Receiver<WakeOutcome>>;
+
 impl WakeOrder {
-    fn into_frame(self) -> (ToRelayBody, oneshot::Sender<WakeOutcome>) {
+    fn frame(&self) -> ToRelayBody {
         let priority = match self.urgency {
             Urgency::High => WakePriority::High,
             Urgency::Normal => WakePriority::Normal,
@@ -60,7 +63,7 @@ impl WakeOrder {
             data: self.push_id.as_bytes().to_vec(),
             priority: priority.into(),
         };
-        (ToRelayBody::Wake(wake), self.answer)
+        ToRelayBody::Wake(wake)
     }
 }
 
@@ -93,9 +96,12 @@ pub async fn keep_registered(
     // They outlive the control connection: the relay goes on carrying what it has joined.
     let mut phones = JoinSet::new();
     let mut admitted = station.admitted.clone();
+    // The core says who may connect with every new request, which must not wait for a long pause.
+    let mut asked = station.admitted.clone();
     let mut pause = FIRST_PAUSE;
     loop {
         admission_is(&mut admitted, |now| now.is_some()).await;
+        asked.mark_unchanged();
         let start = Instant::now();
         let held = tokio::select! {
             lost = hold(station, &mut orders, &mut phones) => Some(lost),
@@ -103,6 +109,7 @@ pub async fn keep_registered(
         };
         let Some(lost) = held else {
             info!("The relay is not needed any more");
+            pause = FIRST_PAUSE;
             continue;
         };
         if start.elapsed() >= LASTED {
@@ -111,8 +118,10 @@ pub async fn keep_registered(
         // Not the same for every host, or all would come back at once after an outage.
         let wait = pause.mul_f64(thread_rng().gen_range(0.75..=1.0));
         warn!("The relay: {lost}. Trying again in {} ms", wait.as_millis());
-        pause = LONGEST_PAUSE.min(pause * 2);
-        sleep(wait).await;
+        tokio::select! {
+            () = sleep(wait) => pause = LONGEST_PAUSE.min(pause * 2),
+            _ = asked.changed() => pause = FIRST_PAUSE,
+        }
     }
 }
 
@@ -168,7 +177,7 @@ async fn serve(
     refused: &mut Vec<oneshot::Sender<WakeOutcome>>,
 ) -> Result<Infallible, Lost> {
     let mut admitted = station.admitted.clone();
-    // The first round of the loop sends it.
+    // So that the first round of the loop sends it, before anybody is woken.
     admitted.mark_changed();
     let attempts = Arc::new(Semaphore::new(MAX_ATTEMPTS));
     let (proven, mut established) = mpsc::unbounded_channel();
@@ -177,6 +186,7 @@ async fn serve(
     let mut told_at = Instant::now();
     loop {
         tokio::select! {
+            biased;
             // It holds a sender itself, so there is always a change to wait for.
             _ = admitted.changed() => {
                 let frame = admitted.borrow_and_update().as_ref().map(admit);
@@ -186,10 +196,11 @@ async fn serve(
             }
             Some(secret) = established.recv() => socket.send(wire::established(&secret)).await?,
             Some(order) = orders.recv() => {
-                // Nobody waits any more for one that was ordered long before the relay was there.
-                if !order.answer.is_closed() {
-                    let wake = order.wake;
-                    let (frame, answer) = order.into_frame();
+                let (wake, frame) = (order.wake, order.frame());
+                let (answer, answered) = oneshot::channel();
+                // One that was ordered long before the relay was there has been given up, and the
+                // core will order another.
+                if order.taken.send(answered).is_ok() {
                     waiting.insert(wake, answer);
                     socket.send(frame).await?;
                 }

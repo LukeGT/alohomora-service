@@ -43,6 +43,10 @@ jobs:
         run: |
           sudo prlimit --memlock=unlimited:unlimited --pid $$
           cargo test --all-targets
+      - name: cargo test, for what only root can do
+        run: >
+          cargo test --lib --config "target.'cfg(unix)'.runner='sudo'"
+          same_number_is_not_taken_for_it -- --ignored
       # Warnings are not denied yet: the tree has ~200 existing ones. Clippy's deny-by-default
       # lints still fail the build.
       - name: cargo clippy

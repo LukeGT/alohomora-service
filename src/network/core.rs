@@ -66,6 +66,14 @@ impl Core {
         (core, write_all(writer, waiting))
     }
 
+    /// Without a connection: what it says comes out of the second value.
+    #[cfg(test)]
+    pub fn unconnected() -> (Self, mpsc::Receiver<FromNetwork>) {
+        let (queue, waiting) = mpsc::channel(QUEUE);
+        let numbers = Arc::default();
+        (Self { queue, numbers }, waiting)
+    }
+
     fn numbers(&self) -> MutexGuard<'_, NumbersState> {
         self.numbers.lock().unwrap_or_else(PoisonError::into_inner)
     }
