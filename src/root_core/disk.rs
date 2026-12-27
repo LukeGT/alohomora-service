@@ -34,7 +34,7 @@ pub trait Disk {
     /// Every name in it. One that is not text is changed so that it can be shown, and then is no
     /// name of ours.
     fn list(&self, directory: &str) -> io::Result<Vec<String>>;
-    /// Fails for anything that is not a regular file.
+    /// `InvalidData` for anything that is not a regular file, or is too large.
     fn read(&self, directory: &str, name: &str) -> io::Result<Vec<u8>>;
     /// Creates a file that must not exist.
     fn create(&self, directory: &str, name: &str) -> io::Result<Self::File>;
@@ -66,6 +66,19 @@ pub(super) fn temporary(name: &str) -> String {
     format!("{name}{TEMPORARY_SUFFIX}")
 }
 
+/// Says in an error which file or directory it was about.
+pub(super) fn about(directory: &str, name: &str) -> impl Fn(io::Error) -> StoreError {
+    let path = match (directory, name) {
+        (ROOT, name) => name.to_owned(),
+        (directory, ROOT) => directory.to_owned(),
+        _ => format!("{directory}/{name}"),
+    };
+    move |cause| StoreError::File {
+        path: path.clone(),
+        cause,
+    }
+}
+
 /// Creates a file with these contents and syncs it, but not its name.
 pub(super) fn create_file(
     disk: &impl Disk,
@@ -76,9 +89,12 @@ pub(super) fn create_file(
     if contents.len() as u64 > MOST_BYTES {
         return Err(StoreError::TooLarge);
     }
-    let mut file = disk.create(directory, name)?;
-    file.write(contents)?;
-    Ok(file.sync()?)
+    disk.create(directory, name)
+        .and_then(|mut file| {
+            file.write(contents)?;
+            file.sync()
+        })
+        .map_err(about(directory, name))
 }
 
 /// Writes a whole file so that `name` is as before or complete, whatever happens.
@@ -89,18 +105,27 @@ pub(super) fn write_atomically(
     contents: &[u8],
 ) -> Result<()> {
     let temporary = temporary(name);
-    if disk.exists(directory, &temporary)? {
-        disk.remove_file(directory, &temporary)?;
-    }
-    let written = create_file(disk, directory, &temporary, contents)
-        .and_then(|()| Ok(disk.rename(directory, &temporary, name)?));
+    remove_if_there(disk, directory, &temporary)?;
+    let written = create_file(disk, directory, &temporary, contents).and_then(|()| {
+        disk.rename(directory, &temporary, name)
+            .map_err(about(directory, name))
+    });
     if written.is_err() {
         // The first error is the one to report. If this fails too, the next write or the next
         // start removes the file.
         let _ = disk.remove_file(directory, &temporary);
     }
     written?;
-    Ok(disk.sync(directory)?)
+    disk.sync(directory).map_err(about(directory, ROOT))
+}
+
+/// Whether there was a file to remove.
+pub(super) fn remove_if_there(disk: &impl Disk, directory: &str, name: &str) -> Result<bool> {
+    match disk.remove_file(directory, name) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(about(directory, name)(error)),
+    }
 }
 
 pub(super) fn is_private(stat: &fs::Stat, user: u32) -> bool {
@@ -185,7 +210,10 @@ impl Disk for PrivateDirectory {
     fn read(&self, directory: &str, name: &str) -> io::Result<Vec<u8>> {
         // `NONBLOCK`: opening a named pipe would wait for a writer.
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = fs::openat(self.directory(directory)?, name, flags, Mode::empty())?;
+        let file = match fs::openat(self.directory(directory)?, name, flags, Mode::empty()) {
+            Err(Errno::LOOP) => return Err(io::ErrorKind::InvalidData.into()),
+            file => file?,
+        };
         let stat = fs::fstat(&file)?;
         let length = u64::try_from(stat.st_size).map_err(io::Error::other)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || length > MOST_BYTES {

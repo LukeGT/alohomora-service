@@ -2,10 +2,11 @@
 
 mod crash;
 mod disk;
+mod faults;
 mod never_stored;
 mod process;
-mod sim_disk;
+pub(super) mod sim_disk;
 mod store;
-mod support;
+pub(super) mod support;
 mod tampering;
 mod vectors;

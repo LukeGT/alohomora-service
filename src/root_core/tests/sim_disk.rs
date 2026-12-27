@@ -52,7 +52,10 @@ struct SimState {
     /// The first one is the root.
     inodes: Vec<Inode>,
     steps: usize,
-    crash_at: Option<usize>,
+    /// From this step on, changes fail.
+    fault: Option<(usize, Fault)>,
+    /// Which reads fail: how many succeed first, then how many fail, and of which file if not any.
+    failing_reads: Option<FailingReads>,
     fail_syncs_of: Option<String>,
     cannot_exchange: bool,
     /// Contents that turn up in a file whenever it is read.
@@ -66,7 +69,8 @@ impl Default for SimState {
         Self {
             inodes: vec![Inode::directory(Names::new())],
             steps: 0,
-            crash_at: None,
+            fault: None,
+            failing_reads: None,
             fail_syncs_of: None,
             cannot_exchange: false,
             replacement: None,
@@ -75,18 +79,64 @@ impl Default for SimState {
     }
 }
 
+#[derive(Debug)]
+struct FailingReads {
+    path: Option<String>,
+    after: usize,
+    count: usize,
+}
+
+/// What goes wrong with the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Crash,
+    /// Nothing new fits. Renaming, removing and syncing still work.
+    Full,
+    /// Nothing can be changed, but syncing works.
+    ReadOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Grow,
+    Rename,
+    Sync,
+}
+
 fn missing() -> io::Error {
     io::ErrorKind::NotFound.into()
 }
 
 impl SimState {
-    /// Counts one step that changes the disk. From the crash on, every step fails.
-    fn step(&mut self) -> io::Result<()> {
-        if self.crash_at.is_some_and(|at| self.steps >= at) {
-            return Err(io::Error::other("simulated crash"));
+    /// Counts one step that changes the disk.
+    fn step(&mut self, step: Step) -> io::Result<()> {
+        match self.fault.filter(|(at, _)| self.steps >= *at) {
+            Some((_, Fault::Crash)) => return Err(io::Error::other("simulated crash")),
+            Some((_, Fault::Full)) if step == Step::Grow => {
+                return Err(io::ErrorKind::StorageFull.into())
+            }
+            Some((_, Fault::ReadOnly)) if step != Step::Sync => {
+                return Err(io::ErrorKind::ReadOnlyFilesystem.into())
+            }
+            _ => {}
         }
         self.steps += 1;
         Ok(())
+    }
+
+    fn try_read(&mut self, path: &str) -> io::Result<()> {
+        let Some(failing) = &mut self.failing_reads else {
+            return Ok(());
+        };
+        if failing.path.as_deref().is_some_and(|of| of != path) || failing.count == 0 {
+            return Ok(());
+        }
+        if failing.after > 0 {
+            failing.after -= 1;
+            return Ok(());
+        }
+        failing.count -= 1;
+        Err(io::Error::other("simulated read error"))
     }
 
     fn find(&self, path: &str) -> io::Result<usize> {
@@ -105,9 +155,14 @@ impl SimState {
         }
     }
 
-    fn change_names(&mut self, directory: &str, change: impl FnOnce(&mut Names)) -> io::Result<()> {
+    fn change_names(
+        &mut self,
+        directory: &str,
+        step: Step,
+        change: impl FnOnce(&mut Names),
+    ) -> io::Result<()> {
         let at = self.find(directory)?;
-        self.step()?;
+        self.step(step)?;
         let Inode::Directory { now, unsynced, .. } = &mut self.inodes[at] else {
             return Err(io::ErrorKind::NotADirectory.into());
         };
@@ -121,7 +176,7 @@ impl SimState {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let at = self.inodes.len();
-        self.change_names(directory, |names| {
+        self.change_names(directory, Step::Grow, |names| {
             names.insert(name.to_owned(), at);
         })?;
         self.inodes.push(inode);
@@ -229,8 +284,31 @@ impl SimDisk {
 
     /// Lets this many further steps succeed.
     pub fn crash_after(&self, steps: usize) {
+        self.fail_after(steps, Fault::Crash);
+    }
+
+    pub fn fail_after(&self, steps: usize, fault: Fault) {
         let mut state = self.state();
-        state.crash_at = Some(state.steps + steps);
+        state.fault = Some((state.steps + steps, fault));
+    }
+
+    pub fn repair(&self) {
+        self.state().fault = None;
+    }
+
+    /// Lets `after` reads of this file, or of any file and directory, succeed and then `count` fail.
+    pub fn fail_reads(&self, path: Option<&str>, after: usize, count: usize) {
+        self.state().failing_reads = Some(FailingReads {
+            path: path.map(str::to_owned),
+            after,
+            count,
+        });
+    }
+
+    /// Whether every read that was to fail has done so.
+    pub fn reads_have_failed(&self) -> bool {
+        let state = self.state();
+        state.failing_reads.as_ref().is_none_or(|f| f.count == 0)
     }
 
     /// Every sync of this directory fails, until this is called with `None`.
@@ -249,7 +327,7 @@ impl SimDisk {
 
     pub fn has_crashed(&self) -> bool {
         let state = self.state();
-        state.crash_at.is_some_and(|at| state.steps >= at)
+        state.fault.is_some_and(|(at, _)| state.steps >= at)
     }
 
     /// The paths of all files, sorted.
@@ -328,7 +406,7 @@ impl NewFile for SimFile {
         state.written.push(contents.to_vec());
         let (first, second) = contents.split_at(contents.len() / 2);
         for part in [first, second] {
-            state.step()?;
+            state.step(Step::Grow)?;
             let Inode::File { now, unsynced, .. } = &mut state.inodes[self.inode] else {
                 panic!("not a file");
             };
@@ -340,7 +418,7 @@ impl NewFile for SimFile {
 
     fn sync(&mut self) -> io::Result<()> {
         let mut state = self.disk.state();
-        state.step()?;
+        state.step(Step::Sync)?;
         let Inode::File {
             now,
             synced,
@@ -363,12 +441,15 @@ impl Disk for SimDisk {
     }
 
     fn list(&self, directory: &str) -> io::Result<Vec<String>> {
-        Ok(self.state().names(directory)?.keys().cloned().collect())
+        let mut state = self.state();
+        state.try_read(directory)?;
+        Ok(state.names(directory)?.keys().cloned().collect())
     }
 
     fn read(&self, directory: &str, name: &str) -> io::Result<Vec<u8>> {
-        let state = self.state();
+        let mut state = self.state();
         let path = format!("{directory}/{name}");
+        state.try_read(&path)?;
         if let Some((_, contents)) = state.replacement.as_ref().filter(|(of, _)| *of == path) {
             return Ok(contents.clone());
         }
@@ -394,7 +475,7 @@ impl Disk for SimDisk {
     fn rename(&self, directory: &str, from: &str, to: &str) -> io::Result<()> {
         let mut state = self.state();
         let inode = *state.names(directory)?.get(from).ok_or_else(missing)?;
-        state.change_names(directory, |names| {
+        state.change_names(directory, Step::Rename, |names| {
             names.remove(from);
             names.insert(to.to_owned(), inode);
         })
@@ -408,7 +489,7 @@ impl Disk for SimDisk {
         let names = state.names(directory)?;
         let of = |name| names.get(name).copied().ok_or_else(missing);
         let (of_a, of_b) = (of(a)?, of(b)?);
-        state.change_names(directory, |names| {
+        state.change_names(directory, Step::Rename, |names| {
             names.insert(a.to_owned(), of_b);
             names.insert(b.to_owned(), of_a);
         })
@@ -420,7 +501,7 @@ impl Disk for SimDisk {
         if matches!(state.inodes[inode], Inode::Directory { .. }) {
             return Err(io::ErrorKind::IsADirectory.into());
         }
-        state.change_names(directory, |names| {
+        state.change_names(directory, Step::Rename, |names| {
             names.remove(name);
         })
     }
@@ -432,7 +513,7 @@ impl Disk for SimDisk {
             Inode::Directory { now, .. } if now.is_empty() => {}
             _ => return Err(io::ErrorKind::DirectoryNotEmpty.into()),
         }
-        state.change_names(directory, |names| {
+        state.change_names(directory, Step::Rename, |names| {
             names.remove(name);
         })
     }
@@ -440,7 +521,7 @@ impl Disk for SimDisk {
     fn sync(&self, directory: &str) -> io::Result<()> {
         let mut state = self.state();
         let at = state.find(directory)?;
-        state.step()?;
+        state.step(Step::Sync)?;
         if state.fail_syncs_of.as_deref() == Some(directory) {
             return Err(io::Error::other("simulated error"));
         }

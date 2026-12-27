@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum StoreError {
     #[error("the store's directory: {0}")]
     Io(#[from] io::Error),
+    #[error("{path}: {cause}")]
+    File { path: String, cause: io::Error },
     #[error("the operating system gave no random bytes")]
     Random,
     #[error("no locked memory for a key: {0}")]
@@ -32,8 +34,12 @@ pub enum StoreError {
     #[error("{0} is damaged, or belongs to another store")]
     Damaged(&'static str),
 
-    /// A master key from before a rotation, whether it came from a device or from a grant.
-    #[error("this device holds an outdated key; pair it again")]
+    /// The master key opens no copy of the check value. It is from before a rotation, whether it
+    /// came from a device or from a grant, or both copies are damaged. Nothing can tell which.
+    #[error(
+        "This key does not match the store's check value. The device may be outdated, or the check \
+         value damaged. Nothing was read or changed."
+    )]
     OutdatedKey,
     /// What a device returned does not open. There is deliberately no reason in it (6.4).
     #[error("the approval was refused")]
@@ -64,9 +70,9 @@ pub enum StoreError {
     RotationBlocked(Vec<Problem>),
     #[error("the file system cannot exchange two folders in one step, so nothing was changed")]
     ExchangeUnsupported,
-    /// The new device is in place, but the one that it replaces is still there, and can approve.
-    /// It has to be removed.
-    #[error("the new device was added, but {device} could not be removed, so remove it: {cause}")]
+    /// The new device is in place, and the one that it replaces can approve nothing any more, but
+    /// its file is still there. The next start, or the next change of a device, deletes it.
+    #[error("the new device replaced {device}, whose file could not be deleted yet: {cause}")]
     NotReplaced {
         device: DeviceId,
         cause: Box<StoreError>,

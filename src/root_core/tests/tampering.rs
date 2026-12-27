@@ -246,7 +246,7 @@ fn sudo_works_without_any_secret_or_collection() {
 
     // Even the folders, and the check value.
     let disk = sample.disk.copy();
-    for name in ["items", "collections", "master_check"] {
+    for name in ["items", "collections", "master_check", "master_check_copy"] {
         disk.take(&format!("{STORE}/{name}"));
     }
     let mut store = open(&disk).unwrap();
@@ -293,22 +293,60 @@ fn without_the_host_key_or_the_devices_it_does_not_open() {
     assert_does_not_open(&disk, "local key");
 }
 
+/// Every single changed bit, and every other kind of damage, in either copy.
 #[test]
-fn without_the_check_value_no_secret_is_released() {
+fn one_bad_copy_of_the_check_value_is_reported_and_repaired() {
+    let sample = Sample::new();
+    let good = sample.disk.contents(MASTER_CHECK);
+    assert_eq!(sample.disk.contents(MASTER_CHECK_COPY), good);
+    let bits = (0..good.len() * 8).map(|bit| {
+        let mut contents = good.clone();
+        contents[bit / 8] ^= 1 << (bit % 8);
+        contents
+    });
+    let damages: Vec<_> = bits.chain(damaged(&good)).map(Some).chain([None]).collect();
+    for path in [MASTER_CHECK, MASTER_CHECK_COPY] {
+        for damage in &damages {
+            let disk = sample.disk.copy();
+            match damage {
+                Some(contents) => disk.put(path, contents.clone()),
+                None => disk.take(path),
+            }
+            let store = open(&disk).unwrap();
+            assert_eq!(store.problems().unwrap(), [Problem::BadCheckValueCopy]);
+            assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
+            let master = PHONE.unlock(&store).unwrap();
+            assert_eq!(store.problems().unwrap(), []);
+            assert_eq!(disk.all_contents(), sample.disk.all_contents());
+            assert!(store.read_secret(&master, &sample.items[0]).is_ok());
+        }
+        // It does not block a rotation, by somebody who has opened the key already.
+        let disk = sample.disk.copy();
+        let mut store = open(&disk).unwrap();
+        let master = PHONE.unlock(&store).unwrap();
+        disk.put(path, "bad");
+        store
+            .rotate(&master, &keep(sample.emergency, PASSPHRASE))
+            .unwrap();
+        assert_eq!(store.problems().unwrap(), []);
+    }
+}
+
+#[test]
+fn without_both_check_values_no_secret_is_released() {
     let sample = Sample::new();
     let changes = damaged(&sample.disk.contents(MASTER_CHECK)).into_iter();
     for change in changes.map(Some).chain([None]) {
         let disk = sample.disk.copy();
-        match change {
-            Some(contents) => disk.put(MASTER_CHECK, contents),
-            None => disk.take(MASTER_CHECK),
+        for path in [MASTER_CHECK, MASTER_CHECK_COPY] {
+            match &change {
+                Some(contents) => disk.put(path, contents.clone()),
+                None => disk.take(path),
+            }
         }
         let store = open(&disk).unwrap();
         assert_sudo_works(&store, &sample);
-        assert!(matches!(
-            PHONE.unlock(&store),
-            Err(StoreError::Damaged(_) | StoreError::OutdatedKey)
-        ));
+        assert!(matches!(PHONE.unlock(&store), Err(StoreError::OutdatedKey)));
         // It must not look like a new store: that would lose every secret.
         let files = disk.all_contents();
         assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
@@ -320,6 +358,7 @@ fn without_the_check_value_no_secret_is_released() {
     let store = create(&disk).unwrap();
     store.enrol_first_device(PHONE.new_device()).unwrap();
     disk.take(MASTER_CHECK);
+    disk.take(MASTER_CHECK_COPY);
     let files = disk.all_contents();
     assert!(store.enrol_first_device(OTHER_PHONE.new_device()).is_err());
     assert_eq!(disk.all_contents(), files);
@@ -336,6 +375,7 @@ fn without_the_check_value_no_secret_is_released() {
         Err(StoreError::AlreadyInitialised)
     ));
     disk.take(MASTER_CHECK);
+    disk.take(MASTER_CHECK_COPY);
     assert!(matches!(
         open(&disk).unwrap().enrol_first_device(PHONE.new_device()),
         Err(StoreError::Damaged(_))
@@ -398,6 +438,54 @@ fn unexpected_files_are_left_alone() {
     assert_eq!(disk.contents("store.new"), b"a stray file");
 }
 
+/// It has the name of an unfinished file, but it is none, and could never be deleted.
+#[test]
+fn a_directory_in_place_of_an_unfinished_file_blocks_a_rotation() {
+    let sample = Sample::new();
+    let id = sample.items[0];
+    let paths = [
+        ("store/items", id.to_string()),
+        ("store/collections", id.to_string()),
+        ("store/devices", PHONE.id().to_string()),
+        ("store", "master_check".to_owned()),
+    ];
+    for (directory, name) in paths {
+        let name = format!("{name}.new");
+        let disk = sample.disk.copy();
+        let mut store = open(&disk).unwrap();
+        let master = PHONE.unlock(&store).unwrap();
+        disk.create_directory(directory, &name).unwrap();
+        disk.put(&format!("{directory}/{name}/inside"), "something");
+        assert_eq!(store.problems().unwrap(), [unexpected(directory, &name)]);
+        let files = disk.all_contents();
+        let everything_written = disk.everything_written().len();
+        let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert!(
+            matches!(&result, Err(StoreError::RotationBlocked(all)) if *all == [unexpected(directory, &name)])
+        );
+        assert_eq!(disk.all_contents(), files);
+        assert_eq!(disk.everything_written().len(), everything_written);
+        assert!(!disk.exists(ROOT, "store.new").unwrap());
+    }
+
+    // What is left of a new folder is deleted as far as possible, and named if anything remains.
+    let disk = sample.disk.copy();
+    let mut store = open(&disk).unwrap();
+    let master = PHONE.unlock(&store).unwrap();
+    disk.create_directory(ROOT, "store.new").unwrap();
+    disk.create_directory("store.new", "items").unwrap();
+    disk.create_directory("store.new", "devices").unwrap();
+    disk.create_directory("store.new/items", &format!("{id}.new"))
+        .unwrap();
+    disk.put(&format!("store.new/devices/{}", PHONE.id()), "old");
+    disk.put("store.new/host_key", "old");
+    assert_eq!(store.problems().unwrap(), [unexpected(".", "store.new")]);
+    let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+    let path = format!("store.new/items/{id}.new");
+    assert!(matches!(&result, Err(StoreError::File { path: of, .. }) if *of == path));
+    assert_eq!(disk.files().len(), sample.disk.files().len());
+}
+
 #[test]
 fn unfinished_files_are_removed() {
     let sample = Sample::new();
@@ -410,6 +498,7 @@ fn unfinished_files_are_removed() {
     for path in &paths {
         sample.disk.put(&format!("{path}.new"), "half a fi");
     }
+    sample.disk.put("store/master_check.new", "half a fi");
     // Also by the next write, without a restart.
     let master = PHONE.unlock(&sample.store).unwrap();
     let [item, ..] = sample.items;
@@ -418,7 +507,7 @@ fn unfinished_files_are_removed() {
     store
         .replace_secret(&master, &item, &metadata("one"), &value)
         .unwrap();
-    assert_eq!(sample.disk.files().len(), before.len() + 2);
+    assert_eq!(sample.disk.files().len(), before.len() + 3);
     open(&sample.disk).unwrap();
     assert!(sample.disk.files().iter().eq(before.keys()));
 }

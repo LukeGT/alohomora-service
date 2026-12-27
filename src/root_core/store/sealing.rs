@@ -12,7 +12,7 @@ use super::{
         },
         Result, StoreError,
     },
-    records::{Device, Phone},
+    records::{Device, DeviceRecord, Phone},
 };
 
 /// What stays the same for as long as a store is open, including across a rotation.
@@ -112,19 +112,19 @@ impl HostKeys {
             .ok_or(StoreError::Damaged("a collection"))
     }
 
-    pub fn seal_device(&self, id: &DeviceId, device: &Device) -> Result<Vec<u8>> {
+    pub fn seal_device(&self, id: &DeviceId, record: &DeviceRecord) -> Result<Vec<u8>> {
         self.local_key
             .derive(label::DEVICE_RECORD_KEY)?
-            .seal(&device.to_bytes(), &device_aad(id))
+            .seal(&record.to_bytes(), &device_aad(id))
     }
 
-    pub fn open_device(&self, id: &DeviceId, sealed: &[u8]) -> Result<Device> {
+    pub fn open_device(&self, id: &DeviceId, sealed: &[u8]) -> Result<DeviceRecord> {
         let bytes = self
             .local_key
             .derive(label::DEVICE_RECORD_KEY)?
             .open(sealed, &device_aad(id))
             .ok_or(StoreError::Damaged("a device record"))?;
-        Device::from_bytes(&bytes, id, self.emergency_cost)
+        DeviceRecord::from_bytes(&bytes, id, self.emergency_cost)
     }
 
     /// The double wrap for a phone, with a new inner layer.

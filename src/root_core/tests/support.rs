@@ -218,6 +218,7 @@ pub fn open(disk: &SimDisk) -> Result<Store<SimDisk>> {
 
 pub const HOST_KEY: &str = "store/host_key";
 pub const MASTER_CHECK: &str = "store/master_check";
+pub const MASTER_CHECK_COPY: &str = "store/master_check_copy";
 
 pub fn item_path(id: &ItemId) -> String {
     format!("{STORE}/items/{id}")

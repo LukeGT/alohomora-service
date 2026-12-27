@@ -21,10 +21,10 @@ const CRASHES: [Crash; 8] = [
     Crash::PartlyWritten(6),
 ];
 
-type Operation<'a> = &'a dyn Fn(&mut Store<SimDisk>, &MasterKey) -> Result<()>;
+pub type Operation<'a> = &'a dyn Fn(&mut Store<SimDisk>, &MasterKey) -> Result<()>;
 
 /// The contents and the master key, with whichever phone the store has.
-fn read_all(store: &Store<SimDisk>) -> (Contents, Vec<u8>) {
+pub fn read_all(store: &Store<SimDisk>) -> (Contents, Vec<u8>) {
     let phone = [&*PHONE, &*OTHER_PHONE]
         .into_iter()
         .find(|phone| store.device(&phone.id()).is_ok())
@@ -86,7 +86,7 @@ fn crash_at_every_step(name: &str, sample: &Sample, operation: Operation) -> usi
 
 /// Whether `now` may be there after an operation that did not report success: its whole effect, or
 /// a safe part of it.
-fn is_allowed(name: &str, before: &Contents, now: &Contents) -> bool {
+pub fn is_allowed(name: &str, before: &Contents, now: &Contents) -> bool {
     let sizes = |c: &Contents| (c.collections.len(), c.items.len(), c.devices.len());
     let (collections, items, devices) = sizes(before);
     let expected = match name {
@@ -127,10 +127,7 @@ fn is_allowed(name: &str, before: &Contents, now: &Contents) -> bool {
         "delete item" => (collections, items - 1, devices),
         "add device" => (collections, items, devices + 1),
         "replace device" => {
-            // The new one alone, or both. `read_all` has shown that one of them opens.
-            return now.collections == before.collections
-                && now.items == before.items
-                && [devices, devices + 1].contains(&now.devices.len());
+            return sizes(now) == sizes(before) && now.items == before.items;
         }
         "revoke device" => (collections, items, devices - 1),
         // The contents stay the same.
@@ -146,24 +143,22 @@ fn is_allowed(name: &str, before: &Contents, now: &Contents) -> bool {
     sizes(now) == expected && kept
 }
 
-#[test]
-fn every_operation_survives_a_crash_at_every_step() {
+/// Runs `check` with every operation that writes, and a store to run it on.
+pub fn for_each_operation(mut check: impl FnMut(&str, &Sample, Operation)) {
     let sample = Sample::new();
-    let master = PHONE.unlock(&sample.store).unwrap();
     // A second phone, so that one can be removed.
     let with_two = Sample::new();
-    let other_master = PHONE.unlock(&with_two.store).unwrap();
+    let master = PHONE.unlock(&with_two.store).unwrap();
     with_two
         .store
-        .add_device(&other_master, OTHER_PHONE.new_device(), None)
+        .add_device(&master, OTHER_PHONE.new_device(), None)
         .unwrap();
-    drop((master, other_master));
 
     let [collection_id, _] = sample.collections;
     let [item, ..] = sample.items;
     // Put the collection that is deleted first, as `is_allowed` expects.
     let first = sample.store.collections().unwrap()[0].id;
-    let operations: [(&str, Operation); 9] = [
+    let operations: [(&str, Operation); 10] = [
         ("create collection", &|store, _| {
             store.create_collection(&collection("new", &[])).map(drop)
         }),
@@ -195,23 +190,25 @@ fn every_operation_survives_a_crash_at_every_step() {
                 .add_device(master, OTHER_PHONE.new_device(), Some(&PHONE.id()))
                 .map(drop)
         }),
+        ("rotate", &|store, master| {
+            store.rotate(master, &keep(sample.emergency, PASSPHRASE))
+        }),
     ];
     for (name, operation) in operations {
-        let steps = crash_at_every_step(name, &sample, operation);
-        assert!(steps > 2, "{name} took {steps} steps");
+        check(name, &sample, operation);
     }
-    crash_at_every_step("revoke device", &with_two, &|store, _| {
+    check("revoke device", &with_two, &|store, _| {
         store.revoke_device(&PHONE.id())
     });
 }
 
 #[test]
-fn a_rotation_survives_a_crash_at_every_step() {
-    let sample = Sample::new();
-    let steps = crash_at_every_step("rotate", &sample, &|store, master| {
-        store.rotate(master, &keep(sample.emergency, PASSPHRASE))
+fn every_operation_survives_a_crash_at_every_step() {
+    for_each_operation(|name, sample, operation| {
+        let steps = crash_at_every_step(name, sample, operation);
+        let least = if name == "rotate" { 10 } else { 2 };
+        assert!(steps > least, "{name} took {steps} steps");
     });
-    assert!(steps > 10, "{steps} steps");
 }
 
 /// While the process lives on after an error, it must not go on with a mixture either.
@@ -281,29 +278,6 @@ fn a_sealed_local_key_without_a_store_is_never_replaced() {
     ));
 }
 
-/// The new device is there and the old one is too, and the caller learns which one to remove.
-#[test]
-fn a_replaced_device_that_stays_is_named() {
-    let sample = Sample::new();
-    let master = PHONE.unlock(&sample.store).unwrap();
-    let mut noticed = false;
-    for steps in 0.. {
-        let disk = sample.disk.copy();
-        let store = open(&disk).unwrap();
-        disk.crash_after(steps);
-        let result = store.add_device(&master, OTHER_PHONE.new_device(), Some(&PHONE.id()));
-        if let Err(StoreError::NotReplaced { device, .. }) = result {
-            noticed = true;
-            assert_eq!(device, PHONE.id());
-            assert!(store.device(&OTHER_PHONE.id()).is_ok());
-        }
-        if !disk.has_crashed() {
-            break;
-        }
-    }
-    assert!(noticed);
-}
-
 /// A removal that was not confirmed must not be reported as done by the next attempt either,
 /// unless that one was confirmed.
 #[test]
@@ -314,7 +288,7 @@ fn a_removal_is_confirmed_by_the_next_attempt_or_start() {
         disk.fail_syncs_of(Some("store/devices"));
         assert!(matches!(
             sample.store.revoke_device(&PHONE.id()),
-            Err(StoreError::Io(_))
+            Err(StoreError::File { .. })
         ));
         assert!(open(&disk.after(Crash::PowerCut))
             .unwrap()

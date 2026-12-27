@@ -11,7 +11,7 @@ use super::{
     },
     folder::{self, Folder, Items, Problem},
     next,
-    records::Device,
+    records::{Device, DeviceRecord},
     State, Store, NEW_STORE, STORE,
 };
 
@@ -50,6 +50,7 @@ impl<D: Disk> Store<D> {
         let mut state = self.write()?;
         let folder = self.folder();
         folder.require_current(&self.keys, current)?;
+        folder.clean_all();
         folder.require_complete(&self.keys, &state.items)?;
         let devices = folder.devices(&self.keys)?;
         // Asked again, in case one could be read a moment ago: it would be dropped without a word.
@@ -78,9 +79,13 @@ impl<D: Disk> Store<D> {
                 Ok((id, device))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.replace_folder(&mut state, Some(current), &new_master, &devices, |new| {
-            self.try_passphrases(new, passphrases)
-        })
+        self.replace_folder(
+            &mut state,
+            Some(current),
+            &new_master,
+            &devices,
+            passphrases,
+        )
     }
 
     /// Finds everything that is wrong with the passphrases before anything is written.
@@ -139,14 +144,14 @@ impl<D: Disk> Store<D> {
         old_master: Option<&MasterKey>,
         new_master: &MasterKey,
         devices: &[(DeviceId, Device)],
-        try_it: impl FnOnce(&Folder<D>) -> Result<()>,
+        passphrases: &BTreeMap<DeviceId, RotatedPassphrase>,
     ) -> Result<()> {
         let new = next(&self.disk);
         new.delete()?;
         let written = self
             .write_new(&new, &state.items, old_master, new_master, devices)
             .and_then(|()| self.compare(&new, &state.items, old_master, new_master, devices))
-            .and_then(|()| try_it(&new));
+            .and_then(|()| self.try_passphrases(&new, passphrases));
         if let Err(error) = written {
             // The first error is the one to report. If this fails too, the next rotation or the
             // next start deletes the folder.
@@ -173,6 +178,30 @@ impl<D: Disk> Store<D> {
             log::warn!("Could not delete the old folder, {NEW_STORE}: {error}");
         }
         Ok(())
+    }
+
+    /// A new folder whose only device was wrapped with one passphrase and is tried with another.
+    #[cfg(test)]
+    pub(in super::super) fn try_new_folder(
+        &self,
+        id: &DeviceId,
+        expected: &str,
+        wrapped: &str,
+    ) -> Result<()> {
+        let passphrase = |text: &str| Passphrase::new(text.to_owned().into());
+        let master = self.open_emergency(id, &passphrase(expected))?;
+        let new_master = MasterKey::generate()?;
+        let name = "Emergency".to_owned();
+        let device = self
+            .keys
+            .wrap_for_emergency(&new_master, id, name, &passphrase(wrapped))?;
+        self.replace_folder(
+            &mut *self.write()?,
+            Some(&master),
+            &new_master,
+            &[(*id, device)],
+            &[(*id, RotatedPassphrase::Keep(passphrase(expected)))].into(),
+        )
     }
 
     fn write_new(
@@ -209,7 +238,12 @@ impl<D: Disk> Store<D> {
         }
 
         for (id, device) in devices {
-            new.create(id, &self.keys.seal_device(id, device)?)?;
+            // The new folder has no file of a device that was replaced.
+            let record = DeviceRecord {
+                device: device.clone(),
+                replaces: None,
+            };
+            new.create(id, &self.keys.seal_device(id, &record)?)?;
         }
         new.create_check(&new_master.make_check(self.keys.pin())?)?;
         new.sync()
@@ -230,6 +264,7 @@ impl<D: Disk> Store<D> {
                 .ok_or(StoreError::Damaged("the new folder"))
         };
         new.require_current(&self.keys, new_master)?;
+        same(new.checks_agree())?;
         same(old.host_key_record()? == new.host_key_record()?)?;
         same(new.devices(&self.keys)?.records == devices)?;
 

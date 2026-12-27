@@ -21,13 +21,14 @@
 //! | Operation | How | After a crash |
 //! | --- | --- | --- |
 //! | [`Store::create`], [`Store::enrol_first_device`], [`Store::rotate`] | A complete new folder takes its place in one step | Before or after |
-//! | [`Store::add_device`] that replaces one | Writes the new device, then removes the old | Before, after, or both devices are there. Never neither |
+//! | [`Store::add_device`] that replaces one | Writes the new device, which says whom it replaces, then removes the old | Before or after. The next start removes a file that is left |
 //! | [`Store::delete_collection`] | Removes the items, then the collection | Before, after, or the collection with fewer items. Never an item without its collection |
 //!
 //! So the check value, the host key and the device records always belong together.
 //!
 //! **Not detected** (8): someone who can write to the disk can put back an older file or the whole
-//! older folder, or remove an item.
+//! older folder, or remove an item. An item from before a rotation shows its label, but its secret
+//! cannot be read, and only an attempt to read it shows that.
 
 mod folder;
 pub(super) mod records;
@@ -35,7 +36,7 @@ mod rotation;
 pub(super) mod sealing;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
@@ -48,6 +49,7 @@ use super::{
     Result, StoreError,
 };
 use folder::{Folder, Items};
+use records::DeviceRecord;
 use sealing::{HostKeys, ItemRecord};
 
 pub use folder::{Kind, Problem};
@@ -80,8 +82,26 @@ pub enum NewDevice {
 /// entry, and it takes it from the file, after every write, whether that succeeded or not.
 struct State {
     items: Items,
+    unread: Unread,
     /// Set if the disk did not confirm a new folder ([`StoreError::Unconfirmed`]).
     closed: bool,
+}
+
+/// What the disk could not give when it was asked, which is not the same as damage. It is asked again
+/// the next time that anybody needs an item: otherwise a short failure would hide an intact item
+/// until the next start.
+enum Unread {
+    Items(BTreeSet<ItemId>),
+    /// Not even their names are known.
+    Folder,
+}
+
+impl Unread {
+    const NONE: Self = Self::Items(BTreeSet::new());
+
+    fn is_none(&self) -> bool {
+        matches!(self, Self::Items(ids) if ids.is_empty())
+    }
 }
 
 /// An open store. The directory stays locked while it exists.
@@ -140,7 +160,7 @@ impl<D: Disk> Store<D> {
         new.sync()?;
         disk.rename(ROOT, NEW_STORE, STORE)?;
         disk.sync(ROOT)?;
-        Ok(Self::with_items(disk, keys, Items::new()))
+        Ok(Self::with_items(disk, keys, Unread::NONE))
     }
 
     /// Opens a store, and reads everything that the local key opens. What cannot be read is
@@ -174,32 +194,24 @@ impl<D: Disk> Store<D> {
             log::warn!("Could not delete {NEW_STORE}: {error}");
         }
         folder.clean_all();
-        let items = folder.items(&keys).map_or_else(
-            |error| {
-                log::error!("No item can be read: {error}");
-                Items::new()
-            },
-            |items| {
-                items
-                    .records
-                    .into_iter()
-                    .map(|item| (item.id, item))
-                    .collect()
-            },
-        );
-        let store = Self::with_items(disk, keys, items);
+        if let Err(error) = folder.finish_replacements(&keys) {
+            log::error!("Could not delete a device that was replaced: {error}");
+        }
+        // Reading the names, and then each file, is what the first use does.
+        let store = Self::with_items(disk, keys, Unread::Folder);
         for problem in store.problems()? {
             log::error!("The store is damaged: {problem}");
         }
         Ok(store)
     }
 
-    fn with_items(disk: D, keys: HostKeys, items: Items) -> Self {
+    fn with_items(disk: D, keys: HostKeys, unread: Unread) -> Self {
         Self {
             disk,
             keys,
             state: RwLock::new(State {
-                items,
+                items: Items::new(),
+                unread,
                 closed: false,
             }),
         }
@@ -216,10 +228,42 @@ impl<D: Disk> Store<D> {
         (!state.closed).then_some(state).ok_or(StoreError::Closed)
     }
 
+    /// The same, for whatever needs the items.
+    fn read_items(&self) -> Result<RwLockReadGuard<'_, State>> {
+        let state = self.read()?;
+        if state.unread.is_none() {
+            return Ok(state);
+        }
+        drop(state);
+        drop(self.write()?);
+        self.read()
+    }
+
     /// Nobody else reads or writes while this is held.
     fn write(&self) -> Result<RwLockWriteGuard<'_, State>> {
-        let state = self.state.write().map_err(|_| StoreError::Closed)?;
-        (!state.closed).then_some(state).ok_or(StoreError::Closed)
+        let mut state = self.state.write().map_err(|_| StoreError::Closed)?;
+        if state.closed {
+            return Err(StoreError::Closed);
+        }
+        self.retry_unread(&mut state);
+        Ok(state)
+    }
+
+    fn retry_unread(&self, state: &mut State) {
+        let ids = match std::mem::replace(&mut state.unread, Unread::NONE) {
+            Unread::Items(ids) => ids,
+            Unread::Folder => match self.folder().ids() {
+                Ok(ids) => ids,
+                Err(error) => {
+                    log::error!("No item can be read: {error}");
+                    state.unread = Unread::Folder;
+                    return;
+                }
+            },
+        };
+        for id in &ids {
+            self.reload_item(state, id);
+        }
     }
 
     pub fn host_key(&self) -> &HostKey {
@@ -227,9 +271,10 @@ impl<D: Disk> Store<D> {
     }
 
     /// Everything that is missing, damaged or unexpected, looked for again each time. A secret that
-    /// is damaged while its label is not is only noticed when it is read.
+    /// is damaged while its label is not is only noticed when it is read, and so is an item that was
+    /// restored from before a rotation.
     pub fn problems(&self) -> Result<Vec<Problem>> {
-        let state = self.read()?;
+        let state = self.read_items()?;
         let own = [
             STORE.to_owned(),
             SEALED_LOCAL_KEY.to_owned(),
@@ -256,15 +301,17 @@ impl<D: Disk> Store<D> {
         if !self.folder().is_uninitialised()? {
             return Err(StoreError::AlreadyInitialised);
         }
+        self.folder().clean_all();
         self.folder().require_complete(&self.keys, &state.items)?;
         let master = MasterKey::generate()?;
         let (id, device) = self.wrap_for(&master, device)?;
-        self.replace_folder(&mut state, None, &master, &[(id, device)], |_| Ok(()))?;
+        self.replace_folder(&mut state, None, &master, &[(id, device)], &BTreeMap::new())?;
         Ok(id)
     }
 
-    /// Adds a device. If it replaces one, that one is removed right after (7.5).
-    /// [`StoreError::NotReplaced`] means that only the removal failed.
+    /// Adds a device. If it replaces one, that one can approve nothing from the same moment, and its
+    /// file is deleted right after (7.5). [`StoreError::NotReplaced`] means that only the deletion
+    /// failed.
     pub fn add_device(
         &self,
         master: &MasterKey,
@@ -276,6 +323,7 @@ impl<D: Disk> Store<D> {
         let _state = self.write()?;
         let folder = self.folder();
         folder.require_current(&self.keys, master)?;
+        folder.finish_replacements(&self.keys)?;
         if let Some(old) = replaces {
             if !folder.exists(old)? {
                 return Err(StoreError::NotFound("device"));
@@ -284,17 +332,18 @@ impl<D: Disk> Store<D> {
         if replaces != Some(&id) && folder.device(&self.keys, &id).is_ok() {
             return Err(StoreError::DeviceExists);
         }
-        folder.write(&id, &self.keys.seal_device(&id, &device)?)?;
-        match replaces {
-            Some(old) if *old != id => {
-                folder
-                    .remove([*old])
-                    .map_err(|cause| StoreError::NotReplaced {
-                        device: *old,
-                        cause: Box::new(cause),
-                    })?;
-            }
-            _ => {}
+        let record = DeviceRecord {
+            device,
+            replaces: replaces.copied().filter(|old| *old != id),
+        };
+        folder.write(&id, &self.keys.seal_device(&id, &record)?)?;
+        if let Some(old) = record.replaces {
+            folder
+                .finish_replacements(&self.keys)
+                .map_err(|cause| StoreError::NotReplaced {
+                    device: old,
+                    cause: Box::new(cause),
+                })?;
         }
         Ok(id)
     }
@@ -320,6 +369,12 @@ impl<D: Disk> Store<D> {
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
         let _state = self.write()?;
         let folder = self.folder();
+        if let Err(error) = folder.finish_replacements(&self.keys) {
+            // Without this one, the device that it replaced could approve again.
+            if folder.is_replacement(&self.keys, id) {
+                return Err(error);
+            }
+        }
         if folder.exists(id)? {
             let devices = folder.devices(&self.keys)?.records;
             if !devices.iter().any(|(other, _)| other != id) {
@@ -346,13 +401,27 @@ impl<D: Disk> Store<D> {
     /// The master key from what a phone returned. `device` is the one that is connected, never one
     /// that the message names.
     pub fn open_inner_blob(&self, device: &DeviceId, blob: &InnerBlob) -> Result<MasterKey> {
-        let _state = self.read()?;
+        let state = self.read()?;
         let folder = self.folder();
         // A device that was removed can approve nothing.
         folder.device(&self.keys, device)?;
         let master = blob.unwrap(&self.keys.local_key, self.keys.pin(), device)?;
         folder.require_current(&self.keys, &master)?;
+        if !folder.checks_agree() {
+            drop(state);
+            // The approval is valid either way.
+            if let Err(error) = self.repair_checks(&master) {
+                log::error!("Could not repair the check value: {error}");
+            }
+        }
         Ok(master)
+    }
+
+    fn repair_checks(&self, master: &MasterKey) -> Result<()> {
+        let _state = self.write()?;
+        self.folder().repair_checks(&self.keys, master)?;
+        log::warn!("Wrote a bad copy of the check value again");
+        Ok(())
     }
 
     /// The master key from the emergency passphrase. Success is also a full approval by that
@@ -441,7 +510,7 @@ impl<D: Disk> Store<D> {
     /// The items that have all of these attributes. No attributes match every item.
     pub fn search(&self, attributes: &BTreeMap<String, String>) -> Result<Vec<Item>> {
         Ok(self
-            .read()?
+            .read_items()?
             .items
             .values()
             .filter(|item| {
@@ -454,7 +523,7 @@ impl<D: Disk> Store<D> {
     }
 
     pub fn read_secret(&self, master: &MasterKey, id: &ItemId) -> Result<Zeroizing<Vec<u8>>> {
-        let state = self.read()?;
+        let state = self.read_items()?;
         let folder = self.folder();
         folder.require_current(&self.keys, master)?;
         let item = self.find_item(&state, id)?;
@@ -465,11 +534,12 @@ impl<D: Disk> Store<D> {
         if let Some(item) = state.items.get(id) {
             return Ok(item);
         }
-        Err(if self.folder().exists(id)? {
-            StoreError::Damaged("an item")
-        } else {
-            StoreError::NotFound("item")
-        })
+        // Why it is not among them.
+        Err(self
+            .folder()
+            .item(&self.keys, id)
+            .err()
+            .unwrap_or(StoreError::Damaged("an item")))
     }
 
     pub fn create_item(
@@ -545,10 +615,14 @@ impl<D: Disk> Store<D> {
                 state.items.insert(*id, item);
             }
             Err(error) => {
-                if !matches!(error, StoreError::NotFound(_)) {
-                    log::error!("Skipped item {id}: {error}");
-                }
                 state.items.remove(id);
+                if matches!(error, StoreError::NotFound(_)) {
+                    return;
+                }
+                log::error!("Skipped item {id}: {error}");
+                if let (StoreError::File { .. }, Unread::Items(ids)) = (&error, &mut state.unread) {
+                    ids.insert(*id);
+                }
             }
         }
     }

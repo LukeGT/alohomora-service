@@ -104,10 +104,7 @@ fn links_and_other_things_in_place_of_files() {
         replace(&item_path(&item));
         let before = fs::read(&outside).unwrap();
         let read = dir.open().unwrap().read("store/items", &item.to_string());
-        let is_link = what == "symbolic link";
-        assert!(
-            matches!(read, Err(error) if is_link || error.kind() == io::ErrorKind::InvalidData)
-        );
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
         let store = reopen(&dir).unwrap();
         assert_eq!(store.problems().unwrap(), [Problem::UnreadableItem(item)]);
         let master = store
@@ -254,6 +251,7 @@ fn a_store_on_a_real_disk() {
         format!("{STORE}/items"),
         HOST_KEY.to_owned(),
         MASTER_CHECK.to_owned(),
+        MASTER_CHECK_COPY.to_owned(),
         collection_path(&place),
         device_path(&id),
         item_path(&item),

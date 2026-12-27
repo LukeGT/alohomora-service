@@ -335,7 +335,8 @@ fn errors_say_nothing_secret() {
     assert_eq!(error.to_string(), "no such item");
     assert_eq!(
         StoreError::OutdatedKey.to_string(),
-        "this device holds an outdated key; pair it again"
+        "This key does not match the store's check value. The device may be outdated, or the check \
+         value damaged. Nothing was read or changed."
     );
 }
 
@@ -405,6 +406,7 @@ fn a_rotation_notices_a_disk_that_returns_something_else() {
     for (path, instead) in [
         (HOST_KEY.to_owned(), MASTER_CHECK.to_owned()),
         (MASTER_CHECK.to_owned(), MASTER_CHECK.to_owned()),
+        (MASTER_CHECK_COPY.to_owned(), MASTER_CHECK.to_owned()),
         (item_path(&one), item_path(&one)),
         (item_path(&one), item_path(&two)),
         (collection_path(&a), collection_path(&b)),
