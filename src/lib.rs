@@ -29,6 +29,7 @@ pub mod local_device;
 pub mod pass;
 pub mod process_cmdline;
 pub mod process_tree;
+pub mod root_core;
 pub mod secret_store;
 pub mod store_location;
 pub mod sudo_auth;

@@ -34,9 +34,9 @@ path = "src/bin/sudo_approve.rs"
 
 [dependencies]
 aes = "0.8.4"
-aes-gcm = "0.10.3"
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 argh = "0.1.13"
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] }
 async-trait = "0.1.89"
 axum = { version = "0.7.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22.1"
@@ -70,8 +70,12 @@ tokio = { version = "1.38.1", features = ["fs", "rt", "rt-multi-thread", "macros
 zeroize = "1"
 uuid = { version = "1.11.0", features = ["v4"] }
 zbus = { version = "4.3.1", default-features = false, features = ["tokio"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
+hex = "0.4.3"
+static_assertions = "1.1.0"
 tokio = { version = "1.38.1", features = ["test-util"] }
 
 [profile.release]
@@ -98,4 +102,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sha1]
+opt-level = 3
+
+# Argon2id with 256 MiB takes tens of seconds unoptimised.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
 opt-level = 3
