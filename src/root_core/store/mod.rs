@@ -1,47 +1,67 @@
-//! The secret store: one database, next to the sealed local key (8).
+//! The secret store: one file for each secret, collection and device (8).
+//!
+//! | In the store's directory | What it is |
+//! | --- | --- |
+//! | [`SEALED_LOCAL_KEY`] | The local key. A rotation leaves it alone |
+//! | [`STORE`] | The folder with every record, see [`folder`] |
+//! | [`NEW_STORE`] | A folder that is being written, or an old one that is being deleted |
+//!
+//! **A damaged file costs only what is in it.** It is skipped with an error in the log, it is
+//! listed by [`Store::problems`], and nothing deletes it unless somebody asks for that. A store
+//! opens as long as the local key, the host key and the folder with the devices are intact, so an
+//! approval for sudo depends on no secret and no collection.
 //!
 //! Metadata is readable whenever the store is open, because a search has to work while secrets are
 //! locked. Every function that reads or writes a secret, or wraps the master key, takes the master
-//! key and first checks, in the same transaction, that it is the current one.
+//! key and first checks, under the same lock, that it is the current one.
 //!
-//! **Not detected** (8): someone who can write to the disk can put back an older record, or the
-//! whole older file.
+//! **What a crash can leave.** Each change replaces or removes one file in one step, and is on the
+//! disk when a function returns `Ok`. These touch more than one:
+//!
+//! | Operation | How | After a crash |
+//! | --- | --- | --- |
+//! | [`Store::create`], [`Store::enrol_first_device`], [`Store::rotate`] | A complete new folder takes its place in one step | Before or after |
+//! | [`Store::add_device`] that replaces one | Writes the new device, which says whom it replaces, then removes the old | Before or after. The next start removes a file that is left |
+//! | [`Store::delete_collection`] | Removes the items, then the collection | Before, after, or the collection with fewer items. Never an item without its collection |
+//!
+//! So the check value, the host key and the device records always belong together.
+//!
+//! **Not detected** (8): someone who can write to the disk can put back an older file or the whole
+//! older folder, or remove an item. An item from before a rotation shows its label, but its secret
+//! cannot be read, and only an attempt to read it shows that.
 
+mod folder;
 pub(super) mod records;
 mod rotation;
-pub(super) mod tables;
+pub(super) mod sealing;
 
-use std::collections::BTreeMap;
-
-use redb4::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    StorageBackend, WriteTransaction,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
+
 use zeroize::Zeroizing;
 
 use super::{
-    disk::{self, Disk},
+    disk::{self, Disk, ROOT},
     ids::{CollectionId, DeviceId, ItemId},
     keys::{Argon2Cost, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey, Passphrase},
     Result, StoreError,
 };
-use tables::{
-    HostKeys, ItemRecord, COLLECTIONS, DEVICES, HOST_KEY, ITEMS, MASTER_CHECK, SECRETS, SINGLE,
-};
+use folder::{Folder, Items};
+use records::DeviceRecord;
+use sealing::{HostKeys, ItemRecord};
 
+pub use folder::{Kind, Problem};
 pub use records::{Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone};
 pub use rotation::RotatedPassphrase;
 
-/// The database.
-pub const STORE: &str = "store.redb";
-/// A complete new database, before it takes the place of [`STORE`].
-pub(super) const NEW_STORE: &str = "store.redb.new";
+/// The folder with every record.
+pub const STORE: &str = "store";
+/// A complete new folder, before it changes places with [`STORE`], and the old one after that.
+pub(super) const NEW_STORE: &str = "store.new";
 /// The local key, as the [`LocalKeySealer`] sealed it.
 pub const SEALED_LOCAL_KEY: &str = "local_key.cred";
-const NEW_SEALED_LOCAL_KEY: &str = "local_key.cred.new";
-
-/// The database is small, and `redb` would take up to 1 GiB.
-const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A device to wrap the master key for.
 pub enum NewDevice {
@@ -52,30 +72,56 @@ pub enum NewDevice {
     },
 }
 
+/// What is in memory while a store is open.
+///
+/// A search has to go through the labels and attributes of every item, and reading thousands of
+/// files for each one would be too slow. So they are read once. Everything else is read from its
+/// file each time.
+///
+/// The files stay the source of truth: [`Store::reload_item`] is the only thing that changes an
+/// entry, and it takes it from the file, after every write, whether that succeeded or not.
+struct State {
+    items: Items,
+    unread: Unread,
+    /// Set if the disk did not confirm a new folder ([`StoreError::Unconfirmed`]).
+    closed: bool,
+}
+
+/// What the disk could not give when it was asked, which is not the same as damage. It is asked again
+/// the next time that anybody needs an item: otherwise a short failure would hide an intact item
+/// until the next start.
+enum Unread {
+    Items(BTreeSet<ItemId>),
+    /// Not even their names are known.
+    Folder,
+}
+
+impl Unread {
+    const NONE: Self = Self::Items(BTreeSet::new());
+
+    fn is_none(&self) -> bool {
+        matches!(self, Self::Items(ids) if ids.is_empty())
+    }
+}
+
 /// An open store. The directory stays locked while it exists.
 pub struct Store<D: Disk> {
     disk: D,
     keys: HostKeys,
-    /// `None` once a rotation ended in [`StoreError::Unconfirmed`].
-    db: Option<Database>,
+    /// Held for the whole of every operation, so that it also keeps the files from changing between
+    /// a check and what depends on it.
+    state: RwLock<State>,
 }
 
-/// Opens a database, or makes a new one in an empty file. Every page that is in use is checked,
-/// which `redb` only does by itself after a crash.
-pub(super) fn open_database(file: impl StorageBackend) -> Result<Database> {
-    Ok(Database::builder()
-        .set_cache_size(CACHE_BYTES)
-        .set_check_integrity_on_open(true)
-        .create_with_backend(file)?)
+const fn current<D: Disk>(disk: &D) -> Folder<'_, D> {
+    Folder { disk, name: STORE }
 }
 
-fn open_existing(disk: &impl Disk, name: &str) -> Result<Database> {
-    let file = disk.open(name)?;
-    // `redb` would turn an empty file into a new database.
-    if file.len()? == 0 {
-        return Err(StoreError::Damaged("the database"));
+const fn next<D: Disk>(disk: &D) -> Folder<'_, D> {
+    Folder {
+        disk,
+        name: NEW_STORE,
     }
-    open_database(file)
 }
 
 impl<D: Disk> AsRef<HostKey> for Store<D> {
@@ -99,44 +145,32 @@ impl<D: Disk> Store<D> {
         sealer: &impl LocalKeySealer,
         emergency_cost: Argon2Cost,
     ) -> Result<Self> {
-        if disk.exists(STORE)? {
+        if disk.exists(ROOT, STORE)? {
             return Err(StoreError::AlreadyExists);
         }
-        if !disk.exists(SEALED_LOCAL_KEY)? {
+        if !disk.exists(ROOT, SEALED_LOCAL_KEY)? {
             let sealed = sealer.seal(&LocalKey::generate()?)?;
             // Must open before anything depends on it.
             sealer.unseal(&sealed)?;
-            disk::write_atomically(&disk, SEALED_LOCAL_KEY, NEW_SEALED_LOCAL_KEY, &sealed)?;
+            disk::write_atomically(&disk, ROOT, SEALED_LOCAL_KEY, &sealed)?;
         }
         let keys = HostKeys {
-            local_key: sealer.unseal(&disk::read(&disk, SEALED_LOCAL_KEY)?)?,
+            local_key: sealer.unseal(&disk.read(ROOT, SEALED_LOCAL_KEY)?)?,
             host_key: HostKey::generate()?,
             emergency_cost,
         };
 
-        disk::remove_leftover(&disk, NEW_STORE)?;
-        let db = open_database(disk.create(NEW_STORE)?)?;
-        tables::write(&db, |tx| {
-            tx.open_table(COLLECTIONS)?;
-            tx.open_table(ITEMS)?;
-            tx.open_table(SECRETS)?;
-            tx.open_table(DEVICES)?;
-            tx.open_table(SINGLE)?.insert(
-                HOST_KEY,
-                keys.host_key.to_record(&keys.local_key)?.as_slice(),
-            )?;
-            Ok(())
-        })?;
-        disk.rename(NEW_STORE, STORE)?;
-        disk.sync()?;
-        Ok(Self {
-            disk,
-            keys,
-            db: Some(db),
-        })
+        let new = next(&disk);
+        new.delete()?;
+        new.make(&keys.host_key.to_record(&keys.local_key)?)?;
+        new.sync()?;
+        disk.rename(ROOT, NEW_STORE, STORE)?;
+        disk.sync(ROOT)?;
+        Ok(Self::with_items(disk, keys, Unread::NONE))
     }
 
-    /// Opens a store, and reads and checks everything that the local key opens.
+    /// Opens a store, and reads everything that the local key opens. What cannot be read is
+    /// skipped and logged, see [`Self::problems`].
     pub fn open(disk: D, local_key: LocalKey) -> Result<Self> {
         Self::open_with_cost(disk, local_key, Argon2Cost::STANDARD)
     }
@@ -146,92 +180,187 @@ impl<D: Disk> Store<D> {
         local_key: LocalKey,
         emergency_cost: Argon2Cost,
     ) -> Result<Self> {
-        if !disk.exists(STORE)? {
+        if !disk.exists(ROOT, STORE)? {
             return Err(StoreError::Missing);
         }
-        // A rotation may have replaced the store without this having worked. Whatever is written from
-        // now on must not depend on a name that a power cut could still undo.
-        disk.sync()?;
-        disk::remove_leftover(&disk, NEW_STORE)?;
-        let db = open_existing(&disk, STORE)?;
-        let tx = db.begin_read()?;
-        let host_key = tx
-            .open_table(SINGLE)?
-            .get(HOST_KEY)?
-            .ok_or(StoreError::Damaged("the host key"))
-            .and_then(|record| HostKey::from_record(record.value(), &local_key))?;
+        // A rotation may have replaced the folder without this having worked, or a device may have
+        // been removed. What is written or approved from now on must not depend on a name that a
+        // power cut could still undo.
+        disk.sync(ROOT)?;
+        let folder = current(&disk);
+        folder.sync_devices()?;
         let keys = HostKeys {
+            host_key: HostKey::from_record(&folder.host_key_record()?, &local_key)?,
             local_key,
-            host_key,
             emergency_cost,
         };
-        tables::verify(&keys, &tx)?;
-        drop(tx);
-        Ok(Self {
+
+        // Nothing from here on may stop the store from opening.
+        if let Err(error) = next(&disk).delete() {
+            log::warn!("Could not delete {NEW_STORE}: {error}");
+        }
+        folder.clean_all();
+        if let Err(error) = folder.finish_replacements(&keys) {
+            log::error!("Could not delete a device that was replaced: {error}");
+        }
+        // Reading the names, and then each file, is what the first use does.
+        let store = Self::with_items(disk, keys, Unread::Folder);
+        match store.problems() {
+            Ok(problems) => {
+                for problem in problems {
+                    log::error!("The store is damaged: {problem}");
+                }
+            }
+            Err(error) => log::error!("Could not look for damage: {error}"),
+        }
+        Ok(store)
+    }
+
+    fn with_items(disk: D, keys: HostKeys, unread: Unread) -> Self {
+        Self {
             disk,
             keys,
-            db: Some(db),
-        })
+            state: RwLock::new(State {
+                items: Items::new(),
+                unread,
+                closed: false,
+            }),
+        }
     }
 
-    fn db(&self) -> Result<&Database> {
-        self.db.as_ref().ok_or(StoreError::Closed)
+    fn folder(&self) -> Folder<'_, D> {
+        current(&self.disk)
     }
 
-    fn read(&self) -> Result<ReadTransaction> {
-        Ok(self.db()?.begin_read()?)
+    /// Nothing is written while this is held.
+    fn read(&self) -> Result<RwLockReadGuard<'_, State>> {
+        // After a panic in the middle of a write, the memory may differ from the files.
+        let state = self.state.read().map_err(|_| StoreError::Closed)?;
+        (!state.closed).then_some(state).ok_or(StoreError::Closed)
     }
 
-    fn write<R>(&self, change: impl FnOnce(&WriteTransaction) -> Result<R>) -> Result<R> {
-        tables::write(self.db()?, change)
+    /// The same, for whatever needs the items.
+    fn read_items(&self) -> Result<RwLockReadGuard<'_, State>> {
+        let state = self.read()?;
+        if state.unread.is_none() {
+            return Ok(state);
+        }
+        drop(state);
+        drop(self.write()?);
+        self.read()
+    }
+
+    /// Nobody else reads or writes while this is held.
+    fn write(&self) -> Result<RwLockWriteGuard<'_, State>> {
+        let mut state = self.state.write().map_err(|_| StoreError::Closed)?;
+        if state.closed {
+            return Err(StoreError::Closed);
+        }
+        self.retry_unread(&mut state);
+        Ok(state)
+    }
+
+    fn retry_unread(&self, state: &mut State) {
+        let ids = match std::mem::replace(&mut state.unread, Unread::NONE) {
+            Unread::Items(ids) => ids,
+            Unread::Folder => match self.folder().ids() {
+                Ok(ids) => ids,
+                Err(error) => {
+                    log::error!("No item can be read: {error}");
+                    state.unread = Unread::Folder;
+                    return;
+                }
+            },
+        };
+        for id in &ids {
+            self.reload_item(state, id);
+        }
     }
 
     pub fn host_key(&self) -> &HostKey {
         &self.keys.host_key
     }
 
+    /// Everything that is missing, damaged or unexpected, looked for again each time. A secret that
+    /// is damaged while its label is not is only noticed when it is read, and so is an item that was
+    /// restored from before a rotation.
+    pub fn problems(&self) -> Result<Vec<Problem>> {
+        let state = self.read_items()?;
+        let own = [
+            STORE.to_owned(),
+            SEALED_LOCAL_KEY.to_owned(),
+            disk::temporary(SEALED_LOCAL_KEY),
+        ];
+        let beside = self.disk.list(ROOT)?.into_iter();
+        let unexpected =
+            beside
+                .filter(|name| !own.contains(name))
+                .map(|name| Problem::UnexpectedName {
+                    directory: ROOT.to_owned(),
+                    name,
+                });
+        let mut problems = self.folder().problems(&self.keys, &state.items);
+        problems.extend(unexpected);
+        Ok(problems)
+    }
+
     // Devices and the master key
 
     /// Makes the master key, for a store that has none yet.
     pub fn enrol_first_device(&self, device: NewDevice) -> Result<DeviceId> {
-        self.write(|tx| {
-            let mut single = tx.open_table(SINGLE)?;
-            if single.get(MASTER_CHECK)?.is_some() {
-                return Err(StoreError::AlreadyInitialised);
-            }
-            let master = MasterKey::generate()?;
-            single.insert(MASTER_CHECK, master.make_check(self.keys.pin())?.as_slice())?;
-            self.insert_device(&mut tx.open_table(DEVICES)?, &master, device)
-        })
+        let mut state = self.write()?;
+        if !self.folder().is_uninitialised()? {
+            return Err(StoreError::AlreadyInitialised);
+        }
+        self.folder().clean_all();
+        self.folder().require_complete(&self.keys, &state.items)?;
+        let master = MasterKey::generate()?;
+        let (id, device) = self.wrap_for(&master, device)?;
+        self.replace_folder(&mut state, None, &master, &[(id, device)], &BTreeMap::new())?;
+        Ok(id)
     }
 
-    /// Adds a device. If it replaces one, that one is removed in the same step, and the caller has
-    /// to rotate next (7.5).
+    /// Adds a device. If it replaces one, that one can approve nothing from the same moment, and its
+    /// file is deleted right after (7.5). [`StoreError::NotReplaced`] means that only the deletion
+    /// failed.
     pub fn add_device(
         &self,
         master: &MasterKey,
         device: NewDevice,
         replaces: Option<&DeviceId>,
     ) -> Result<DeviceId> {
-        self.write(|tx| {
-            tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
-            let mut devices = tx.open_table(DEVICES)?;
-            if let Some(old) = replaces {
-                devices
-                    .remove(old.as_bytes())?
-                    .ok_or(StoreError::NotFound("device"))?;
+        // Before the lock, because a passphrase takes a second.
+        let (id, device) = self.wrap_for(master, device)?;
+        let _state = self.write()?;
+        let folder = self.folder();
+        folder.require_current(&self.keys, master)?;
+        folder.finish_replacements(&self.keys)?;
+        if let Some(old) = replaces {
+            if !folder.exists(old)? {
+                return Err(StoreError::NotFound("device"));
             }
-            self.insert_device(&mut devices, master, device)
-        })
+        }
+        if replaces != Some(&id) && folder.device(&self.keys, &id).is_ok() {
+            return Err(StoreError::DeviceExists);
+        }
+        let record = DeviceRecord {
+            device,
+            replaces: replaces.copied().filter(|old| *old != id),
+        };
+        folder.write(&id, &self.keys.seal_device(&id, &record)?)?;
+        if let Some(old) = record.replaces {
+            folder
+                .finish_replacements(&self.keys)
+                .map_err(|cause| StoreError::NotReplaced {
+                    device: old,
+                    cause: Box::new(cause),
+                })?;
+        }
+        Ok(id)
     }
 
-    fn insert_device(
-        &self,
-        devices: &mut redb4::Table<&'static [u8; 32], &'static [u8]>,
-        master: &MasterKey,
-        device: NewDevice,
-    ) -> Result<DeviceId> {
-        let (id, device) = match device {
+    fn wrap_for(&self, master: &MasterKey, device: NewDevice) -> Result<(DeviceId, Device)> {
+        Ok(match device {
             NewDevice::Phone(phone) => (
                 phone.fingerprint_key.device_id(),
                 self.keys.wrap_for_phone(master, phone)?,
@@ -243,73 +372,73 @@ impl<D: Disk> Store<D> {
                     .wrap_for_emergency(master, &id, name, &passphrase)?;
                 (id, device)
             }
-        };
-        if devices.get(id.as_bytes())?.is_some() {
-            return Err(StoreError::DeviceExists);
-        }
-        devices.insert(
-            id.as_bytes(),
-            self.keys.seal_device(&id, &device)?.as_slice(),
-        )?;
-        Ok(id)
-    }
-
-    /// Removes a device at once, without the master key. The caller has to rotate next (7.6).
-    pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
-        self.write(|tx| {
-            let mut devices = tx.open_table(DEVICES)?;
-            devices
-                .remove(id.as_bytes())?
-                .ok_or(StoreError::NotFound("device"))?;
-            (!devices.is_empty()?)
-                .then_some(())
-                .ok_or(StoreError::LastDevice)
         })
     }
 
     /// Notes by which ID Firebase finds a phone now (9.3). Nothing is written if it is the same.
     pub fn set_firebase_id(&self, id: &DeviceId, firebase_id: &str) -> Result<()> {
-        if matches!(self.device(id)?, Device::Phone { phone, .. } if phone.firebase_id == firebase_id)
-        {
-            return Ok(());
-        }
-        self.write(|tx| {
-            let mut devices = tx.open_table(DEVICES)?;
-            let Device::Phone {
-                mut phone,
-                sealed_master,
-            } = tables::find_device(&self.keys, &devices, id)?
-            else {
-                return Err(StoreError::NotFound("phone"));
-            };
-            phone.firebase_id = firebase_id.to_owned();
-            let device = Device::Phone {
-                phone,
-                sealed_master,
-            };
-            let record = self.keys.seal_device(id, &device)?;
-            devices.insert(id.as_bytes(), record.as_slice())?;
-            Ok(())
-        })
+        let _state = self.write()?;
+        self.folder().set_firebase_id(&self.keys, id, firebase_id)
     }
 
+    /// Removes a device at once, without the master key, also if its record is damaged. The master
+    /// key stays the same (7.6).
+    pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
+        let _state = self.write()?;
+        let folder = self.folder();
+        if let Err(error) = folder.finish_replacements(&self.keys) {
+            // Without this one, the device that it replaced could approve again.
+            if folder.is_replacement(&self.keys, id) {
+                return Err(error);
+            }
+        }
+        if folder.exists(id)? {
+            let devices = folder.devices(&self.keys)?.records;
+            if !devices.iter().any(|(other, _)| other != id) {
+                return Err(StoreError::LastDevice);
+            }
+        }
+        match folder.remove([*id])? {
+            0 => Err(StoreError::NotFound("device")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every device whose record can be read. The others are logged each time.
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
-        tables::all_devices(&self.keys, &self.read()?.open_table(DEVICES)?)
+        let _state = self.read()?;
+        Ok(self.folder().devices(&self.keys)?.records)
     }
 
     pub fn device(&self, id: &DeviceId) -> Result<Device> {
-        tables::find_device(&self.keys, &self.read()?.open_table(DEVICES)?, id)
+        let _state = self.read()?;
+        self.folder().device(&self.keys, id)
     }
 
     /// The master key from what a phone returned. `device` is the one that is connected, never one
     /// that the message names.
     pub fn open_inner_blob(&self, device: &DeviceId, blob: &InnerBlob) -> Result<MasterKey> {
-        let tx = self.read()?;
+        let state = self.read()?;
+        let folder = self.folder();
         // A device that was removed can approve nothing.
-        tables::find_device(&self.keys, &tx.open_table(DEVICES)?, device)?;
+        folder.device(&self.keys, device)?;
         let master = blob.unwrap(&self.keys.local_key, self.keys.pin(), device)?;
-        tables::require_current(&self.keys, &tx.open_table(SINGLE)?, &master)?;
+        folder.require_current(&self.keys, &master)?;
+        if !folder.checks_agree() {
+            drop(state);
+            // The approval is valid either way.
+            if let Err(error) = self.repair_checks(&master) {
+                log::error!("Could not repair the check value: {error}");
+            }
+        }
         Ok(master)
+    }
+
+    fn repair_checks(&self, master: &MasterKey) -> Result<()> {
+        let _state = self.write()?;
+        self.folder().repair_checks(&self.keys, master)?;
+        log::warn!("Wrote a bad copy of the check value again");
+        Ok(())
     }
 
     /// The master key from the emergency passphrase. Success is also a full approval by that
@@ -324,93 +453,110 @@ impl<D: Disk> Store<D> {
 
     // Collections
 
+    /// Every collection that can be read. [`Self::items`] also has the items of the others.
     pub fn collections(&self) -> Result<Vec<Collection>> {
-        tables::all_collections(&self.keys, &self.read()?.open_table(COLLECTIONS)?)
+        let _state = self.read()?;
+        Ok(self.folder().collections(&self.keys)?.records)
     }
 
     pub fn create_collection(&self, info: &CollectionInfo) -> Result<CollectionId> {
+        let _state = self.write()?;
         let id = CollectionId::generate()?;
-        self.write_collection(&id, info, |exists| {
-            // Cannot happen with 16 random bytes that are really random.
-            (!exists).then_some(()).ok_or(StoreError::Random)
-        })?;
+        self.write_collection(&id, info)?;
         Ok(id)
     }
 
     /// Replaces the label, aliases and times. Moving an alias takes two steps: it has to be
     /// removed from its old collection first.
+    ///
+    /// This also repairs a collection whose file is damaged, or missing while there are items.
     pub fn update_collection(&self, id: &CollectionId, info: &CollectionInfo) -> Result<()> {
-        self.write_collection(id, info, |exists| {
-            exists
-                .then_some(())
-                .ok_or(StoreError::NotFound("collection"))
-        })
+        let state = self.write()?;
+        self.require_collection(&state, id)?;
+        self.write_collection(id, info)
     }
 
-    fn write_collection(
-        &self,
-        id: &CollectionId,
-        info: &CollectionInfo,
-        check_existing: impl FnOnce(bool) -> Result<()>,
-    ) -> Result<()> {
-        self.write(|tx| {
-            let mut table = tx.open_table(COLLECTIONS)?;
-            let all = tables::all_collections(&self.keys, &table)?;
-            check_existing(all.iter().any(|other| other.id == *id))?;
-            let taken = all
-                .iter()
-                .any(|other| other.id != *id && !other.info.aliases.is_disjoint(&info.aliases));
-            if taken {
-                return Err(StoreError::AliasInUse);
-            }
-            let sealed = self.keys.seal_collection(id, &records::encode(info))?;
-            table.insert(id.as_bytes(), sealed.as_slice())?;
-            Ok(())
-        })
+    /// There is a file, or at least an item that says so.
+    fn require_collection(&self, state: &State, id: &CollectionId) -> Result<()> {
+        let exists =
+            self.folder().exists(id)? || state.items.values().any(|item| item.collection == *id);
+        exists
+            .then_some(())
+            .ok_or(StoreError::NotFound("collection"))
     }
 
-    /// Deletes a collection with all its items.
+    fn write_collection(&self, id: &CollectionId, info: &CollectionInfo) -> Result<()> {
+        let folder = self.folder();
+        let taken = folder
+            .collections(&self.keys)?
+            .records
+            .iter()
+            .any(|other| other.id != *id && !other.info.aliases.is_disjoint(&info.aliases));
+        if taken {
+            return Err(StoreError::AliasInUse);
+        }
+        folder.write(id, &self.keys.seal_collection(id, &records::encode(info))?)
+    }
+
+    /// Deletes a collection with all its items. If that is interrupted, the collection is still
+    /// there with the items that are left, and can be deleted again. An item that cannot be read
+    /// stays, because nobody can tell where it belongs.
     pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
-        self.write(|tx| {
-            tx.open_table(COLLECTIONS)?
-                .remove(id.as_bytes())?
-                .ok_or(StoreError::NotFound("collection"))?;
-            let mut secrets = tx.open_table(SECRETS)?;
-            let mut items = tx.open_table(ITEMS)?;
-            for item in tables::all_items(&self.keys, &items)? {
-                if item.collection == *id {
-                    items.remove(item.id.as_bytes())?;
-                    secrets.remove(item.id.as_bytes())?;
-                }
-            }
-            Ok(())
-        })
+        let mut state = self.write()?;
+        self.require_collection(&state, id)?;
+        let inside = state.items.values().filter(|item| item.collection == *id);
+        let inside: Vec<_> = inside.map(|item| item.id).collect();
+        let folder = self.folder();
+        // This ends with a sync, so no item can outlive its collection.
+        let removed = folder.remove(inside.iter().copied());
+        for item in &inside {
+            self.reload_item(&mut state, item);
+        }
+        removed?;
+        folder.remove([*id])?;
+        Ok(())
     }
 
     // Items
 
+    /// Every item that can be read, also if its collection cannot.
     pub fn items(&self) -> Result<Vec<Item>> {
-        tables::all_items(&self.keys, &self.read()?.open_table(ITEMS)?)
+        self.search(&BTreeMap::new())
     }
 
     /// The items that have all of these attributes. No attributes match every item.
     pub fn search(&self, attributes: &BTreeMap<String, String>) -> Result<Vec<Item>> {
         Ok(self
-            .items()?
-            .into_iter()
+            .read_items()?
+            .items
+            .values()
             .filter(|item| {
                 attributes
                     .iter()
                     .all(|(name, value)| item.metadata.attributes.get(name) == Some(value))
             })
+            .cloned()
             .collect())
     }
 
     pub fn read_secret(&self, master: &MasterKey, id: &ItemId) -> Result<Zeroizing<Vec<u8>>> {
-        let tx = self.read()?;
-        tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
-        let record = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
-        tables::find_secret(&tx.open_table(SECRETS)?, master, id, &record)
+        let state = self.read_items()?;
+        let folder = self.folder();
+        folder.require_current(&self.keys, master)?;
+        let item = self.find_item(&state, id)?;
+        Ok(folder.secret(&self.keys, master, item)?.1)
+    }
+
+    fn find_item<'a>(&self, state: &'a State, id: &ItemId) -> Result<&'a Item> {
+        if let Some(item) = state.items.get(id) {
+            return Ok(item);
+        }
+        // Why it is not among them.
+        Err(self
+            .folder()
+            .item(&self.keys, id)
+            .err()
+            .unwrap_or(StoreError::Damaged("an item")))
     }
 
     pub fn create_item(
@@ -421,12 +567,9 @@ impl<D: Disk> Store<D> {
         value: &[u8],
     ) -> Result<ItemId> {
         let id = ItemId::generate()?;
-        self.write(|tx| {
-            tx.open_table(COLLECTIONS)?
-                .get(collection.as_bytes())?
-                .ok_or(StoreError::NotFound("collection"))?;
-            self.write_item(tx, master, &id, *collection, metadata, value)
-        })?;
+        let mut state = self.write()?;
+        self.require_collection(&state, collection)?;
+        self.write_item(&mut state, master, &id, *collection, metadata, value)?;
         Ok(id)
     }
 
@@ -438,10 +581,9 @@ impl<D: Disk> Store<D> {
         metadata: &ItemMetadata,
         value: &[u8],
     ) -> Result<()> {
-        self.write(|tx| {
-            let old = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
-            self.write_item(tx, master, id, old.collection, metadata, value)
-        })
+        let mut state = self.write()?;
+        let collection = self.find_item(&state, id)?.collection;
+        self.write_item(&mut state, master, id, collection, metadata, value)
     }
 
     /// Changes the label, attributes or type. It needs the master key because the secret is bound
@@ -452,45 +594,64 @@ impl<D: Disk> Store<D> {
         id: &ItemId,
         metadata: &ItemMetadata,
     ) -> Result<()> {
-        self.write(|tx| {
-            tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
-            let old = tables::find_item(&self.keys, &tx.open_table(ITEMS)?, id)?;
-            let value = tables::find_secret(&tx.open_table(SECRETS)?, master, id, &old)?;
-            self.write_item(tx, master, id, old.collection, metadata, &value)
-        })
+        let mut state = self.write()?;
+        let folder = self.folder();
+        folder.require_current(&self.keys, master)?;
+        let old = self.find_item(&state, id)?;
+        let collection = old.collection;
+        let (_, value) = folder.secret(&self.keys, master, old)?;
+        self.write_item(&mut state, master, id, collection, metadata, &value)
     }
 
-    /// The only way that a secret gets into the database, apart from a rotation.
+    /// The only way that a secret gets onto the disk, apart from a rotation.
     fn write_item(
         &self,
-        tx: &WriteTransaction,
+        state: &mut State,
         master: &MasterKey,
         id: &ItemId,
         collection: CollectionId,
         metadata: &ItemMetadata,
         value: &[u8],
     ) -> Result<()> {
-        tables::require_current(&self.keys, &tx.open_table(SINGLE)?, master)?;
+        let folder = self.folder();
+        folder.require_current(&self.keys, master)?;
         let record = ItemRecord {
             collection,
             metadata: records::encode(metadata),
         };
-        let sealed = self.keys.seal_item(id, &record)?;
-        tx.open_table(ITEMS)?
-            .insert(id.as_bytes(), (collection.as_bytes(), sealed.as_slice()))?;
-        let sealed = tables::seal_secret(master, id, &record, value)?;
-        tx.open_table(SECRETS)?
-            .insert(id.as_bytes(), sealed.as_slice())?;
-        Ok(())
+        let contents = folder::seal_item(&self.keys, master, id, &record, value)?;
+        let written = folder.write(id, &contents);
+        self.reload_item(state, id);
+        written
     }
 
+    /// Makes the memory say what the file says.
+    fn reload_item(&self, state: &mut State, id: &ItemId) {
+        match self.folder().item(&self.keys, id) {
+            Ok(item) => {
+                state.items.insert(*id, item);
+            }
+            Err(error) => {
+                state.items.remove(id);
+                if matches!(error, StoreError::NotFound(_)) {
+                    return;
+                }
+                log::error!("Skipped item {id}: {error}");
+                if let (StoreError::File { .. }, Unread::Items(ids)) = (&error, &mut state.unread) {
+                    ids.insert(*id);
+                }
+            }
+        }
+    }
+
+    /// Also deletes an item that cannot be read.
     pub fn delete_item(&self, id: &ItemId) -> Result<()> {
-        self.write(|tx| {
-            tx.open_table(ITEMS)?
-                .remove(id.as_bytes())?
-                .ok_or(StoreError::NotFound("item"))?;
-            tx.open_table(SECRETS)?.remove(id.as_bytes())?;
-            Ok(())
-        })
+        let mut state = self.write()?;
+        let removed = self.folder().remove([*id]);
+        self.reload_item(&mut state, id);
+        match removed? {
+            0 => Err(StoreError::NotFound("item")),
+            _ => Ok(()),
+        }
     }
 }

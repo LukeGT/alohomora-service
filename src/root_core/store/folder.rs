@@ -1,0 +1,752 @@
+//! The folder with the records: one file for each secret, collection and device.
+//!
+//! | Name | Contents |
+//! | --- | --- |
+//! | `host_key` | The host key's record |
+//! | `master_check`, `master_check_copy` | The check value, twice. Absent until the first device is there |
+//! | `devices/<device id>` | A device's record |
+//! | `collections/<collection id>` | A collection's record |
+//! | `items/<item id>` | [`StoredItem`]: an item's metadata and its secret |
+//!
+//! Ids are in lower-case hexadecimal. A file whose name ends in `.new` was never completed.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+};
+
+use zeroize::Zeroizing;
+
+use super::{
+    super::{
+        crypto::OVERHEAD,
+        disk::{self, about, Disk, ROOT},
+        ids::{parse_hex, CollectionId, DeviceId, ItemId},
+        keys::MasterKey,
+        Result, StoreError,
+    },
+    records::{
+        self, Collection, CollectionInfo, Device, DeviceRecord, Item, ItemMetadata, StoredItem,
+    },
+    sealing::{self, HostKeys, ItemRecord},
+};
+
+const HOST_KEY: &str = "host_key";
+const MASTER_CHECK: &str = "master_check";
+/// Written with every new folder, and the same byte for byte. Without it, one changed bit would shut
+/// out every secret.
+const MASTER_CHECK_COPY: &str = "master_check_copy";
+const CHECKS: [&str; 2] = [MASTER_CHECK, MASTER_CHECK_COPY];
+const CHECK_VALUE: &str = "the check value";
+
+/// Every item that can be read, by its id.
+pub type Items = BTreeMap<ItemId, Item>;
+
+/// The three folders inside, each with files of one kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Devices,
+    Collections,
+    Items,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Devices, Self::Collections, Self::Items];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Devices => "devices",
+            Self::Collections => "collections",
+            Self::Items => "items",
+        }
+    }
+}
+
+/// Something that the store works without, but that somebody has to look at. Nothing of this is
+/// ever deleted by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// The device can approve nothing. Pair it again, and remove this one.
+    UnreadableDevice(DeviceId),
+    /// Its items are still there. Giving it a label again repairs it.
+    UnreadableCollection(CollectionId),
+    /// There are items of this collection, but it has no file. Giving it a label repairs it.
+    MissingCollection(CollectionId),
+    UnreadableItem(ItemId),
+    /// The label can be read, but not the secret. Only the master key can tell.
+    UnreadableSecret(ItemId),
+    /// Everything of this kind is out of reach.
+    UnusableFolder(Kind),
+    /// No secret can be read or written, because no master key can be checked.
+    UnusableCheckValue,
+    /// One of its two copies is missing or damaged, or they differ. The next time that a device
+    /// opens the master key, the bad one is written again.
+    BadCheckValueCopy,
+    /// This device was replaced and can approve nothing, but its file could not be deleted yet.
+    UnfinishedReplacement(DeviceId),
+    /// Nothing can be approved, except by the Linux password.
+    NoDevice,
+    /// A name that the store did not make, and leaves alone.
+    UnexpectedName {
+        directory: String,
+        name: String,
+    },
+}
+
+impl Problem {
+    /// Whether a new folder would lack something that this one has.
+    fn blocks_rotation(&self) -> bool {
+        !matches!(
+            self,
+            Self::MissingCollection(_)
+                | Self::NoDevice
+                | Self::BadCheckValueCopy
+                | Self::UnfinishedReplacement(_)
+        )
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnreadableDevice(id) => write!(f, "the device {id} cannot be read"),
+            Self::UnreadableCollection(id) => write!(f, "the collection {id} cannot be read"),
+            Self::MissingCollection(id) => {
+                write!(
+                    f,
+                    "there are items of the collection {id}, but it is missing"
+                )
+            }
+            Self::UnreadableItem(id) => write!(f, "the item {id} cannot be read"),
+            Self::UnreadableSecret(id) => write!(f, "the secret of the item {id} cannot be read"),
+            Self::UnusableFolder(kind) => write!(f, "the folder {} cannot be read", kind.name()),
+            Self::UnusableCheckValue => write!(f, "the check value is missing or damaged"),
+            Self::BadCheckValueCopy => write!(f, "one of the two copies of the check value is bad"),
+            Self::UnfinishedReplacement(id) => {
+                write!(
+                    f,
+                    "the file of the replaced device {id} could not be deleted"
+                )
+            }
+            Self::NoDevice => write!(f, "there is no device that can approve anything"),
+            // Quoted, because somebody else chose the name.
+            Self::UnexpectedName { directory, name } => {
+                write!(f, "{name:?} in {directory:?} does not belong there")
+            }
+        }
+    }
+}
+
+/// An id that names a file.
+pub trait RecordId: Copy + Ord + fmt::Display {
+    const KIND: Kind;
+    const NAME: &'static str;
+    const DAMAGED: &'static str;
+
+    /// Strict, so that a file has one name only.
+    fn parse(name: &str) -> Option<Self>;
+    fn unreadable(self) -> Problem;
+}
+
+macro_rules! record_id {
+    ($id:ident, $kind:ident, $name:literal, $damaged:literal, $problem:ident) => {
+        impl RecordId for $id {
+            const KIND: Kind = Kind::$kind;
+            const NAME: &'static str = $name;
+            const DAMAGED: &'static str = $damaged;
+
+            fn parse(name: &str) -> Option<Self> {
+                parse_hex(name).map(Self::from_bytes)
+            }
+
+            fn unreadable(self) -> Problem {
+                Problem::$problem(self)
+            }
+        }
+    };
+}
+
+record_id!(
+    DeviceId,
+    Devices,
+    "device",
+    "a device record",
+    UnreadableDevice
+);
+record_id!(
+    CollectionId,
+    Collections,
+    "collection",
+    "a collection",
+    UnreadableCollection
+);
+record_id!(ItemId, Items, "item", "an item", UnreadableItem);
+
+/// The names in one of the three folders.
+struct Names<I> {
+    ids: BTreeSet<I>,
+    /// Of files that were never completed.
+    unfinished: Vec<String>,
+    unexpected: Vec<String>,
+}
+
+/// What could be read, and what could not.
+pub struct Readable<T> {
+    pub records: Vec<T>,
+    pub problems: Vec<Problem>,
+}
+
+/// One folder on the disk: the store's, or a new one that is to take its place.
+pub struct Folder<'a, D> {
+    pub disk: &'a D,
+    /// Its name in the store's directory.
+    pub name: &'static str,
+}
+
+impl<D: Disk> Folder<'_, D> {
+    fn directory(&self, kind: Kind) -> String {
+        format!("{}/{}", self.name, kind.name())
+    }
+
+    // The files as such
+
+    fn names<I: RecordId>(&self) -> Result<Names<I>> {
+        let mut names = Names {
+            ids: BTreeSet::new(),
+            unfinished: vec![],
+            unexpected: vec![],
+        };
+        let directory = self.directory(I::KIND);
+        for name in self
+            .disk
+            .list(&directory)
+            .map_err(about(&directory, ROOT))?
+        {
+            let is_unfinished = || {
+                let id = name.strip_suffix(disk::TEMPORARY_SUFFIX)?;
+                I::parse(id)
+            };
+            if let Some(id) = I::parse(&name) {
+                names.ids.insert(id);
+            } else if is_unfinished().is_some() {
+                names.unfinished.push(name);
+            } else {
+                names.unexpected.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn ids<I: RecordId>(&self) -> Result<BTreeSet<I>> {
+        self.names().map(|names| names.ids)
+    }
+
+    pub fn exists<I: RecordId>(&self, id: &I) -> Result<bool> {
+        let directory = self.directory(I::KIND);
+        self.disk
+            .exists(&directory, &id.to_string())
+            .map_err(about(&directory, &id.to_string()))
+    }
+
+    /// `NotFound` only if there is nothing with this name.
+    pub fn read<I: RecordId>(&self, id: &I) -> Result<Vec<u8>> {
+        let (directory, name) = (self.directory(I::KIND), id.to_string());
+        self.disk
+            .read(&directory, &name)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => StoreError::NotFound(I::NAME),
+                io::ErrorKind::InvalidData => StoreError::Damaged(I::DAMAGED),
+                _ => about(&directory, &name)(error),
+            })
+    }
+
+    /// Puts one file in place, or replaces it, in one step.
+    pub fn write<I: RecordId>(&self, id: &I, contents: &[u8]) -> Result<()> {
+        disk::write_atomically(
+            self.disk,
+            &self.directory(I::KIND),
+            &id.to_string(),
+            contents,
+        )
+    }
+
+    /// Writes a file of a folder that is not in use yet. [`Self::sync`] has to follow.
+    pub fn create<I: RecordId>(&self, id: &I, contents: &[u8]) -> Result<()> {
+        disk::create_file(
+            self.disk,
+            &self.directory(I::KIND),
+            &id.to_string(),
+            contents,
+        )
+    }
+
+    /// Deletes files of one kind, also ones that cannot be read, and says how many there were. They
+    /// are gone for good when this returns `Ok`, also if an earlier attempt removed them without
+    /// the disk confirming it.
+    pub fn remove<I: RecordId>(&self, ids: impl IntoIterator<Item = I>) -> Result<usize> {
+        let directory = self.directory(I::KIND);
+        let mut count = 0;
+        for id in ids {
+            count += usize::from(disk::remove_if_there(
+                self.disk,
+                &directory,
+                &id.to_string(),
+            )?);
+        }
+        self.disk
+            .sync(&directory)
+            .map_err(about(&directory, ROOT))?;
+        Ok(count)
+    }
+
+    // The folder
+
+    /// An empty one with the host key, which must not exist.
+    pub fn make(&self, host_key: &[u8]) -> Result<()> {
+        let create = |directory, name| {
+            let created = self.disk.create_directory(directory, name);
+            created.map_err(about(directory, name))
+        };
+        create(ROOT, self.name)?;
+        for kind in Kind::ALL {
+            create(self.name, kind.name())?;
+        }
+        disk::create_file(self.disk, self.name, HOST_KEY, host_key)
+    }
+
+    pub fn create_check(&self, check: &[u8]) -> Result<()> {
+        CHECKS
+            .iter()
+            .try_for_each(|name| disk::create_file(self.disk, self.name, name, check))
+    }
+
+    /// Makes every name in it permanent, but not its own.
+    pub fn sync(&self) -> Result<()> {
+        for kind in Kind::ALL {
+            let directory = self.directory(kind);
+            self.disk
+                .sync(&directory)
+                .map_err(about(&directory, ROOT))?;
+        }
+        self.disk.sync(self.name).map_err(about(self.name, ROOT))
+    }
+
+    /// Only the names that every approval depends on. The others must not be able to stop sudo.
+    pub fn sync_devices(&self) -> Result<()> {
+        self.disk
+            .sync(&self.directory(Kind::Devices))
+            .and_then(|()| self.disk.sync(self.name))
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => StoreError::Damaged("the folder with the devices"),
+                _ => about(self.name, Kind::Devices.name())(error),
+            })
+    }
+
+    /// Removes files that were never completed, in one of the three folders.
+    fn clean<I: RecordId>(&self) -> Result<()> {
+        let directory = self.directory(I::KIND);
+        for name in self.names::<I>()?.unfinished {
+            disk::remove_if_there(self.disk, &directory, &name)?;
+        }
+        self.disk.sync(&directory).map_err(about(&directory, ROOT))
+    }
+
+    /// The same everywhere. None of it matters enough to stop. What is left is one of
+    /// [`Self::problems`].
+    pub fn clean_all(&self) {
+        let checks = CHECKS.map(|name| {
+            disk::remove_if_there(self.disk, self.name, &disk::temporary(name)).map(drop)
+        });
+        let folders = [
+            self.clean::<DeviceId>(),
+            self.clean::<CollectionId>(),
+            self.clean::<ItemId>(),
+        ];
+        for error in checks.into_iter().chain(folders).filter_map(Result::err) {
+            log::warn!("Could not tidy up: {error}");
+        }
+    }
+
+    /// Deletes the whole folder if it is there, or what is left of it. Files that the store did not
+    /// make are not deleted, and then this fails after it has deleted everything else.
+    pub fn delete(&self) -> Result<()> {
+        if !self.disk.exists(ROOT, self.name)? {
+            return Ok(());
+        }
+        let folders = [
+            self.empty::<DeviceId>(),
+            self.empty::<CollectionId>(),
+            self.empty::<ItemId>(),
+        ];
+        let checks = CHECKS.map(disk::temporary);
+        let names = [HOST_KEY].into_iter().chain(CHECKS);
+        let files: Vec<_> = names
+            .chain(checks.iter().map(String::as_str))
+            .map(|name| disk::remove_if_there(self.disk, self.name, name).map(drop))
+            .collect();
+        folders.into_iter().chain(files).collect::<Result<()>>()?;
+        self.disk
+            .remove_directory(ROOT, self.name)
+            .and_then(|()| self.disk.sync(ROOT))
+            .map_err(about(ROOT, self.name))
+    }
+
+    fn empty<I: RecordId>(&self) -> Result<()> {
+        // It may be missing if this was interrupted before.
+        if !self.disk.exists(self.name, I::KIND.name())? {
+            return Ok(());
+        }
+        let directory = self.directory(I::KIND);
+        let names = self.names::<I>()?;
+        let ids = names.ids.iter().map(ToString::to_string);
+        // Each is tried, also after an error.
+        let results: Vec<_> = ids
+            .chain(names.unfinished)
+            .map(|name| disk::remove_if_there(self.disk, &directory, &name).map(drop))
+            .collect();
+        results.into_iter().collect::<Result<()>>()?;
+        self.disk
+            .remove_directory(self.name, I::KIND.name())
+            .map_err(about(self.name, I::KIND.name()))
+    }
+
+    // Host key and check value
+
+    pub fn host_key_record(&self) -> Result<Vec<u8>> {
+        self.read_single(HOST_KEY, "the host key")
+    }
+
+    /// One copy of the check value.
+    fn check(&self, copy: &str) -> Result<Vec<u8>> {
+        let check = self.read_single(copy, CHECK_VALUE)?;
+        // It encrypts an empty text.
+        (check.len() == OVERHEAD)
+            .then_some(check)
+            .ok_or(StoreError::Damaged(CHECK_VALUE))
+    }
+
+    fn read_single(&self, name: &str, what: &'static str) -> Result<Vec<u8>> {
+        self.disk
+            .read(self.name, name)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData => StoreError::Damaged(what),
+                _ => about(self.name, name)(error),
+            })
+    }
+
+    /// Whether there never was a master key. If only the check value is missing, that is damage.
+    pub fn is_uninitialised(&self) -> Result<bool> {
+        for name in CHECKS {
+            if self.disk.exists(self.name, name)? {
+                return Ok(false);
+            }
+        }
+        (self.ids::<DeviceId>()?.is_empty() && self.ids::<ItemId>()?.is_empty())
+            .then_some(true)
+            .ok_or(StoreError::Damaged(CHECK_VALUE))
+    }
+
+    /// Refuses a master key that is not the current one (5.3). It is enough if it opens one of the
+    /// two copies of the check value. No item can stand in for them: one may have been restored
+    /// from before a rotation.
+    pub fn require_current(&self, keys: &HostKeys, master: &MasterKey) -> Result<()> {
+        self.current_check(keys, master).map(drop)
+    }
+
+    /// A copy that this master key opens.
+    fn current_check(&self, keys: &HostKeys, master: &MasterKey) -> Result<Vec<u8>> {
+        let mut refusal = StoreError::OutdatedKey;
+        for name in CHECKS {
+            match self.check(name) {
+                Ok(check) if master.opens_check(&check, keys.pin())? => return Ok(check),
+                Ok(_) | Err(StoreError::Damaged(_)) => {}
+                // It may be the good one, so this says nothing about the key.
+                Err(error) => refusal = error,
+            }
+        }
+        Err(refusal)
+    }
+
+    /// Whether both copies of the check value can be read and are the same.
+    pub fn checks_agree(&self) -> bool {
+        let [one, other] = CHECKS.map(|name| self.check(name));
+        matches!((one, other), (Ok(one), Ok(other)) if one == other)
+    }
+
+    /// Writes a bad copy of the check value again, from the one that this master key opens.
+    pub fn repair_checks(&self, keys: &HostKeys, master: &MasterKey) -> Result<()> {
+        let good = self.current_check(keys, master)?;
+        for name in CHECKS {
+            if !matches!(self.check(name), Ok(check) if check == good) {
+                disk::write_atomically(self.disk, self.name, name, &good)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Devices
+
+    pub fn device(&self, keys: &HostKeys, id: &DeviceId) -> Result<Device> {
+        let device = self.device_record(keys, id)?.device;
+        let replaced = self.replaced_devices(keys)?;
+        (!replaced.contains(id))
+            .then_some(device)
+            .ok_or(StoreError::NotFound(DeviceId::NAME))
+    }
+
+    fn device_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<DeviceRecord> {
+        keys.open_device(id, &self.read(id)?)
+    }
+
+    pub fn set_firebase_id(&self, keys: &HostKeys, id: &DeviceId, firebase_id: &str) -> Result<()> {
+        self.device(keys, id)?;
+        let mut record = self.device_record(keys, id)?;
+        let Device::Phone { phone, .. } = &mut record.device else {
+            return Err(StoreError::NotFound("phone"));
+        };
+        if phone.firebase_id == firebase_id {
+            return Ok(());
+        }
+        phone.firebase_id = firebase_id.to_owned();
+        self.write(id, &keys.seal_device(id, &record)?)
+    }
+
+    /// Whether this device took the place of one whose file is not known to be gone.
+    pub fn is_replacement(&self, keys: &HostKeys, id: &DeviceId) -> bool {
+        matches!(self.device_record(keys, id), Ok(record) if record.replaces.is_some())
+    }
+
+    /// The devices that another one took the place of, as far as that is not finished.
+    fn replaced_devices(&self, keys: &HostKeys) -> Result<BTreeSet<DeviceId>> {
+        let ids = self.ids::<DeviceId>()?.into_iter();
+        Ok(ids
+            .filter_map(|id| self.device_record(keys, &id).ok()?.replaces)
+            .collect())
+    }
+
+    /// Without the ones that were replaced.
+    pub fn devices(&self, keys: &HostKeys) -> Result<Readable<(DeviceId, Device)>> {
+        let Readable { records, problems } =
+            self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
+        let replaced: BTreeSet<_> = records.iter().filter_map(|(_, r)| r.replaces).collect();
+        let records = records
+            .into_iter()
+            .filter(|(id, _)| !replaced.contains(id))
+            .map(|(id, record)| (id, record.device))
+            .collect();
+        Ok(Readable { records, problems })
+    }
+
+    /// Deletes the file of every device that was replaced, and only then forgets that it was. This
+    /// has to come before a device is added, which could be one that was replaced earlier.
+    pub fn finish_replacements(&self, keys: &HostKeys) -> Result<()> {
+        for id in self.ids::<DeviceId>()? {
+            // One that cannot be read is reported elsewhere.
+            let Ok(record) = self.device_record(keys, &id) else {
+                continue;
+            };
+            if let Some(old) = record.replaces {
+                self.remove([old])?;
+                let finished = DeviceRecord {
+                    replaces: None,
+                    ..record
+                };
+                self.write(&id, &keys.seal_device(&id, &finished)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything of one kind, without what cannot be read. That is logged each time.
+    fn read_each<I: RecordId, T>(&self, read: impl Fn(&I) -> Result<T>) -> Result<Readable<T>> {
+        let mut readable = Readable {
+            records: vec![],
+            problems: vec![],
+        };
+        for id in self.ids::<I>()? {
+            match read(&id) {
+                Ok(record) => readable.records.push(record),
+                Err(error) => {
+                    log::error!("Skipped {} {id}: {error}", I::NAME);
+                    readable.problems.push(id.unreadable());
+                }
+            }
+        }
+        Ok(readable)
+    }
+
+    // Collections
+
+    fn collection(&self, keys: &HostKeys, id: &CollectionId) -> Result<Collection> {
+        let bytes = keys.open_collection(id, &self.read(id)?)?;
+        let info: CollectionInfo = records::decode(&bytes, CollectionId::DAMAGED)?;
+        Ok(Collection { id: *id, info })
+    }
+
+    /// If two claim the same alias, for example because the file of one was restored from a backup,
+    /// the one with the higher id counts as unreadable.
+    pub fn collections(&self, keys: &HostKeys) -> Result<Readable<Collection>> {
+        let mut readable = self.read_each(|id| self.collection(keys, id))?;
+        let mut taken = BTreeSet::new();
+        readable.records.retain(|Collection { id, info }| {
+            let is_free = taken.is_disjoint(&info.aliases);
+            if is_free {
+                taken.extend(info.aliases.iter().cloned());
+            } else {
+                log::error!("Skipped collection {id}: another one has the same alias");
+                readable.problems.push(id.unreadable());
+            }
+            is_free
+        });
+        Ok(readable)
+    }
+
+    // Items
+
+    /// An item with its secret still encrypted.
+    fn stored_item(&self, keys: &HostKeys, id: &ItemId) -> Result<(ItemRecord, Vec<u8>)> {
+        let stored: StoredItem = records::decode(&self.read(id)?, ItemId::DAMAGED)?;
+        let collection = CollectionId::from_bytes(stored.collection);
+        let record = keys.open_item(id, collection, &stored.metadata)?;
+        Ok((record, stored.secret))
+    }
+
+    pub fn item(&self, keys: &HostKeys, id: &ItemId) -> Result<Item> {
+        let (record, _) = self.stored_item(keys, id)?;
+        parse_item(id, &record)
+    }
+
+    pub fn items(&self, keys: &HostKeys) -> Result<Readable<Item>> {
+        self.read_each(|id| self.item(keys, id))
+    }
+
+    /// `known` is what the item was when somebody last looked at its label. A file that says
+    /// something else by now was changed behind the store's back, and is refused.
+    pub fn secret(
+        &self,
+        keys: &HostKeys,
+        master: &MasterKey,
+        known: &Item,
+    ) -> Result<(ItemRecord, Zeroizing<Vec<u8>>)> {
+        let (record, secret) = self.stored_item(keys, &known.id)?;
+        if parse_item(&known.id, &record)? != *known {
+            return Err(StoreError::Damaged(ItemId::DAMAGED));
+        }
+        let value = sealing::open_secret(master, &known.id, &record, &secret)?;
+        Ok((record, value))
+    }
+
+    // All of it
+
+    /// Everything that is wrong, apart from secrets that only the master key can check: ones that
+    /// are damaged, and ones that were restored from before a rotation. `items` is what could be
+    /// read of them.
+    pub fn problems(&self, keys: &HostKeys, items: &Items) -> Vec<Problem> {
+        let expected = Kind::ALL.map(Kind::name);
+        let expected = [&expected[..], &[HOST_KEY], &CHECKS].concat();
+        let beside = self.disk.list(self.name).unwrap_or_default().into_iter();
+        let mut problems: Vec<_> = beside
+            .filter(|name| !expected.contains(&name.as_str()))
+            .map(|name| Problem::UnexpectedName {
+                directory: self.name.to_owned(),
+                name,
+            })
+            .collect();
+
+        match self.devices(keys) {
+            Ok(devices) => {
+                if devices.records.is_empty() && !matches!(self.is_uninitialised(), Ok(true)) {
+                    problems.push(Problem::NoDevice);
+                }
+                problems.extend(devices.problems);
+            }
+            Err(_) => problems.push(Problem::UnusableFolder(Kind::Devices)),
+        }
+        for id in self.replaced_devices(keys).unwrap_or_default() {
+            if matches!(self.exists(&id), Ok(true)) {
+                problems.push(Problem::UnfinishedReplacement(id));
+            }
+        }
+        if !matches!(self.is_uninitialised(), Ok(true)) && !self.checks_agree() {
+            problems.push(if CHECKS.iter().any(|name| self.check(name).is_ok()) {
+                Problem::BadCheckValueCopy
+            } else {
+                Problem::UnusableCheckValue
+            });
+        }
+
+        match self.collections(keys) {
+            Ok(collections) => problems.extend(collections.problems),
+            Err(_) => problems.push(Problem::UnusableFolder(Kind::Collections)),
+        }
+        let collections = self.ids::<CollectionId>().unwrap_or_default();
+        let used: BTreeSet<_> = items.values().map(|item| item.collection).collect();
+        let missing = used.difference(&collections).copied();
+        problems.extend(missing.map(Problem::MissingCollection));
+
+        match self.ids::<ItemId>() {
+            Ok(ids) => {
+                let unreadable = ids.into_iter().filter(|id| !items.contains_key(id));
+                problems.extend(unreadable.map(RecordId::unreadable));
+            }
+            Err(_) => problems.push(Problem::UnusableFolder(Kind::Items)),
+        }
+
+        problems.extend(self.unexpected::<DeviceId>());
+        problems.extend(self.unexpected::<CollectionId>());
+        problems.extend(self.unexpected::<ItemId>());
+        problems
+    }
+
+    fn unexpected<I: RecordId>(&self) -> Vec<Problem> {
+        // If it cannot be read, that is reported already.
+        let names = self.names::<I>().map(|mut names| {
+            // They are removed at the start and before a rotation. If one is still there, it is
+            // something else, such as a directory.
+            names.unexpected.append(&mut names.unfinished);
+            names.unexpected
+        });
+        let directory = self.directory(I::KIND);
+        names
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| Problem::UnexpectedName {
+                directory: directory.clone(),
+                name,
+            })
+            .collect()
+    }
+
+    /// Fails if a new folder would lack something that this one has.
+    pub fn require_complete(&self, keys: &HostKeys, items: &Items) -> Result<()> {
+        let mut problems = self.problems(keys, items);
+        problems.retain(Problem::blocks_rotation);
+        problems
+            .is_empty()
+            .then_some(())
+            .ok_or(StoreError::RotationBlocked(problems))
+    }
+}
+
+pub fn seal_item(
+    keys: &HostKeys,
+    master: &MasterKey,
+    id: &ItemId,
+    record: &ItemRecord,
+    value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(records::encode(&StoredItem {
+        collection: *record.collection.as_bytes(),
+        metadata: keys.seal_item(id, record)?,
+        secret: sealing::seal_secret(master, id, record, value)?,
+    }))
+}
+
+fn parse_item(id: &ItemId, record: &ItemRecord) -> Result<Item> {
+    let metadata: ItemMetadata = records::decode(&record.metadata, ItemId::DAMAGED)?;
+    Ok(Item {
+        id: *id,
+        collection: record.collection,
+        metadata,
+    })
+}

@@ -51,7 +51,7 @@ impl LocalKey {
 
 /// Seals L to this machine, for example with `systemd-creds` and a TPM (5.1).
 pub trait LocalKeySealer {
-    /// The result is stored next to the database.
+    /// The result is stored next to the store's folder.
     fn seal(&self, local_key: &LocalKey) -> Result<Vec<u8>>;
     fn unseal(&self, sealed: &[u8]) -> Result<LocalKey>;
 }

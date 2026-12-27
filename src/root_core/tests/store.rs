@@ -7,7 +7,7 @@ use super::{
 use crate::root_core::{
     ids::{CollectionId, DeviceId, ItemId},
     keys::{InnerBlob, LocalKey, LocalKeySealer},
-    store::{records, ItemMetadata, Label, RotatedPassphrase, Store, NEW_STORE, STORE},
+    store::{records, ItemMetadata, Label, RotatedPassphrase, Store},
     StoreError,
 };
 
@@ -255,14 +255,7 @@ fn rotation_keeps_everything_and_refuses_every_old_key() {
     // An old device record that was put back.
     for id in [PHONE.id(), sample.emergency] {
         let disk = sample.disk.copy();
-        super::tampering::edit(&disk, |tx| {
-            use crate::root_core::store::tables::DEVICES;
-            let record = super::tampering::read_raw(&old_disk, DEVICES, id.as_bytes());
-            tx.open_table(DEVICES)
-                .unwrap()
-                .insert(id.as_bytes(), record.as_slice())
-                .unwrap();
-        });
+        disk.put(&device_path(&id), old_disk.contents(&device_path(&id)));
         let store = open(&disk).unwrap();
         outdated(if id == PHONE.id() {
             PHONE.unlock(&store).map(drop)
@@ -281,7 +274,7 @@ fn rotation_never_drops_or_locks_out_an_emergency_device() {
     let mut sample = Sample::new();
     let store = &mut sample.store;
     let master = PHONE.unlock(store).unwrap();
-    let before = sample.disk.contents(STORE);
+    let before = sample.disk.all_contents();
 
     let result = store.rotate(&master, &BTreeMap::new());
     assert!(matches!(result, Err(StoreError::PassphraseNeeded(id)) if id == sample.emergency));
@@ -292,7 +285,7 @@ fn rotation_never_drops_or_locks_out_an_emergency_device() {
         let result = store.rotate(&master, &keep(id, PASSPHRASE));
         assert!(matches!(result, Err(StoreError::NotAnEmergencyDevice(_))));
     }
-    assert_eq!(sample.disk.contents(STORE), before);
+    assert_eq!(sample.disk.all_contents(), before);
 
     let new = RotatedPassphrase::Replace(passphrase("new"));
     store
@@ -342,13 +335,13 @@ fn errors_say_nothing_secret() {
     assert_eq!(error.to_string(), "no such item");
     assert_eq!(
         StoreError::OutdatedKey.to_string(),
-        "this device holds an outdated key; pair it again"
+        "This key does not match the store's check value. The device may be outdated, or the check \
+         value damaged. Nothing was read or changed."
     );
 }
 
-/// Past the size that a new database file starts with.
 #[test]
-fn a_large_store_grows_reopens_and_rotates() {
+fn large_values_and_many_items_survive_reopening_and_rotating() {
     let big = vec![0x5a; 700_000];
     let check = |sample: Sample, id: ItemId, value: &[u8]| {
         let Sample {
@@ -404,21 +397,71 @@ fn a_large_store_grows_reopens_and_rotates() {
     check(sample, ids[1499], &[1499_usize as u8; 200]);
 }
 
-/// The new database is replaced by the old one while nobody looks. It is complete and opens with
-/// the local key, so only the comparison can tell.
+/// Each kind of file in the new folder is another valid one when it is read back.
 #[test]
 fn a_rotation_notices_a_disk_that_returns_something_else() {
+    let sample = Sample::new();
+    let [one, two, _] = sample.items;
+    let [a, b] = sample.collections;
+    for (path, instead) in [
+        (HOST_KEY.to_owned(), MASTER_CHECK.to_owned()),
+        (MASTER_CHECK.to_owned(), MASTER_CHECK.to_owned()),
+        (MASTER_CHECK_COPY.to_owned(), MASTER_CHECK.to_owned()),
+        (item_path(&one), item_path(&one)),
+        (item_path(&one), item_path(&two)),
+        (collection_path(&a), collection_path(&b)),
+        (device_path(&PHONE.id()), device_path(&PHONE.id())),
+        (
+            device_path(&sample.emergency),
+            device_path(&sample.emergency),
+        ),
+    ] {
+        let disk = sample.disk.copy();
+        let mut store = open(&disk).unwrap();
+        let master = PHONE.unlock(&store).unwrap();
+        let before = disk.all_contents();
+        let new = path.replacen("store/", "store.new/", 1);
+        disk.replace_when_read(&new, disk.contents(&instead));
+        let result = store.rotate(&master, &keep(sample.emergency, PASSPHRASE));
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Damaged(_) | StoreError::OutdatedKey)
+            ),
+            "{path}: {result:?}"
+        );
+        assert_eq!(disk.all_contents(), before);
+        assert_eq!(contents(&store, &master).items.len(), 3);
+    }
+}
+
+#[test]
+fn a_file_system_that_cannot_exchange_changes_nothing() {
     let mut sample = Sample::new();
-    let before = contents(&sample.store, &PHONE.unlock(&sample.store).unwrap());
-    let old = sample.disk.contents(STORE);
-    sample.disk.replace_when_opened(NEW_STORE, old);
+    let before = sample.disk.all_contents();
     let master = PHONE.unlock(&sample.store).unwrap();
+    sample.disk.forbid_exchange();
     let result = sample
         .store
         .rotate(&master, &keep(sample.emergency, PASSPHRASE));
-    assert!(result.is_err());
-    assert_eq!(contents(&sample.store, &master), before);
-    assert_eq!(sample.disk.file_names().len(), 2);
+    assert!(matches!(result, Err(StoreError::ExchangeUnsupported)));
+    assert_eq!(sample.disk.all_contents(), before);
+    assert_eq!(contents(&sample.store, &master).items.len(), 3);
+}
+
+/// A collection can be made before the first device, and stays.
+#[test]
+fn the_first_device_keeps_the_collections() {
+    let disk = SimDisk::default();
+    let store = create(&disk).unwrap();
+    let id = store.create_collection(&collection("Early", &[])).unwrap();
+    let host = *store.host_key().pin();
+    store.enrol_first_device(PHONE.new_device()).unwrap();
+    for store in [store, open(&disk).unwrap()] {
+        assert_eq!(store.collections().unwrap()[0].id, id);
+        assert_eq!(*store.host_key().pin(), host);
+        assert!(PHONE.unlock(&store).is_ok());
+    }
 }
 
 /// If the change of name is not confirmed, a power cut could undo it, with all that was written
@@ -427,7 +470,7 @@ fn a_rotation_notices_a_disk_that_returns_something_else() {
 fn nothing_is_written_to_an_unconfirmed_store() {
     let mut sample = Sample::new();
     let master = PHONE.unlock(&sample.store).unwrap();
-    sample.disk.fail_next_sync();
+    sample.disk.fail_syncs_of(Some("."));
     let result = sample
         .store
         .rotate(&master, &keep(sample.emergency, PASSPHRASE));
@@ -444,8 +487,8 @@ fn nothing_is_written_to_an_unconfirmed_store() {
 
     // While the disk still refuses, it cannot be opened again either.
     let (disk, _) = (sample.disk.clone(), drop(sample.store));
-    disk.fail_next_sync();
     assert!(open(&disk).is_err());
+    disk.fail_syncs_of(None);
     let store = open(&disk).unwrap();
     let id = store.create_collection(&info).unwrap();
     let found = open(&disk.after(Crash::PowerCut)).unwrap();
@@ -470,6 +513,6 @@ impl LocalKeySealer for BrokenSealer {
 fn a_local_key_that_does_not_unseal_is_never_stored() {
     let disk = SimDisk::default();
     assert!(Store::create_with_cost(disk.clone(), &BrokenSealer, CHEAP).is_err());
-    assert!(disk.file_names().is_empty());
+    assert!(disk.files().is_empty());
     assert!(disk.everything_written().is_empty());
 }

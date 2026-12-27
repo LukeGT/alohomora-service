@@ -15,7 +15,7 @@
 //! | [`requests`] | Requests, answers, limits, and when to wake a phone (6, 9.3) |
 //! | [`process`] | Keeps the process's memory out of swap and core dumps |
 //! | [`disk`] | The store's directory, and atomic changes in it (8) |
-//! | [`store`] | The database, and rotation (5.5, 8) |
+//! | [`store`] | One file per secret, collection and device, and rotation (5.5, 8) |
 
 mod crypto;
 pub mod disk;

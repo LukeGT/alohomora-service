@@ -76,7 +76,7 @@ works head -c 1 /proc/self/smaps
 works ls /proc/self/fd/
 works timeout 3 bash -c true
 works unshare --version
-refused "read the store" cat /var/lib/alohomora/current/store.redb
+refused "read the store" cat /var/lib/alohomora/current/store/host_key
 refused "read the sealed key" cat /var/lib/alohomora/current/local_key.cred
 refused "list the state directory" ls /var/lib/alohomora
 refused "read the unsealed key" cat /run/credentials/alohomora-core.service/local_key

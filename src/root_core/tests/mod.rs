@@ -2,6 +2,7 @@
 
 mod crash;
 mod disk;
+mod faults;
 mod never_sent;
 pub(crate) mod never_stored;
 mod process;
