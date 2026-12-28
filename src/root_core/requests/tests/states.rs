@@ -288,6 +288,20 @@ fn only_a_push_that_certainly_was_not_sent_is_tried_again() {
     }
 }
 
+/// The app was opened while the relay sent no pushes.
+#[test]
+fn a_request_that_was_fetched_without_a_push_needs_none_later() {
+    let mut run = Run::new();
+    run.firebase = WakeOutcome::NotSent;
+    let request = run.ask();
+    run.until(5);
+    run.fetch(1, request, Shown::OnScreen);
+    let before = run.wakes().len();
+    run.firebase = WakeOutcome::Sent;
+    run.until(HOUR - 1);
+    assert_eq!(run.wakes().len(), before);
+}
+
 #[test]
 fn a_connected_phone_is_not_woken_whatever_it_says() {
     let mut run = Run::new();
@@ -321,13 +335,17 @@ fn what_was_never_sent_is_not_held_against_the_user() {
 /// A user who asks all the time, and never answers, leaves room for the others.
 #[test]
 fn one_user_cannot_keep_the_wakes_of_another_away() {
-    for gives_up_after in [2, 30, 61, 119] {
+    // If the phone has fetched a request, its end causes a push as well.
+    for (gives_up_after, is_fetched) in [(2, false), (2, true), (30, true), (119, false)] {
         let mut run = Run::new();
         let mut waiting = std::collections::VecDeque::new();
         for time in 0..2 * HOUR {
             run.until(time);
             while waiting.front().is_some_and(|(end, _)| *end <= time) {
                 let (_, request) = waiting.pop_front().unwrap();
+                if is_fetched {
+                    run.fetch(1, request, Shown::Notified);
+                }
                 run.end(request, Outcome::Cancelled);
             }
             if let Ok(request) = run.ask_of(ALICE, &[PHONE]) {

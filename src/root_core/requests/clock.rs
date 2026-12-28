@@ -93,9 +93,9 @@ mod tests {
     #[test]
     fn the_next_day_begins_five_minutes_late() {
         let at = |seconds| until_next_day(Duration::from_secs(seconds)).as_secs();
-        assert_eq!(at(DAY - 1), 1 + MARGIN);
+        assert_eq!(at(DAY - 1), 1 + 300);
         // It is just past midnight here, and perhaps not yet at the relay.
-        assert_eq!((at(0), at(2), at(MARGIN - 1)), (MARGIN, MARGIN - 2, 1));
-        assert_eq!((at(MARGIN), at(DAY + MARGIN + 1)), (DAY, DAY - 1));
+        assert_eq!((at(0), at(2), at(299)), (300, 298, 1));
+        assert_eq!((at(300), at(DAY + 301)), (DAY, DAY - 1));
     }
 }
