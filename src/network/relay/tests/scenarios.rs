@@ -33,6 +33,7 @@ with_each_relay!(
     a_request_outlives_the_relay,
     a_phone_that_vanishes_while_it_answers_can_answer_again,
     nobody_is_reached,
+    a_push_waits_until_the_relay_is_back,
     the_day_of_the_relay_is_used_up,
     the_last_thing_that_a_phone_says_arrives,
     a_stopping_core_says_goodbye,
@@ -273,23 +274,33 @@ async fn nobody_is_reached(kind: Kind) {
     let mut status = ticket.status();
     reaches(&mut status, Status::Sent).await;
     reaches(&mut status, Status::NotReached).await;
-    // There is one more push, and then none.
-    world.relay.pushed(2).await;
+    // There is only one push, and Google keeps it.
     sleep(Duration::from_secs(5)).await;
-    assert_eq!(world.relay.pushed(2).await.len(), 2);
+    assert_eq!(world.relay.pushed(1).await.len(), 1);
     // It still can be.
     let mut session = world.way.connect(&PHONE).await.unwrap();
     session.fetch().await;
     reaches(&mut status, Status::Reached).await;
 }
 
+async fn a_push_waits_until_the_relay_is_back(kind: Kind) {
+    let mut world = World::new(kind).await;
+    world.relay.stop();
+    let ticket = world.ask(sudo()).await;
+    sleep(Duration::from_secs(3)).await;
+    world.relay.restart().await;
+    reaches(&mut ticket.status(), Status::Sent).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.relay.pushed(1).await.len(), 1);
+}
+
 async fn the_day_of_the_relay_is_used_up(kind: Kind) {
-    let mut settings = settings();
-    settings.times.not_reached = Duration::from_secs(1);
-    let world = World::with(kind, Sample::new().store, settings, Some(1)).await;
+    let world = World::with(kind, Sample::new().store, settings(), Some(1)).await;
+    let first = world.ask(sudo()).await;
+    reaches(&mut first.status(), Status::Sent).await;
+    drop(first);
     let ticket = world.ask(sudo()).await;
     let mut status = ticket.status();
-    reaches(&mut status, Status::Sent).await;
     reaches(&mut status, Status::PushLimit).await;
     // The later wakes stay away.
     sleep(Duration::from_secs(4)).await;

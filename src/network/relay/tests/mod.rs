@@ -61,7 +61,7 @@ impl Drop for Directory {
 /// The real times, but for those that a test would have to wait for.
 fn settings() -> Settings {
     let mut settings = Settings::default();
-    settings.times.first_push = Duration::from_millis(100);
+    settings.times.push = Duration::from_millis(100);
     settings.times.linger = Duration::from_secs(2);
     settings
 }

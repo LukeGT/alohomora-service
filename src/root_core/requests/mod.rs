@@ -476,7 +476,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
     }
 
     async fn wake_ended(&mut self, wake: WakeId, outcome: WakeOutcome) {
-        if outcome != WakeOutcome::Sent {
+        // One that the relay never got is tried again, until there is something to say.
+        if !matches!(outcome, WakeOutcome::Sent | WakeOutcome::NotSent) {
             warn!("A phone was not woken: {outcome:?}");
         }
         self.step(Event::WakeResult(wake, outcome)).await;

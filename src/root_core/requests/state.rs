@@ -32,8 +32,6 @@ const MAX_PUSHES: usize = 400;
 const MAX_PUSHES_PER_USER: usize = 300;
 /// And in a minute. The relay sends a phone ten in a minute, and the rest are for the other users.
 const MAX_PUSHES_PER_USER_A_MINUTE: usize = 7;
-/// Push messages to one phone for one request (9.3).
-const MAX_PUSHES_PER_REQUEST: usize = 2;
 /// After as many refused answers, a phone's connection is closed (6.5).
 const MAX_REFUSED_ANSWERS: u32 = 5;
 /// As long as the relay lets a push message wait for a phone.
@@ -50,11 +48,11 @@ pub struct Settings {
 /// Not for configuration. Tests cannot wait for the real ones.
 #[derive(Clone, Debug)]
 pub struct Times {
-    /// Before the first push message, so that a request that is cancelled at once sends none.
-    pub first_push: Duration,
+    /// Before the push message, so that a request that is cancelled at once sends none. Also before
+    /// one that the relay never got is tried again, which is when the relay is back.
+    pub push: Duration,
     /// How long a phone has to fetch a request, before the requester is told that it has not been
-    /// reached, and the second push message is sent. One that was never sent is also tried again
-    /// after this.
+    /// reached.
     pub not_reached: Duration,
     /// How long the host can still be reached after the last request ended.
     pub linger: Duration,
@@ -66,7 +64,7 @@ impl Default for Settings {
             requests_per_minute: 5,
             lifetime: HOUR,
             times: Times {
-                first_push: Duration::from_secs(1),
+                push: Duration::from_secs(1),
                 not_reached: MINUTE,
                 linger: MINUTE,
             },
@@ -185,11 +183,9 @@ struct Request<P> {
 struct CopyState {
     /// What the phone did with it. `None` until it has said so.
     fetched: Option<Shown>,
-    /// How many push messages for it the phone may have got.
-    pushes: usize,
-    /// When the next is due. `None` while one is on its way, and after the last.
-    next_push: Option<BootTime>,
-    /// What became of the last one.
+    /// When its push message is due. `None` while it is on its way, and once it was sent.
+    push_at: Option<BootTime>,
+    /// What became of it, or of the last attempt.
     push_outcome: Option<WakeOutcome>,
     has_outdated_key: bool,
 }
@@ -445,8 +441,7 @@ impl<P> RequestsState<P> {
         user.asked.push_back(now);
         let copy = CopyState {
             fetched: None,
-            pushes: 0,
-            next_push: Some(now + self.settings.times.first_push),
+            push_at: Some(now + self.settings.times.push),
             push_outcome: None,
             has_outdated_key: false,
         };
@@ -529,7 +524,7 @@ impl<P> RequestsState<P> {
             let is_connected = told.iter().any(|(_, connected)| connected == device);
             if copy.fetched.is_some() && !is_connected {
                 // Together with others that end about now.
-                let due = now + self.settings.times.first_push;
+                let due = now + self.settings.times.push;
                 let phone = self.phones.entry(*device).or_default();
                 phone.farewell.get_or_insert((due, request.uid, number));
             }
@@ -566,13 +561,12 @@ impl<P> RequestsState<P> {
             return;
         };
         copy.push_outcome = Some(outcome);
-        copy.pushes += match outcome {
-            // Only what certainly did not reach the phone is tried again without being counted.
-            WakeOutcome::NotSent | WakeOutcome::RateLimited | WakeOutcome::DayUsedUp => 0,
-            WakeOutcome::Sent | WakeOutcome::Unregistered | WakeOutcome::Failed => 1,
+        copy.push_at = match outcome {
+            WakeOutcome::NotSent => Some(now + self.settings.times.push),
+            WakeOutcome::RateLimited | WakeOutcome::DayUsedUp => Some(now + MINUTE),
+            // It was sent, or may have been: there is only one. Google keeps it for the phone.
+            WakeOutcome::Sent | WakeOutcome::Unregistered | WakeOutcome::Failed => None,
         };
-        let next = now + self.settings.times.not_reached;
-        copy.next_push = (copy.pushes < MAX_PUSHES_PER_REQUEST).then_some(next);
     }
 
     fn end_all(
@@ -602,12 +596,12 @@ impl<P> RequestsState<P> {
         connections.any(|connection| connection.device == device)
     }
 
-    /// When the next push message for this phone's copy of a request is due.
+    /// When the push message for this phone's copy of a request is due.
     fn push_at(&self, device: DeviceId, copy: &CopyState) -> Option<BootTime> {
         if copy.fetched.is_some() || self.is_connected(device) {
             return None;
         }
-        let due = copy.next_push?;
+        let due = copy.push_at?;
         Some(self.no_wakes_until.map_or(due, |until| due.max(until)))
     }
 
@@ -617,24 +611,20 @@ impl<P> RequestsState<P> {
             let copies = request.copies.iter();
             copies.map(move |(device, copy)| (*number, request, *device, copy))
         });
-        let mut due: Vec<_> = copies
+        let due: Vec<_> = copies
             .filter(|(_, _, device, copy)| self.push_at(*device, copy).is_some_and(|at| at <= now))
-            .map(|(number, request, device, copy)| {
+            .map(|(number, request, device, _)| {
                 let ttl = request.expires_at.since(now);
-                (copy.pushes, number, device, request.uid, ttl)
+                (number, device, request.uid, ttl)
             })
             .collect();
-        // Under a limit, the requests that the phone knows nothing of come first.
-        due.sort();
-        for (_, number, device, uid, ttl) in due {
+        for (number, device, uid, ttl) in due {
             let is_sent = self.push(device, number, uid, ttl, Urgency::High, now, effects);
             let request = self.requests.get_mut(&number);
             if let Some(copy) = request.and_then(|request| request.copies.get_mut(&device)) {
-                if is_sent {
-                    copy.next_push = None;
-                } else {
+                copy.push_at = (!is_sent).then_some(now + MINUTE);
+                if !is_sent {
                     copy.push_outcome = Some(WakeOutcome::RateLimited);
-                    copy.next_push = Some(now + self.settings.times.not_reached);
                 }
             }
         }

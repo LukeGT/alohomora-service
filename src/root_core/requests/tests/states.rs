@@ -158,18 +158,18 @@ impl Run {
 }
 
 #[test]
-fn a_phone_that_stays_away_gets_one_push_and_one_more() {
+fn a_phone_that_stays_away_gets_one_push() {
     let mut run = Run::new();
     run.ask();
     run.until(3 * HOUR);
-    assert_eq!(run.urgent_wakes(), [1, 61]);
+    assert_eq!(run.urgent_wakes(), [1]);
     assert_eq!(
         run.statuses(),
         [(1, Status::Sent), (60, Status::NotReached)]
     );
     assert_eq!(run.outcomes(), [(HOUR, Outcome::Expired)]);
     // It never had it, so nothing has to go from its screen.
-    assert_eq!(run.wakes().len(), 2);
+    assert_eq!(run.wakes().len(), 1);
     assert_eq!(run.times_of(&Effect::Listen), [0]);
     assert_eq!(run.times_of(&Effect::Disconnect), [HOUR + MINUTE]);
 }
@@ -183,7 +183,7 @@ fn a_wake_may_wait_for_the_phone_as_long_as_the_request_lives() {
         Effect::Wake { ttl, .. } => Some(ttl.as_secs()),
         _ => None,
     });
-    assert_eq!(ttls.collect::<Vec<_>>(), [3599, 3539]);
+    assert_eq!(ttls.collect::<Vec<_>>(), [3599]);
 }
 
 #[test]
@@ -197,13 +197,13 @@ fn a_request_that_is_cancelled_at_once_wakes_nobody() {
 }
 
 #[test]
-fn every_request_has_its_own_push_messages() {
+fn every_request_has_its_own_push() {
     let mut run = Run::new();
     run.ask();
     run.until(30);
     run.ask();
     run.until(HOUR);
-    assert_eq!(run.urgent_wakes(), [1, 31, 61, 91]);
+    assert_eq!(run.urgent_wakes(), [1, 31]);
 
     // And every phone.
     let mut run = Run::new();
@@ -215,8 +215,8 @@ fn every_request_has_its_own_push_messages() {
         Effect::Wake { device, .. } => (*device == TABLET).then_some(*time),
         _ => None,
     });
-    assert_eq!(to_the_tablet.collect::<Vec<_>>(), [1, 61]);
-    assert_eq!(run.wakes().len(), 3);
+    assert_eq!(to_the_tablet.collect::<Vec<_>>(), [1]);
+    assert_eq!(run.wakes().len(), 2);
 }
 
 #[test]
@@ -260,51 +260,31 @@ fn a_connected_phone_gets_requests_without_a_push() {
 }
 
 #[test]
-fn only_a_push_that_may_have_arrived_counts() {
+fn only_a_push_that_certainly_was_not_sent_is_tried_again() {
     use WakeOutcome::{DayUsedUp, Failed, NotSent, RateLimited, Sent, Unregistered};
-    for (outcome, counts) in [
-        (Sent, true),
-        (Failed, true),
-        (Unregistered, true),
-        (NotSent, false),
-        (RateLimited, false),
-        (DayUsedUp, false),
+    for (outcome, pause) in [
+        (Sent, None),
+        (Failed, None),
+        (Unregistered, None),
+        (NotSent, Some(1)),
+        (RateLimited, Some(60)),
+        (DayUsedUp, Some(60)),
     ] {
         let mut run = Run::new();
         run.firebase = outcome;
         run.ask();
         run.until(5 * MINUTE);
-        let tried: &[u64] = if counts {
-            &[1, 61]
-        } else {
-            &[1, 61, 121, 181, 241]
+        let tried = run.urgent_wakes();
+        let expected: Vec<u64> = match pause {
+            None => vec![1],
+            Some(pause) => (1..=300).step_by(pause).collect(),
         };
-        assert_eq!(run.urgent_wakes(), tried, "{outcome:?}");
+        assert_eq!(tried, expected, "{outcome:?}");
         // The relay is back.
         run.firebase = Sent;
         run.until(HOUR - 1);
-        let sent = &run.urgent_wakes()[tried.len()..];
-        let expected: &[u64] = if counts { &[] } else { &[301, 361] };
-        assert_eq!(sent, expected, "{outcome:?}");
-    }
-}
-
-#[test]
-fn under_a_limit_the_requests_that_were_never_heard_of_come_first() {
-    let settings = Settings {
-        requests_per_minute: 100,
-        ..Settings::default()
-    };
-    let mut run = Run::with(settings);
-    let ask = |run: &mut Run, count| (0..count).map(|_| run.ask()).collect::<Vec<_>>();
-    ask(&mut run, 3);
-    run.until(60);
-    let new = ask(&mut run, 5);
-    run.until(61);
-    // Three are due again, five for the first time, and seven may go.
-    assert_eq!(run.urgent_wakes(), [&[1; 3][..], &[61; 7]].concat());
-    for request in new {
-        assert_eq!(run.times_of(&Effect::Status(request, Status::Sent)), [61]);
+        let later = usize::from(pause.is_some());
+        assert_eq!(run.urgent_wakes().len(), tried.len() + later, "{outcome:?}");
     }
 }
 
@@ -325,25 +305,17 @@ fn a_connected_phone_is_not_woken_whatever_it_says() {
 fn what_was_never_sent_is_not_held_against_the_user() {
     let mut run = Run::new();
     run.firebase = WakeOutcome::NotSent;
-    let first = run.ask();
-    for time in [0, MINUTE] {
-        run.until(time);
-        for _ in 0..4 {
-            run.ask();
-        }
-    }
+    let old = run.ask();
     run.until(HOUR - 10);
     assert!(run.urgent_wakes().len() > 400);
+    run.end(old, Outcome::Cancelled);
     run.firebase = WakeOutcome::Sent;
-    let before = run.urgent_wakes().len();
-    run.end(first, Outcome::Cancelled);
     let next = run.ask();
-    run.until(HOUR - 8);
-    assert_eq!(run.urgent_wakes().len(), before + 1);
-    assert!(run
-        .done
-        .iter()
-        .any(|(_, effect)| *effect == Effect::Status(next, Status::Sent)));
+    run.until(HOUR);
+    assert_eq!(
+        run.times_of(&Effect::Status(next, Status::Sent)),
+        [HOUR - 9]
+    );
 }
 
 /// A user who asks all the time, and never answers, leaves room for the others.
@@ -381,7 +353,7 @@ fn a_phone_that_vanishes_before_it_said_so_has_not_fetched_the_request() {
     run.until(30);
     run.step(Event::Gone(ConnectionId(1)));
     run.until(62);
-    assert_eq!(run.urgent_wakes(), [1, 61]);
+    assert_eq!(run.urgent_wakes(), [1]);
     assert_eq!(run.statuses().last(), Some(&(60, Status::NotReached)));
 }
 
