@@ -367,7 +367,7 @@ def another_keyring(uid, answers):
     wait_until(answers, "the go-between")
     seen = set()
     for _ in range(3):
-        run("systemctl", "kill", "--signal=KILL", unit)
+        run("systemctl", "kill", "--kill-whom=main", "--signal=KILL", unit)
         end = time.monotonic() + 3
         while time.monotonic() < end:
             seen.add(calls())
