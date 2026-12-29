@@ -259,7 +259,7 @@ def newer(name, change=None):
     control.write_text(control.read_text().replace("\nVersion: ", "\nVersion: 9.").replace("9.0.7", f"9.{name}.0.7"))
     if change:
         change(root)
-    package = FILES / f"{name}.deb"
+    package = FILES / f"alohomora-{name}.deb"
     run("dpkg-deb", "--root-owner-group", "-b", root, package)
     return package
 
