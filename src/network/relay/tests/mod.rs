@@ -9,10 +9,12 @@
 //! ```
 
 mod handshakes;
+mod pairing;
 mod phone;
 mod relays;
 mod restarts;
 mod scenarios;
+mod together;
 mod transport;
 mod virtual_machine;
 
@@ -32,9 +34,14 @@ use self::{
 };
 use super::RelayTransport;
 use crate::{
+    control::SOCKET_NAME,
     network,
     root_core::{
+        commands,
         network_link::{serve, NetworkUser},
+        pairing::{
+            attestation::tests::Maker, tests::settings as pairing_settings, Pairing, WINDOW,
+        },
         requests::{Question, Requests, Settings, Status, Ticket},
         store::Store,
         sudo,
@@ -48,6 +55,10 @@ struct World {
     requests: Requests,
     store: Arc<Store<SimDisk>>,
     way: Way,
+    /// Where the `alohomora` command finds the core.
+    commands: std::path::PathBuf,
+    /// Whose keys count as genuine.
+    maker: Maker,
     worker: JoinHandle<io::Result<()>>,
     settings: Settings,
     /// The sockets of the network process and of sudo's helpers. As with systemd, they stay open
@@ -55,6 +66,8 @@ struct World {
     sockets: [std::os::unix::net::UnixListener; 2],
     /// What the core does, apart from `worker`.
     core: JoinSet<()>,
+    /// How long a pairing may take.
+    window: Duration,
     _network: JoinSet<()>,
     directory: Directory,
 }
@@ -89,6 +102,17 @@ impl World {
         settings: Settings,
         wakes_today: Option<usize>,
     ) -> Self {
+        Self::with_window(kind, store, settings, wakes_today, WINDOW).await
+    }
+
+    /// `window` is how long a pairing may take.
+    async fn with_window(
+        kind: Kind,
+        store: Store<SimDisk>,
+        settings: Settings,
+        wakes_today: Option<usize>,
+        window: Duration,
+    ) -> Self {
         let relay = Relay::start(kind, wakes_today).await;
         let store = Arc::new(store);
         let name = format!("alohomora-end-to-end-{}", uuid::Uuid::new_v4());
@@ -100,8 +124,6 @@ impl World {
             socket.set_nonblocking(true).unwrap();
             socket
         });
-        let (requests, worker, core) = start_core(&store, &settings, &sockets);
-
         let address = relay.address;
         let mut network = JoinSet::new();
         network.spawn(async move {
@@ -113,22 +135,30 @@ impl World {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
+        let maker = Maker::new();
+        let (requests, worker) = Requests::new(store.clone(), settings.clone());
+        let worker = tokio::spawn(worker);
         let way = Way {
             host: store.host_key().public_key().unwrap(),
             relay: address,
         };
-        Self {
+        let mut world = Self {
             relay,
             requests,
             store,
             way,
+            commands: directory.0.join(SOCKET_NAME),
+            maker,
             worker,
             settings,
             sockets,
-            core,
+            core: JoinSet::new(),
+            window,
             _network: network,
             directory,
-        }
+        };
+        world.serve();
+        world
     }
 
     /// As if the core was killed. Nobody is told anything, and all that it knew is gone.
@@ -147,38 +177,41 @@ impl World {
     }
 
     fn start_core(&mut self) {
-        let started = start_core(&self.store, &self.settings, &self.sockets);
-        (self.requests, self.worker, self.core) = started;
+        let (requests, worker) = Requests::new(self.store.clone(), self.settings.clone());
+        (self.requests, self.worker) = (requests, tokio::spawn(worker));
+        self.serve();
+    }
+
+    /// Everybody who may ask this core something.
+    fn serve(&mut self) {
+        let [network, helpers] = self
+            .sockets
+            .each_ref()
+            .map(|socket| UnixListener::from_std(socket.try_clone().unwrap()).unwrap());
+        let (store, requests) = (self.store.clone(), self.requests.clone());
+        self.core.spawn(async move {
+            let user = NetworkUser::owning(&network).unwrap();
+            let relay = RELAY.to_owned().try_into().unwrap();
+            match serve(&network, user, &*store, &relay, &requests).await {}
+        });
+        let (store, requests) = (self.store.clone(), self.requests.clone());
+        self.core.spawn(async move {
+            match sudo::serve(&helpers, &requests, store, geteuid()).await {}
+        });
+        let commands = commands::listen(&self.directory.0).unwrap();
+        let pairing = Arc::new(Pairing {
+            store: self.store.clone(),
+            requests: self.requests.clone(),
+            settings: pairing_settings(RELAY, &self.maker, self.window),
+        });
+        let user = geteuid().as_raw();
+        self.core
+            .spawn(async move { match commands::serve(&commands, user, pairing).await {} });
     }
 
     async fn ask(&self, question: Question) -> Ticket {
         self.requests.ask(question).await.unwrap()
     }
-}
-
-fn start_core(
-    store: &Arc<Store<SimDisk>>,
-    settings: &Settings,
-    sockets: &[std::os::unix::net::UnixListener; 2],
-) -> (Requests, JoinHandle<io::Result<()>>, JoinSet<()>) {
-    let [network, helpers] = sockets
-        .each_ref()
-        .map(|socket| UnixListener::from_std(socket.try_clone().unwrap()).unwrap());
-    let (requests, worker) = Requests::new(store.clone(), settings.clone());
-    let mut core = JoinSet::new();
-    core.spawn({
-        let (store, requests) = (store.clone(), requests.clone());
-        async move {
-            let user = NetworkUser::owning(&network).unwrap();
-            let relay = RELAY.to_owned().try_into().unwrap();
-            match serve(&network, user, &*store, &relay, &requests).await {}
-        }
-    });
-    core.spawn({
-        let (store, requests) = (store.clone(), requests.clone());
-        async move { match sudo::serve(&helpers, &requests, store, geteuid()).await {} }
-    });
-    (requests, tokio::spawn(worker), core)
 }
 
 async fn reaches(status: &mut watch::Receiver<Status>, wanted: Status) {

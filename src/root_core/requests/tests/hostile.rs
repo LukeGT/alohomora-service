@@ -32,13 +32,13 @@ use crate::{
     },
 };
 
-struct Hostile {
+pub struct Hostile {
     stream: UnixStream,
-    requests: Requests,
-    store: Arc<Store<SimDisk>>,
-    host: Vec<u8>,
+    pub requests: Requests,
+    pub store: Arc<Store<SimDisk>>,
+    pub host: Vec<u8>,
     /// Everything that the core sent.
-    received: Vec<u8>,
+    pub received: Vec<u8>,
     worker: JoinHandle<io::Result<()>>,
     _tasks: JoinSet<()>,
 }
@@ -50,7 +50,7 @@ impl Hostile {
         Self::with(Arc::new(Sample::new().store)).await
     }
 
-    async fn with(store: Arc<Store<SimDisk>>) -> Self {
+    pub async fn with(store: Arc<Store<SimDisk>>) -> Self {
         let (stream, core) = UnixStream::pair().unwrap();
         let mut settings = Settings::default();
         settings.times.gather = Duration::ZERO;
@@ -79,7 +79,7 @@ impl Hostile {
         hostile
     }
 
-    async fn next(&mut self) -> ToNetwork {
+    pub async fn next(&mut self) -> ToNetwork {
         let read = timeout(
             Duration::from_secs(10),
             read_frame::<ToNetwork>(&mut self.stream),
@@ -89,17 +89,17 @@ impl Hostile {
         message
     }
 
-    async fn send(&mut self, message: FromNetwork) {
+    pub async fn send(&mut self, message: FromNetwork) {
         write_frame(&mut self.stream, &message).await.unwrap();
     }
 
-    async fn connect(&mut self, connection: ConnectionId, phone: &TestPhone) {
+    pub async fn connect(&mut self, connection: ConnectionId, phone: &TestPhone) {
         let pin = PhonePin(phone.phone.transport_key.pin());
         self.send(FromNetwork::PhoneConnected { connection, pin })
             .await;
     }
 
-    async fn say(&mut self, connection: ConnectionId, message: impl Into<Said>) {
+    pub async fn say(&mut self, connection: ConnectionId, message: impl Into<Said>) {
         let message = message.into().0.try_into().unwrap();
         self.send(FromNetwork::PhoneMessage {
             connection,
@@ -108,8 +108,14 @@ impl Hostile {
         .await;
     }
 
+    /// The network process is gone, and the connection with it.
+    pub fn vanish(&mut self) {
+        let (gone, _) = UnixStream::pair().unwrap();
+        self.stream = gone;
+    }
+
     /// What the core has for the phone next, passing over anything else.
-    async fn message(&mut self) -> Body {
+    pub async fn message(&mut self) -> Body {
         loop {
             if let ToNetwork::Command(Command::Send { message, .. }) = self.next().await {
                 let message: HostMessage = load(message.as_bytes()).unwrap();
@@ -118,7 +124,7 @@ impl Hostile {
         }
     }
 
-    async fn pending(&mut self) -> Pending {
+    pub async fn pending(&mut self) -> Pending {
         loop {
             if let Body::Pending(pending) = self.message().await {
                 return pending;
@@ -265,6 +271,25 @@ async fn a_key_from_before_a_rotation_approves_nothing() {
 }
 
 #[tokio::test]
+async fn a_device_that_is_about_to_be_replaced_is_not_asked() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let other = OTHER_PHONE.with_another_transport_key();
+    let add = sample.store.add_device(&master, other.new_device(), None);
+    add.unwrap();
+    let mut hostile = Hostile::with(Arc::new(sample.store)).await;
+    let question = Question {
+        except: Some(PHONE.id()),
+        ..read_one()
+    };
+    let _ticket = hostile.requests.ask(question).await.unwrap();
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    assert!(matches!(hostile.message().await, Body::AllPendingSent(_)));
+    hostile.connect(ConnectionId(2), &other).await;
+    assert!(matches!(hostile.message().await, Body::Pending(_)));
+}
+
+#[tokio::test]
 async fn a_phone_that_was_removed_approves_nothing() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
@@ -354,6 +379,7 @@ async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_coun
         lifetime: settings.lifetime,
         state: RequestsState::new(settings, BootTime::now()),
         link: None,
+        window: None,
         leaving: JoinSet::new(),
     };
     let mut child = sleeping_process();

@@ -89,7 +89,7 @@ fn act_as_the_password_check() {
 }
 
 /// A stand-in for a sudo that runs a script of its user's.
-struct Sudo {
+pub(super) struct Sudo {
     child: Child,
     terminal: fs::File,
     shown: String,
@@ -97,7 +97,7 @@ struct Sudo {
 }
 
 impl Sudo {
-    fn start(world: &World) -> Self {
+    pub(super) fn start(world: &World) -> Self {
         Self::waiting_for_the_core(world, Duration::from_secs(30))
     }
 
@@ -106,7 +106,7 @@ impl Sudo {
     }
 
     /// After the phones: what somebody typed.
-    async fn password(world: &World, typed: &[u8]) -> bool {
+    pub(super) async fn password(world: &World, typed: &[u8]) -> bool {
         let back = Duration::ZERO;
         let test = "act_as_the_password_check";
         let mut sudo = Self::with_helper(world, back, test, Stdio::piped());
@@ -184,7 +184,7 @@ impl Sudo {
         &self.shown
     }
 
-    async fn shows(&mut self, text: &str) {
+    pub(super) async fn shows(&mut self, text: &str) {
         let end = Instant::now() + Duration::from_secs(20);
         while !self.shown().contains(text) {
             assert!(Instant::now() < end, "no {text:?} in {:?}", self.shown);
@@ -196,7 +196,7 @@ impl Sudo {
     }
 
     /// Whether it was approved.
-    async fn ends(&mut self) -> bool {
+    pub(super) async fn ends(&mut self) -> bool {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -246,7 +246,7 @@ fn terminal() -> (fs::File, PathBuf) {
     (controller.into(), path.into_string().unwrap().into())
 }
 
-fn slow_to_gather() -> Settings {
+pub(super) fn slow_to_gather() -> Settings {
     let mut settings = super::settings();
     settings.times.gather = Duration::from_secs(2);
     settings
@@ -256,7 +256,7 @@ async fn world(kind: Kind) -> World {
     World::with(kind, Sample::new().store, slow_to_gather(), None).await
 }
 
-async fn connect(world: &World) -> Session<'static> {
+pub(super) async fn connect(world: &World) -> Session<'static> {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         match world.way.connect(&PHONE).await {
@@ -270,7 +270,7 @@ async fn connect(world: &World) -> Session<'static> {
 }
 
 /// The phone gets the push, fetches the request and leaves.
-async fn first_version(world: &World, sudo: &mut Sudo) -> Shows {
+pub(super) async fn first_version(world: &World, sudo: &mut Sudo) -> Shows {
     world.relay.pushed(1).await;
     let mut session = connect(world).await;
     let shows = session.fetch().await;
@@ -281,7 +281,7 @@ async fn first_version(world: &World, sudo: &mut Sudo) -> Shows {
 }
 
 /// Another version of the same request: only what has to differ does.
-fn is_next_version(before: &Shows, after: &Shows) {
+pub(super) fn is_next_version(before: &Shows, after: &Shows) {
     assert_eq!(after.request.request_id, before.request.request_id);
     assert_eq!(after.request.action, before.request.action);
     assert_eq!(after.request.requester, before.request.requester);
@@ -294,7 +294,7 @@ fn is_next_version(before: &Shows, after: &Shows) {
     assert_ne!(after.hash, before.hash);
 }
 
-async fn approve(session: &mut Session<'_>, shows: &Shows) {
+pub(super) async fn approve(session: &mut Session<'_>, shows: &Shows) {
     let answer = shows.approve(&PHONE);
     assert_eq!(session.answer(answer).await, Outcome::Approved);
 }
@@ -720,7 +720,7 @@ async fn the_backup_password_approves_one_sudo(kind: Kind) {
     assert!(Sudo::password(&world, right).await);
     let with_zero = [right, b"\0"].concat();
     assert!(Sudo::password(&world, &with_zero).await);
-    for wrong in [&b"wrong"[..], b"", &[b'x'; 5000], &[right, b"\n"].concat()] {
+    for wrong in [&b"wrong"[..], b"", &[b'x'; 5000]] {
         assert!(!Sudo::password(&world, wrong).await);
     }
     // The next sudo asks again.

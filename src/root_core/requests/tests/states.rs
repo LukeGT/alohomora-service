@@ -32,6 +32,7 @@ fn at(time: u64) -> BootTime {
 /// The state, and everything that it wanted done, with the time in seconds.
 struct Run {
     state: RequestsState<()>,
+    is_pairing: bool,
     now: u64,
     done: Vec<(u64, Effect<()>)>,
     /// Whenever a requester was told something new.
@@ -49,6 +50,7 @@ impl Run {
     fn with(settings: Settings) -> Self {
         Self {
             state: RequestsState::new(settings, BootTime::at(Duration::ZERO)),
+            is_pairing: false,
             now: 0,
             done: Vec::new(),
             told: Vec::new(),
@@ -70,7 +72,7 @@ impl Run {
     }
 
     fn step(&mut self, event: Event<()>) {
-        let effects = self.state.step(event, at(self.now));
+        let effects = self.state.step(event, self.is_pairing, at(self.now));
         for effect in effects {
             let wake = match effect {
                 Effect::Wake { wake, .. } => Some(wake),
@@ -503,6 +505,7 @@ fn one_lost_push_says_nothing_about_the_other_phone() {
             devices: [PHONE, TABLET].into(),
             prepared: (),
         },
+        false,
         at(0),
     );
     let mut steps = vec![(Event::Time, Status::Asking)];
@@ -515,7 +518,7 @@ fn one_lost_push_says_nothing_about_the_other_phone() {
         (result, status)
     }));
     for (event, expected) in steps {
-        state.step(event, at(1));
+        state.step(event, false, at(1));
         let told: Vec<_> = state.statuses(at(1)).map(|(_, (), told)| told).collect();
         assert_eq!(told, [expected]);
     }
@@ -527,7 +530,7 @@ fn the_relay_is_left_alone_until_midnight_once_the_day_is_used_up() {
     let midnight = 40 * MINUTE;
     run.ask();
     run.state
-        .step(Event::WakesUsedUp(WakeId(77), at(midnight)), at(0));
+        .step(Event::WakesUsedUp(WakeId(77), at(midnight)), false, at(0));
     run.until(30 * MINUTE);
     run.ask();
     run.until(midnight - 1);
@@ -967,4 +970,83 @@ fn a_requester_that_went_away_meanwhile_is_taken_off_the_phone() {
     run.step(Event::Connected(ConnectionId(1), PHONE));
     run.until(HOUR);
     assert_eq!(run.wakes(), []);
+}
+
+#[test]
+fn a_pairing_window_keeps_the_host_reachable_and_a_while_after() {
+    let mut run = Run::new();
+    run.is_pairing = true;
+    run.step(Event::WindowChanged);
+    run.until(5 * MINUTE);
+    assert_eq!(run.done, [(0, Effect::Listen)]);
+    // Who may connect has changed with it.
+    run.is_pairing = false;
+    run.step(Event::WindowChanged);
+    run.until(HOUR);
+    let end = 5 * MINUTE;
+    let expected = [(end, Effect::Listen), (end + 60, Effect::Disconnect)];
+    assert_eq!(run.done[1..], expected);
+
+    // A request that ends in the meantime changes nothing.
+    let mut run = Run::new();
+    run.is_pairing = true;
+    run.step(Event::WindowChanged);
+    let request = run.ask_of(ALICE, &[]).unwrap();
+    run.step(Event::Ended(request, Outcome::Cancelled, None));
+    run.until(5 * MINUTE);
+    assert!(!run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
+    // Nor does a stop leave it open. Whoever has the window closes it before that.
+    run.is_pairing = false;
+    run.step(Event::Stop);
+    assert!(run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
+}
+
+/// What was left by the core before does not close the window of this one.
+#[test]
+fn a_pairing_window_and_what_comes_back_do_not_disturb_each_other() {
+    let mut run = Run::restarted(100, 0);
+    run.step(Event::Withdrawn([PHONE].into()));
+    run.is_pairing = true;
+    run.step(Event::WindowChanged);
+    let request = run.take_back(50, &[(PHONE, Known::Notified), (TABLET, Known::Notified)]);
+    run.until(200);
+    run.step(Event::Ended(request, Outcome::Cancelled, None));
+    run.until(100 + 10 * MINUTE);
+    assert!(run.times_of(&Effect::Disconnect).is_empty());
+    // A new request to a phone that is there does not wait for the list to be complete.
+    let mut run = Run::restarted(100, 0);
+    run.step(Event::Connected(ConnectionId(1), PHONE));
+    run.done.clear();
+    run.ask();
+    assert!(run
+        .done
+        .iter()
+        .any(|(time, effect)| *time == 100 && matches!(effect, Effect::SendPending { .. })));
+    assert!(run
+        .times_of(&Effect::SendAllPendingSent(ConnectionId(1)))
+        .is_empty());
+}
+
+#[test]
+fn a_removed_device_is_thrown_out_and_forgotten() {
+    let mut run = Run::new();
+    let request = run.ask_of(ALICE, &[PHONE, TABLET]).unwrap();
+    let (phone, tablet) = (ConnectionId(1), ConnectionId(2));
+    run.step(Event::Connected(phone, PHONE));
+    run.step(Event::Connected(tablet, TABLET));
+    run.done.clear();
+    run.step(Event::Removed(PHONE));
+    assert_eq!(run.done, [(0, Effect::Close(phone)), (0, Effect::Listen)]);
+    assert_eq!(run.state.device_of(phone), None);
+    // What it had done with the request does not count, and it gets no push message.
+    run.done.clear();
+    run.until(30);
+    assert_eq!(run.done, []);
+    // The other one still has it.
+    run.step(Event::Ended(request, Outcome::Approved, Some(TABLET)));
+    let told = run.done.iter().find_map(|(_, done)| match done {
+        Effect::Ended { told, .. } => Some(told.clone()),
+        _ => None,
+    });
+    assert_eq!(told, Some(vec![(tablet, TABLET)]));
 }

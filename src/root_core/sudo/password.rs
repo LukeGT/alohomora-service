@@ -21,7 +21,7 @@ use crate::{
         keys::Passphrase,
         requests::clock::BootTime,
         store::{Device, Store},
-        Result,
+        Result, StoreError,
     },
     sudo_socket::End,
 };
@@ -87,47 +87,42 @@ impl<D: Disk + Send + Sync + 'static> Passwords<D> {
         let (tell, told) = oneshot::channel();
         // Not a task of the runtime, which would wait for it when the core stops.
         std::thread::spawn(move || {
-            let _ = tell.send(is_backup_password(&store, typed));
+            let _ = tell.send(open_with(&store, typed));
             // Not before, even if nobody waits for it any more.
             drop(turn);
         });
-        if told.await.unwrap_or(false) {
-            guesses().was_right(uid);
-            info!("The backup password approved a sudo of user {uid}");
-            End::Approved
-        } else {
-            End::Denied
+        match told.await.unwrap_or(Err(StoreError::Closed)) {
+            Ok(()) => {
+                guesses().was_right(uid);
+                info!("The backup password approved a sudo of user {uid}");
+                End::Approved
+            }
+            // Without a store there is no backup password, so it was meant for Linux.
+            Err(StoreError::Refused | StoreError::NotSetUp) => End::Denied,
+            // The guess still counts. One record that cannot be read must not lift the limit on
+            // guesses at another.
+            Err(error) => {
+                warn!("Cannot check the backup password: {error}");
+                End::Failed
+            }
         }
     }
 }
 
-fn is_backup_password<D: Disk>(store: &Store<D>, mut typed: Zeroizing<Vec<u8>>) -> bool {
-    let text = match String::from_utf8(std::mem::take(&mut *typed)) {
-        Ok(text) => Zeroizing::new(text),
-        Err(error) => {
-            drop(Zeroizing::new(error.into_bytes()));
-            return false;
-        }
-    };
-    let passphrase = Passphrase::new(text);
-    let devices = match store.devices() {
-        Ok(devices) => devices,
-        Err(error) => {
-            warn!("Cannot check the backup password: {error}");
-            return false;
-        }
-    };
-    let mut emergency = devices
-        .iter()
-        .filter(|(_, device)| matches!(device, Device::Emergency { .. }));
-    // The master key is dropped here, and so wiped.
-    emergency.any(|(id, _)| store.open_emergency(id, &passphrase).is_ok())
+/// Whether it is the backup password. **The master key is dropped here**, and so wiped.
+fn open_with<D: Disk>(store: &Store<D>, mut typed: Zeroizing<Vec<u8>>) -> Result<()> {
+    let text = String::from_utf8(std::mem::take(&mut *typed));
+    let text = text.map(Zeroizing::new).map_err(|error| {
+        drop(Zeroizing::new(error.into_bytes()));
+        StoreError::Refused
+    })?;
+    store.open_with_password(&Passphrase::new(text)).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::root_core::tests::support::{Sample, PASSPHRASE};
+    use crate::root_core::tests::support::{create, device_path, Sample, PASSPHRASE};
 
     const ALICE: u32 = 1000;
     const BOB: u32 = 1001;
@@ -148,6 +143,35 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(passwords.check(ALICE, typed(right)).await, End::Approved);
         }
+    }
+
+    /// As the user reads it from a note, and as at every other prompt (5.6).
+    #[tokio::test]
+    async fn it_counts_however_it_is_typed() {
+        let passwords = Passwords::new(Arc::new(Sample::new().store));
+        let text = format!(" {}\u{a0} ", PASSPHRASE.to_uppercase().replace(' ', "  "));
+        let end = passwords.check(ALICE, typed(text.as_bytes())).await;
+        assert_eq!(end, End::Approved);
+    }
+
+    /// Then nobody can say that it is wrong. That is no way to guess more often.
+    #[tokio::test]
+    async fn a_password_that_cannot_be_checked_is_not_called_wrong() {
+        let sample = Sample::new();
+        let path = device_path(&sample.emergency);
+        sample.disk.fail_reads(Some(&path), 0, usize::MAX);
+        let passwords = Passwords::new(Arc::new(sample.store));
+        for _ in 0..MOST_WRONG {
+            assert_eq!(passwords.check(ALICE, typed(b"wrong")).await, End::Failed);
+        }
+        assert_eq!(passwords.check(ALICE, typed(b"wrong")).await, End::TooMany);
+    }
+
+    #[tokio::test]
+    async fn without_a_store_it_was_meant_for_linux() {
+        let store = create(&Default::default()).unwrap();
+        let passwords = Passwords::new(Arc::new(store));
+        assert_eq!(passwords.check(ALICE, typed(b"wrong")).await, End::Denied);
     }
 
     #[tokio::test]

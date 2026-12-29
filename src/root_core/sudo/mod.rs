@@ -142,7 +142,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
             Some(ended) => ended,
             None => return Ok(()),
         },
-        Err(NotAsked::Stopping) => Ended::Interrupted,
+        Err(NotAsked::Stopping(_)) => Ended::Interrupted,
         Err(error) => {
             info!("Nobody was asked for sudo: {error}");
             // Its notification may still be on a phone.
@@ -157,7 +157,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
                 NotAsked::Message(_)
                 | NotAsked::Store(_)
                 | NotAsked::Process(_)
-                | NotAsked::Stopping => End::Failed,
+                | NotAsked::Stopping(_) => End::Failed,
             };
             return say(&mut writer, &ToHelper::Ended(end)).await;
         }
@@ -231,6 +231,7 @@ fn question(helper: &RequesterProcess, descriptors: Vec<OwnedFd>) -> io::Result<
         process,
         is_unchanged: Box::new(move || report::is_still(&channel, &seen)),
         seen: Some(seen),
+        except: None,
     })
 }
 

@@ -22,6 +22,7 @@ pub mod boundary;
 pub mod caller_command;
 pub mod cli;
 pub mod config;
+pub mod control;
 pub mod dbus_server;
 pub mod error;
 pub mod http_server;
@@ -40,6 +41,8 @@ pub mod sudo_helper;
 pub mod sudo_socket;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod tool;
+mod wording;
 
 // Constants from the spec
 const WELL_KNOWN_NAME: &'static str = "org.freedesktop.secrets";

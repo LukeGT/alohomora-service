@@ -14,9 +14,12 @@ ExecStart=/usr/local/lib/alohomora/alohomora-core
 Restart=on-failure
 RestartSec=3
 WatchdogSec=60
-Environment=ALOHOMORA_RELAY=relay.invalid
+Environment=ALOHOMORA_RELAY=relay.invalid ALOHOMORA_LINK_HOST=link.invalid
 StateDirectory=alohomora
 StateDirectoryMode=0700
+# For the socket of the `alohomora` command. Only root can reach it.
+RuntimeDirectory=alohomora
+RuntimeDirectoryMode=0700
 LoadCredentialEncrypted=local_key:/var/lib/alohomora/current/local_key.cred
 UMask=0077
 

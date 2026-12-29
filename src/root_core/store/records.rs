@@ -87,12 +87,14 @@ pub enum SecurityLevel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Attestation {
-    /// The host's verifier accepted both chains.
-    Verified { level: SecurityLevel },
+    /// Both chains are good. `patch_level` is the year and month of the system's security patches,
+    /// such as 202611.
+    Verified {
+        level: SecurityLevel,
+        patch_level: u32,
+    },
     /// It did not, and why. The list of devices keeps showing this.
     Failed { warnings: Vec<String> },
-    /// There was no verifier: "reported by the phone".
-    Reported { level: SecurityLevel },
 }
 
 /// A phone, as pairing found it. The relay token gives access, so this has no `Debug`.
@@ -117,6 +119,10 @@ pub enum Device {
     Emergency {
         name: String,
         record: EmergencyRecord,
+        /// Those whose place it took, and all that may have been one of them. As long as
+        /// this record can be read, none of these counts as a backup password any more, wherever its
+        /// file comes from.
+        outdates: BTreeSet<DeviceId>,
     },
 }
 
@@ -142,6 +148,8 @@ enum StoredDevice {
         name: String,
         #[serde(with = "base64_bytes")]
         record: Vec<u8>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        outdates: BTreeSet<DeviceId>,
     },
 }
 
@@ -221,9 +229,14 @@ impl Device {
                 attestation: phone.attestation.clone(),
                 sealed_master: sealed_master.as_bytes().to_vec(),
             },
-            Self::Emergency { name, record } => StoredDevice::Emergency {
+            Self::Emergency {
+                name,
+                record,
+                outdates,
+            } => StoredDevice::Emergency {
                 name: name.clone(),
                 record: record.to_bytes(),
+                outdates: outdates.clone(),
             },
         })
     }
@@ -263,8 +276,13 @@ impl Device {
                     },
                 })
             }
-            StoredDevice::Emergency { name, record } => Ok(Self::Emergency {
+            StoredDevice::Emergency {
                 name,
+                record,
+                outdates,
+            } => Ok(Self::Emergency {
+                name,
+                outdates,
                 record: EmergencyRecord::from_bytes(&record, least).ok_or_else(damaged)?,
             }),
         }

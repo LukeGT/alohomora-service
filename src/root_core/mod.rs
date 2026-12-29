@@ -14,10 +14,14 @@
 //! | [`network_link`] | The core's end of the connection to the network process (5.7) |
 //! | [`requests`] | Requests, answers, limits, and when to wake a phone (6, 9.3) |
 //! | [`sudo`] | Asking for sudo (6.14) |
+//! | [`pairing`] | Pairing phones (7) |
+//! | [`tasks`] | What a command starts and does not wait for, and where it stands (7.5) |
+//! | [`commands`] | The commands that root runs, over a local socket (7.5) |
 //! | [`process`] | Keeps the process's memory out of swap and core dumps |
 //! | [`disk`] | The store's directory, and atomic changes in it (8) |
 //! | [`store`] | One file per secret, collection and device, and rotation (5.5, 8) |
 
+pub mod commands;
 mod crypto;
 pub mod disk;
 mod error;
@@ -25,10 +29,12 @@ pub mod ids;
 pub mod keys;
 mod locked;
 pub mod network_link;
+pub mod pairing;
 pub mod process;
 pub mod requests;
 pub mod store;
 pub mod sudo;
+pub mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use alohomora_protocol::{
-    host_message::Body, load, Answer, HostMessage, Outcome, PhoneHello, Settled, Shown,
+    host_message::Body, load, Answer, HostMessage, Outcome, Pending, PhoneHello, Settled, Shown,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rcgen::{CertificateParams, KeyPair};
@@ -152,7 +152,51 @@ impl Way {
         phone: &'a TestPhone,
         key: &[u8],
     ) -> Result<Session<'a>, NoWay> {
-        let stream = self.tunnel(&phone.phone.relay_token).await?;
+        self.connect_by(phone, &phone.phone.relay_token, key).await
+    }
+
+    /// With the token that the host gave it at pairing.
+    pub async fn connect_with<'a>(
+        &self,
+        phone: &'a TestPhone,
+        token: &[u8],
+    ) -> Result<Session<'a>, NoWay> {
+        self.connect_by(phone, token, &phone.transport_pkcs8).await
+    }
+
+    async fn connect_by<'a>(
+        &self,
+        phone: &'a TestPhone,
+        token: &[u8],
+        key: &[u8],
+    ) -> Result<Session<'a>, NoWay> {
+        let socket = self.open(token, key).await?;
+        let mut session = Session {
+            phone,
+            socket,
+            host: self.host.clone(),
+        };
+        let firebase_id = phone.firebase_id.as_str().to_owned();
+        session.say(PhoneHello { firebase_id }).await;
+        Ok(session)
+    }
+
+    /// A phone that is not paired yet. It says nothing by itself.
+    pub async fn connect_to_pair<'a>(
+        &self,
+        phone: &'a TestPhone,
+        pair_token: &[u8],
+    ) -> Result<Session<'a>, NoWay> {
+        Ok(Session {
+            phone,
+            socket: self.open(pair_token, &phone.transport_pkcs8).await?,
+            host: self.host.clone(),
+        })
+    }
+
+    /// Through the relay to the host itself.
+    async fn open(&self, token: &[u8], key: &[u8]) -> Result<Socket, NoWay> {
+        let stream = self.tunnel(token).await?;
         let connector = TlsConnector::from(Arc::new(client(self.pin(), key)));
         let name = ServerName::try_from("relayed.invalid").unwrap();
         let stream = connector.connect(name, stream).await.map_err(NoWay::Tls)?;
@@ -167,14 +211,7 @@ impl Way {
             .await
             .map_err(|error| NoWay::Host(error.to_string()))?;
         assert!(!response.headers().contains_key("sec-websocket-extensions"));
-        let mut session = Session {
-            phone,
-            socket: Socket::new(socket),
-            host: self.host.clone(),
-        };
-        let firebase_id = phone.firebase_id.as_str().to_owned();
-        session.say(PhoneHello { firebase_id }).await;
-        Ok(session)
+        Ok(Socket::new(socket))
     }
 }
 
@@ -193,13 +230,18 @@ impl Session<'_> {
         message.body
     }
 
+    /// What the phone shows of it, if it holds.
+    pub fn check(&self, pending: Pending) -> Shows {
+        check(self.phone, &self.host, pending).unwrap()
+    }
+
     /// Everything that waits for this phone.
     pub async fn list(&mut self) -> Vec<Shows> {
         let mut list = Vec::new();
         loop {
             match self.next().await.expect("the connection ended") {
                 Body::Pending(pending) => {
-                    list.push(check(self.phone, &self.host, pending).unwrap());
+                    list.push(self.check(pending));
                 }
                 Body::AllPendingSent(_) => return list,
                 other => panic!("{other:?}"),

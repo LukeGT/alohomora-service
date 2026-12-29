@@ -20,6 +20,8 @@ use super::{
 
 /// The first byte of what the phone opens and returns: the master key's layer, or a challenge (4.2).
 pub const RELEASE: u8 = 0x01;
+/// Only in an answer, before the master key and a new backup password (6.4).
+pub const NEW_PASSWORD: u8 = 0x03;
 pub const DECISION: u8 = 0x02;
 
 const NONCE_LEN: usize = 32;

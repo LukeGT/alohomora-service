@@ -1,6 +1,6 @@
 //! Tests of the keys and the store together. All keys are for tests only.
 
-mod crash;
+pub(crate) mod crash;
 mod disk;
 mod faults;
 mod never_sent;

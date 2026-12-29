@@ -2,7 +2,7 @@
 //!
 //! The local key L binds the store to this machine. The master key M encrypts the secrets, and is
 //! stored only inside two layers, once per device: the inner one under L, the outer one under the
-//! phone's hardware key ([`SealedMaster`]) or the emergency passphrase ([`EmergencyRecord`]).
+//! phone's hardware key ([`SealedMaster`]) or the backup password ([`EmergencyRecord`]).
 //!
 //! **What is inside the outer layer, [`InnerBlob`], must never be stored**: with L, it is M.
 
@@ -21,7 +21,7 @@ use super::{
 pub use emergency::{Argon2Cost, EmergencyRecord, Passphrase};
 pub use host_key::HostKey;
 pub use phone_keys::{
-    Challenge, FingerprintKey, Nonce, SealedMaster, TransportKey, DECISION, RELEASE,
+    Challenge, FingerprintKey, Nonce, SealedMaster, TransportKey, DECISION, NEW_PASSWORD, RELEASE,
 };
 
 /// L. Protects everything that has to be readable while secrets are locked.

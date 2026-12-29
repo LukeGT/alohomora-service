@@ -45,6 +45,12 @@ pub mod label {
     pub const REQUEST_ID_KEY: &str = "alohomora request id key";
     pub const APPROVAL: &str = "alohomora approval";
     pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
+    pub const PAIR_PROOF_KEY: &str = "alohomora pairing proof key";
+    pub const PAIR_ATTESTATION: &str = "alohomora pairing attestation";
+    pub const PAIR_RELAY_TOKEN: &str = "alohomora pairing relay token";
+    pub const PAIR_COMMIT: &str = "alohomora pair commit";
+    pub const PAIR_PROOF: &str = "alohomora pair proof";
+    pub const PAIR_CODE: &str = "alohomora pair code";
 }
 
 /// A key made for one purpose, in locked memory and wiped when dropped.
@@ -85,16 +91,29 @@ impl DerivedKey {
             .expose(|key| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
     }
 
+    /// For a derived value that is no key, such as a token.
+    pub fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        self.0.expose(read)
+    }
+
     /// HMAC-SHA256 of the parts, one after the other. All but one need a fixed length, or two different
     /// lists could give the same.
     pub fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        self.hmac(parts).finalize().into_bytes().into()
+    }
+
+    /// Whether `mac` is that of the parts. In constant time.
+    pub fn is_mac(&self, parts: &[&[u8]], mac: &[u8]) -> bool {
+        self.hmac(parts).verify_slice(mac).is_ok()
+    }
+
+    fn hmac(&self, parts: &[&[u8]]) -> Hmac<Sha256> {
         let state = self.0.expose(|key| {
             <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length")
         });
-        let state = parts
+        parts
             .iter()
-            .fold(state, |state, part| state.chain_update(part));
-        state.finalize().into_bytes().into()
+            .fold(state, |state, part| state.chain_update(part))
     }
 
     /// `AEAD(key, plaintext, aad)`, where `aad` is the parts one after the other.

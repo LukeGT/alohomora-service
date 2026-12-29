@@ -202,11 +202,10 @@ fn a_damaged_device_costs_only_that_device() {
         ));
         assert_eq!(disk.contents(&path), contents);
 
-        // Pairing it again, with the same key or a new one, and removing it, all work. But it does
-        // not count as a device that is left.
+        // Pairing it again, with the same key or a new one, and removing it, all work.
         assert!(matches!(
             store.revoke_device(&sample.emergency),
-            Err(StoreError::LastDevice)
+            Err(StoreError::OnlyReplaceable)
         ));
         store.add_device(&master, PHONE.new_device(), None).unwrap();
         assert!(PHONE.unlock(&store).is_ok());

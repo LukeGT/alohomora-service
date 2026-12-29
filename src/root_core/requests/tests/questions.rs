@@ -32,6 +32,7 @@ fn question(action: Action) -> Question {
         process: process(pid),
         is_unchanged: Box::new(|| true),
         seen: None,
+        except: None,
     }
 }
 

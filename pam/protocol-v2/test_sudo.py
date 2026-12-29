@@ -5,7 +5,7 @@ ONLY FOR A THROWAWAY VIRTUAL MACHINE named `alohomora-throwaway`: it rewrites PA
 leaves everything there.
 
 Usage, as root: test_sudo.py BIN_DIR REPOSITORY [NAME...]
-  BIN_DIR     holds alohomora-core, alohomora-sudo, and the library's test program as `phone`, which
+  BIN_DIR     holds alohomora, alohomora-core, alohomora-sudo, and the library's test program as `phone`, which
               takes the place of the network process (src/network/relay/tests/virtual_machine.rs)
   REPOSITORY  this repository's directory, for the files that it installs
   NAME        only the tests whose names contain one of these
@@ -50,7 +50,7 @@ def install():
     pathlib.Path("/etc/systemd/system/alohomora-network.service").unlink(missing_ok=True)
     shutil.rmtree("/etc/systemd/system/alohomora-core.service.d", ignore_errors=True)
     LIB.mkdir(parents=True, exist_ok=True)
-    for name in ("alohomora-core", "alohomora-sudo"):
+    for name in ("alohomora", "alohomora-core", "alohomora-sudo"):
         shutil.copy(BIN / name, LIB / name)
     for unit in ("alohomora-core.service", *SOCKETS):
         shutil.copy(UNITS / unit, "/etc/systemd/system")
@@ -570,6 +570,8 @@ def either_password():
         # The right one still works.
         sudo.types(BACKUP + "\n")
         equal(sudo.ends(), 0)
+    # However it is typed, as everywhere else.
+    equal(types_password(f" {BACKUP.upper().replace(' ', '  ')} ").ends(), 0)
     # It is for one sudo.
     sudo = types_password(BACKUP, "sudo true; sudo id -u")
     sudo.shows("Press Enter for password: ")
@@ -606,6 +608,36 @@ def too_many_guesses():
     sudo.shows("assword")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
+
+
+def alohomora(*words, typed="", status=0):
+    """The command, as root and without a terminal."""
+    end = subprocess.run([LIB / "alohomora", *words], input=typed, text=True, capture_output=True)
+    assert end.returncode == status, f"{words}: {end}"
+    return end.stdout + end.stderr
+
+
+def the_command_beside_sudo():
+    """A request for a new backup password ends with the core, and sudo's goes on, under the same id."""
+    the_phone("away")
+    alohomora("status", status=3)
+    sudo = Sudo("sudo id -u")
+    sudo.shows("sent to your phone")
+    before = alohomora("approve")
+    for how in ("restarted", "killed"):
+        alohomora("backup-password")
+        assert "new backup password on your phone" in alohomora("status", status=2)
+        core(how)
+        sudo.shows("restarting")
+        sudo.shows("sent to your phone")
+        assert "Nothing is in progress" in alohomora("status", status=3)
+        equal(alohomora("approve"), before)
+    request = before.splitlines()[1].split()[0]
+    assert "not the backup password" in alohomora("approve", request, typed="wrong", status=1)
+    equal(alohomora("approve", request, typed=BACKUP.upper()), "Approved.\n")
+    equal(sudo.ends(), 0)
+    assert sudo.shown.split()[-1] == "0", sudo.shown
+    nothing_is_left()
 
 
 def ends_with_sudo():
@@ -736,7 +768,7 @@ def stopped_for_good():
 TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
     either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
-    the_command_as_typed,
+    the_command_as_typed, the_command_beside_sudo,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
     ends_with_sudo, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
 ]

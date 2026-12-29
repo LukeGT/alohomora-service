@@ -36,6 +36,7 @@ use crate::{
         },
     },
     sudo_socket::{send, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
+    wording,
 };
 
 /// How often it looks for Ctrl+C, and for a core that is not there.
@@ -136,9 +137,13 @@ pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
     }
     match ask_about(socket, typed, &sudo) {
         Some(End::Approved) => !sudo.is_over(),
-        Some(End::TooMany) => {
-            let text = "\nAlohomora: too many wrong passwords. Use your Linux password.\n";
-            User::of(&sudo, terminal).says(text);
+        Some(end @ (End::TooMany | End::Failed)) => {
+            let why = match end {
+                End::TooMany => "too many wrong passwords",
+                _ => wording::PASSWORD_NOT_CHECKED,
+            };
+            let text = format!("\nAlohomora: {why}. Use your Linux password.\n");
+            User::of(&sudo, terminal).says(&text);
             false
         }
         // sudo says that it was wrong. That Alohomora is not there was said before.
@@ -435,13 +440,7 @@ enum Shown {
 impl Shown {
     fn text(self) -> &'static str {
         match self {
-            Self::Is(Status::Asking) => "asking your phone",
-            Self::Is(Status::Sent) => "sent to your phone",
-            Self::Is(Status::Reached) => "reached your phone",
-            Self::Is(Status::NotificationsOff) => "on your phone, but notifications are off",
-            Self::Is(Status::NotReached) => "phone not reached yet, open the app",
-            Self::Is(Status::PushLimit) => "push limit reached, open the app",
-            Self::Is(Status::OutdatedKey) => "this phone has to be paired again",
+            Self::Is(status) => wording::status(status),
             Self::Restarting => "restarting",
         }
     }
@@ -481,14 +480,14 @@ impl Stop {
             Self::NotAnswering => "not answering",
             Self::NotBack => "stopped while you waited",
             Self::NotUnderstood => "upgraded while you waited",
-            Self::Ended(End::Denied) => "denied",
-            Self::Ended(End::Expired) => "expired",
-            Self::Ended(End::Cancelled) => "cancelled",
-            Self::Ended(End::Changed) => "refused, something changed after you were asked",
-            Self::Ended(End::TooMany) => "too many requests",
+            Self::Ended(End::Denied) => wording::DENIED,
+            Self::Ended(End::Expired) => wording::EXPIRED,
+            Self::Ended(End::Cancelled) => wording::CANCELLED,
+            Self::Ended(End::Changed) => wording::CHANGED,
+            Self::Ended(End::TooMany) => wording::TOO_MANY,
             Self::Ended(End::NoPhone) => "no phone is paired",
-            Self::Ended(End::Blocked) => "blocked for a few minutes after a denial",
-            Self::Ended(End::Failed) => "could not ask your phone",
+            Self::Ended(End::Blocked) => wording::BLOCKED,
+            Self::Ended(End::Failed) => wording::NOT_ASKED,
         })
     }
 }
