@@ -398,7 +398,7 @@ fn a_phone_that_had_a_request_hears_quietly_that_it_is_over() {
     run.until(HOUR);
     // One for both.
     let high = (1, Urgency::High);
-    assert_eq!(run.wakes(), [high, high, (30, Urgency::Normal)]);
+    assert_eq!(run.wakes(), [high, high, (50, Urgency::Normal)]);
     assert_eq!(run.times_of(&Effect::Disconnect), [70]);
 }
 
@@ -412,7 +412,7 @@ fn a_request_that_a_quiet_push_finds_still_gets_its_own() {
         let old = run.ask();
         run.until(1);
         run.fetch(1, old, Shown::Notified);
-        run.until(30);
+        run.until(10);
         run.end(old, Outcome::Cancelled);
         run.until(49);
         let new = run.ask();
@@ -427,19 +427,19 @@ fn a_request_that_a_quiet_push_finds_still_gets_its_own() {
 }
 
 #[test]
-fn farewells_to_a_phone_are_twenty_seconds_apart() {
+fn farewells_to_a_phone_are_forty_seconds_apart() {
     let mut run = Run::new();
     let requests = [(); 5].map(|()| run.ask());
     run.until(1);
     for request in requests {
         run.fetch(1, request, Shown::Notified);
     }
-    for (time, request) in [10, 29, 31, 40, 52].into_iter().zip(requests) {
+    for (time, request) in [10, 49, 51, 60, 92].into_iter().zip(requests) {
         run.until(time);
         run.end(request, Outcome::Cancelled);
     }
     run.until(HOUR);
-    let quiet = [30, 51, 72].map(|time| (time, Urgency::Normal));
+    let quiet = [50, 91, 132].map(|time| (time, Urgency::Normal));
     assert_eq!(run.wakes()[5..], quiet);
 
     // A phone that has come by itself knows.
@@ -698,6 +698,26 @@ fn the_fifth_refused_answer_closes_the_connection() {
     assert_eq!(run.times_of(&Effect::Close(connection)), [0]);
     assert_eq!(run.statuses(), [(0, Status::OutdatedKey)]);
     assert_eq!(run.outcomes(), []);
+}
+
+#[test]
+fn a_user_who_asks_and_cancels_stays_below_the_relays_limit_for_an_hour() {
+    let mut run = Run::new();
+    for minute in (0..HOUR).step_by(60) {
+        run.until(minute);
+        let requests = [(); 5].map(|()| run.ask());
+        run.until(minute + 1);
+        for request in requests {
+            run.fetch(1, request, Shown::Notified);
+        }
+        // As soon as the phone has heard of the one before, if that took twenty seconds.
+        for (second, request) in [2, 23, 44, 50, 50].into_iter().zip(requests) {
+            run.until(minute + second);
+            run.end(request, Outcome::Cancelled);
+        }
+    }
+    assert_eq!(run.urgent_wakes().len(), 300);
+    assert!(run.wakes().len() < 400, "{}", run.wakes().len());
 }
 
 /// Ten requests may have waited for the relay, which are more than a user may ask in a minute.
