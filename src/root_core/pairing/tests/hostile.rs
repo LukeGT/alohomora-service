@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
     answer, approval_request::Action, host_message::Body, Answer, Deny, PairCommit, PairDevice,
-    PairReveal, PairTrial,
+    PairReveal, PairTrial, SetBackupPassword,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -28,7 +28,7 @@ use crate::{
         keys::MasterKey,
         requests::{
             tests::{hostile::Hostile, phone::check, questions::sudo},
-            Settlement,
+            Question, Settlement,
         },
         store::{Device, OnTrial, Store},
         tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step},
@@ -653,6 +653,12 @@ async fn the_passphrase_does_not_approve_a_pairing_like_another_request() {
     assert!(matches!(approve("2").await, Settlement::Settled(_)));
     assert!(!running.result.is_finished());
     assert_eq!(host.phones(), 1);
+    // Nor does it ask for its own successor.
+    let action = Action::SetBackupPassword(SetBackupPassword {});
+    let question = Question::by_root(sudo().requester, action, None).unwrap();
+    let _ticket = requests.ask(question).await.unwrap();
+    assert_eq!(requests.list().await, []);
+    assert_eq!(approve("3").await, Settlement::NotWaiting);
 }
 
 /// It came before the window was taken, and speaks afterwards.
