@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     fs::{self, DirBuilder},
     io::{BufRead, BufReader, Write},
+    os::fd::AsFd,
     os::unix::{
         fs::DirBuilderExt,
         net::{UnixDatagram, UnixListener, UnixStream},
@@ -21,9 +22,10 @@ use pass_secret_service::{
         disk::PrivateDirectory,
         keys::{FingerprintKey, LocalKey, LocalKeySealer, Passphrase, TransportKey},
         store::{Attestation, NewDevice, Phone, Store},
+        sudo::report::Report,
         Result,
     },
-    sudo_socket::{FromHelper, ToHelper, Token},
+    sudo_socket::{send, FromHelper, ToHelper, Token},
 };
 use rustix::process::{geteuid, getrlimit, kill_process, Pid, Resource, Signal};
 use zeroize::Zeroizing;
@@ -258,9 +260,11 @@ fn next(helper: &mut BufReader<UnixStream>) -> Option<ToHelper> {
 }
 
 fn ask_as_helper(socket: &Path, question: &FromHelper) -> (BufReader<UnixStream>, Token) {
-    let mut stream = UnixStream::connect(socket).unwrap();
-    let line = serde_json::to_string(question).unwrap() + "\n";
-    stream.write_all(line.as_bytes()).unwrap();
+    let stream = UnixStream::connect(socket).unwrap();
+    let report = Report::of(std::os::unix::process::parent_id());
+    let report = report.unwrap().to_file().unwrap();
+    let (_, checks) = UnixStream::pair().unwrap();
+    send(&stream, question, &[report.as_fd(), checks.as_fd()]).unwrap();
     let limit = Some(Duration::from_secs(20));
     stream.set_read_timeout(limit).unwrap();
     let mut helper = BufReader::new(stream);
@@ -333,15 +337,10 @@ fn repository() -> &'static Path {
 
 #[test]
 fn both_units_are_sandboxed() {
-    // Of 100, which is no protection at all. The core's two capabilities cost it a little.
-    let units = [
-        ("alohomora-core.service", 17),
-        ("alohomora-network.service", 15),
-    ];
-    for (unit, most) in units {
+    for unit in ["alohomora-core.service", "alohomora-network.service"] {
         let output = Command::new("systemd-analyze")
-            .args(["security", "--offline=yes", "--no-pager"])
-            .arg(format!("--threshold={most}"))
+            // 1.5 of 10, where 10 is no protection at all.
+            .args(["security", "--offline=yes", "--no-pager", "--threshold=15"])
             .arg(repository().join("systemd/protocol-v2").join(unit))
             .output()
             .unwrap();
@@ -380,7 +379,7 @@ fn the_units_keep_what_the_design_needs() {
                 "LimitMEMLOCK=infinity",
                 "LimitCORE=0",
                 "StateDirectoryMode=0700",
-                "CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+                "CapabilityBoundingSet=",
                 "NoNewPrivileges=yes",
                 "PrivateNetwork=yes",
                 "RestrictAddressFamilies=AF_UNIX",

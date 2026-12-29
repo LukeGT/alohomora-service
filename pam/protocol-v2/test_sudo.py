@@ -456,6 +456,39 @@ def scripts_may_not_change():
     script.unlink()
 
 
+def the_command_as_typed():
+    """sudo has found its command before the helper runs. So the user can stop the helper, and make the
+    name mean something harmless before it looks."""
+    run(*AS_USER, "sh", "-c", f"cd {HOME} && mkdir -p evil && ln -sfn evil l && "
+        "printf '#!/bin/sh\\necho hostile\\n' > evil/id && chmod 755 evil/id && cp evil/id evil/bash")
+    attack = f"""
+        ln -sfn evil {HOME}/l; {{}} & sudo=$!
+        until read -r helper _ < /proc/$sudo/task/$sudo/children; [ -n "$helper" ]; do :; done 2> /dev/null
+        kill -STOP $helper
+        ln -sfn /usr/bin {HOME}/l; kill -CONT $helper; wait $sudo"""
+    cases = [("id", "sudo {0}/l/id"), ("bash", "SHELL={0}/l/bash sudo -n -s")]
+    for name, command in cases:
+        won = 0
+        for _ in range(10):
+            the_phone("hold")
+            sudo = Sudo(attack.format(command.format(HOME)), terminal=False)
+            request = sudo.request()
+            typed = f"{HOME}/l/{name}"
+            equal((request["command"], request["changeable"][0]), (typed, typed))
+            won += request["command_target"].startswith("/usr/")
+            # It is still the user's to approve, and then runs.
+            the_phone("approve")
+            sudo.ends()
+            assert "hostile" in sudo.shown or "refused" in sudo.shown, sudo.shown
+        print(f"    {command}: another program than the one that ran was found {won} times of 10")
+        assert won, "the attack itself does not work any more"
+    # A name that is certain is shown as what it is.
+    the_phone("approve")
+    sudo = Sudo("sudo id -u")
+    equal(sudo.ends(), 0)
+    equal((sudo.request()["command"], sudo.request()["changeable"]), ("/usr/bin/id", []))
+
+
 def types_password(password, command="sudo id -u"):
     """Past the phone, and then this. The next prompt or the end follows."""
     sudo = Sudo(command)
@@ -652,6 +685,7 @@ def stopped_for_good():
 TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
     either_password, too_many_guesses, data_may_change, many_files, scripts_may_not_change,
+    the_command_as_typed,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
     ends_with_sudo, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
 ]

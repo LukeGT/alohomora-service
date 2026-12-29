@@ -4,7 +4,10 @@
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::process::CommandExt,
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -35,6 +38,8 @@ use crate::{
         tests::support::{Sample, PASSPHRASE, PHONE},
     },
     sudo_helper::{check_password, run, Patience},
+    sudo_socket::{End, ToHelper},
+    test_support::TempDir,
 };
 
 with_each_relay!(
@@ -43,6 +48,8 @@ with_each_relay!(
     it_survives_two_restarts,
     one_that_was_never_fetched_still_gets_its_only_push,
     a_core_that_ends_between_approval_and_result,
+    a_helper_that_is_stopped_cannot_say_that_nothing_changed,
+    a_claim_expires_while_there_is_no_core,
     a_core_that_does_not_come_back,
     sudo_is_interrupted_while_there_is_no_core,
     sudo_is_killed_while_there_is_no_core,
@@ -108,8 +115,18 @@ impl Sudo {
     }
 
     fn with_helper(world: &World, back: Duration, test: &str, input: Stdio) -> Self {
+        Self::with(&world.directory.0, back, test, input)
+    }
+
+    fn in_directory(directory: &std::path::Path) -> Self {
+        let back = Duration::from_secs(1);
+        Self::with(directory, back, "act_as_the_helper", Stdio::null())
+    }
+
+    /// `directory` has the socket.
+    fn with(directory: &std::path::Path, back: Duration, test: &str, input: Stdio) -> Self {
         let (controller, path) = terminal();
-        let script = world.directory.0.join(uuid::Uuid::new_v4().to_string());
+        let script = directory.join(uuid::Uuid::new_v4().to_string());
         let helper = std::env::current_exe().unwrap();
         // No `exec`: the shell has to stay the parent.
         let text = format!(
@@ -121,7 +138,7 @@ impl Sudo {
         command
             .arg0("sudo")
             .arg(&script)
-            .env(SOCKET, world.directory.0.join("sudo"))
+            .env(SOCKET, directory.join("sudo"))
             .env(BACK, back.as_millis().to_string())
             .env("PAM_TTY", path)
             .stdin(input)
@@ -133,6 +150,7 @@ impl Sudo {
                 let mut signals = std::mem::zeroed();
                 libc::sigemptyset(&mut signals);
                 libc::sigaddset(&mut signals, libc::SIGINT);
+                libc::sigaddset(&mut signals, libc::SIGQUIT);
                 libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
                 Ok(())
             });
@@ -382,8 +400,7 @@ async fn one_that_was_never_fetched_still_gets_its_only_push(kind: Kind) {
     assert!(sudo.ends().await);
 }
 
-/// The phone gives its approval, and the core ends before it has told anybody. What it had already said
-/// to the helper counts, even if the helper hears it later.
+/// The phone gives its approval, and the core ends before it has told anybody.
 async fn a_core_that_ends_between_approval_and_result(kind: Kind) {
     let mut world = world(kind).await;
     let ticket = world.ask(lasting_sudo()).await;
@@ -403,18 +420,81 @@ async fn a_core_that_ends_between_approval_and_result(kind: Kind) {
     approve(&mut session, &after).await;
     assert!(matches!(ticket.unwrap().ended().await, Ended::Approved(_)));
     session.leave().await;
+}
 
+/// Whoever stopped it can also change files. The approval then does not count.
+async fn a_helper_that_is_stopped_cannot_say_that_nothing_changed(kind: Kind) {
+    let world = world(kind).await;
     let mut sudo = Sudo::start(&world);
-    sudo.shows("asking your phone").await;
+    let shows = first_version(&world, &mut sudo).await;
+    kill_process(sudo.helper(), Signal::STOP).unwrap();
     let mut session = connect(&world).await;
-    let shows = session.fetch().await;
-    sudo.shows("reached your phone").await;
-    let helper = sudo.helper();
-    kill_process(helper, Signal::STOP).unwrap();
-    approve(&mut session, &shows).await;
+    session.fetch().await;
+    let answer = shows.approve(&PHONE);
+    assert_eq!(session.answer(answer).await, Outcome::Refused);
+    kill_process(sudo.helper(), Signal::CONT).unwrap();
+    assert!(!sudo.ends().await);
+}
+
+async fn a_claim_expires_while_there_is_no_core(kind: Kind) {
+    let mut settings = slow_to_gather();
+    settings.lifetime = Duration::from_secs(1);
+    let mut world = World::with(kind, Sample::new().store, settings, None).await;
+    let ticket = world.ask(lasting_sudo()).await;
+    let claim = ticket.claim().unwrap().borrow().clone();
     world.kill_core().await;
-    kill_process(helper, Signal::CONT).unwrap();
+    sleep(Duration::from_millis(1100)).await;
+    world.start_core();
+    let again = world.requests.ask_again(lasting_sudo(), claim).await;
+    assert!(matches!(again, Err(NotAsked::Expired)));
+}
+
+/// In the place of the core: does this with every helper that connects.
+fn stand_in_core(directory: &std::path::Path, answer: impl Fn(&mut UnixStream) + Send + 'static) {
+    let listener = UnixListener::bind(directory.join("sudo")).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _question = crate::sudo_socket::receive(&stream).unwrap();
+            answer(&mut stream);
+        }
+    });
+}
+
+fn say_approved(stream: &mut UnixStream) {
+    let approved = serde_json::to_string(&ToHelper::Ended(End::Approved)).unwrap() + "\n";
+    stream.write_all(approved.as_bytes()).unwrap();
+}
+
+/// What the core has said counts, even if it ends right after that.
+#[tokio::test]
+async fn an_approval_outlives_the_core_that_gave_it() {
+    let directory = TempDir::new();
+    stand_in_core(directory.path(), say_approved);
+    let mut sudo = Sudo::in_directory(directory.path());
     assert!(sudo.ends().await);
+}
+
+/// Most of the time the helper hears of the approval first.
+#[tokio::test]
+async fn an_approval_that_comes_together_with_an_interruption_does_not_count() {
+    for signal in [Signal::INT, Signal::QUIT] {
+        for _ in 0..15 {
+            let directory = TempDir::new();
+            let (tell, sudo) = std::sync::mpsc::channel::<Pid>();
+            let sudo = std::sync::Mutex::new(sudo);
+            stand_in_core(directory.path(), move |stream| {
+                let pid = sudo.lock().unwrap().recv().unwrap();
+                // Until it waits.
+                std::thread::sleep(Duration::from_millis(30));
+                kill_process(pid, signal).unwrap();
+                say_approved(stream);
+            });
+            let mut sudo = Sudo::in_directory(directory.path());
+            tell.send(Pid::from_child(&sudo.child)).unwrap();
+            assert!(!sudo.ends().await, "{signal:?}");
+        }
+    }
 }
 
 /// The phone is told that it is over, and by nothing that alerts.

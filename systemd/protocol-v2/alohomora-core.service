@@ -25,11 +25,11 @@ LimitMEMLOCK=infinity
 LimitCORE=0
 OOMScoreAdjust=-500
 
-# To look at a sudo process and at the files of its command line, as that process sees them: the first
-# opens its entries in /proc, and the second files that only their owner may read. Neither lets the core
-# change anything. The system calls that control other processes stay blocked below.
-# Connecting to a user's session bus will need more. Add only that, with a reason.
-CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+# It needs no capability to read its own files. sudo's helper, which has none of this sandbox, reads the
+# sudo process for it. CAP_SYS_PTRACE would be as good as root: with it, /proc lets the core write to
+# the memory of other processes, whatever system calls are blocked below. Connecting to a user's session
+# bus will need some capability. Add only that, with a reason.
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 PrivateNetwork=yes
 IPAddressDeny=any

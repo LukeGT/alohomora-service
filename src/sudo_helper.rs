@@ -1,5 +1,5 @@
-//! What `pam_exec` starts for each sudo (6.14). It asks the core, tells the user how it goes, and ends
-//! successfully only if a phone approved.
+//! What `pam_exec` starts for each sudo (6.14). It reads the sudo process, asks the core, tells the user
+//! how it goes, and ends successfully only if a phone approved.
 //!
 //! **It ends as soon as sudo is over.** sudo holds Ctrl+C back while PAM runs, and `pam_exec` gives this
 //! process a session of its own, so the signal reaches neither. But it shows as pending on sudo, and that
@@ -12,10 +12,11 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::{
-        fd::{AsFd, BorrowedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -27,13 +28,21 @@ use rustix::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    root_core::{requests::Status, sudo::options::Options},
-    sudo_socket::{End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
+    root_core::{
+        requests::Status,
+        sudo::{
+            options::Options,
+            report::{answer_check, Report},
+        },
+    },
+    sudo_socket::{send, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
 };
 
 /// How often it looks for Ctrl+C, and for a core that is not there.
 const TICK: Duration = Duration::from_millis(20);
 const PAUSE: Duration = Duration::from_millis(200);
+/// How long reading the sudo process may take, for example if a file is on a network that hangs.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it waits for the core, not for the phone.
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +89,7 @@ pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience) -> bo
         patience,
         sudo: &sudo,
         token: None,
+        checks: None,
     }
     .until_the_end(&mut user);
     // Whatever the core says, there is nobody left to hear it.
@@ -140,10 +150,10 @@ pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
 fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess) -> Option<End> {
     let mut stream = UnixStream::connect(socket).ok()?;
     let question = FromHelper::Password {
+        sudo: sudo.number(),
         length: typed.len(),
     };
-    let line = serde_json::to_string(&question).ok()? + "\n";
-    stream.write_all(line.as_bytes()).ok()?;
+    send(&stream, &question, &[]).ok()?;
     stream.write_all(typed).ok()?;
     let deadline = Instant::now() + CHECK_TIMEOUT;
     while !is_readable(stream.as_fd()) {
@@ -162,7 +172,7 @@ fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess) -> Option<End> {
 
 struct SudoProcess {
     pid: Pid,
-    pidfd: std::os::fd::OwnedFd,
+    pidfd: OwnedFd,
 }
 
 impl SudoProcess {
@@ -171,6 +181,10 @@ impl SudoProcess {
         let pidfd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
         // Still the parent, so this cannot be another process with the same number.
         (getppid() == Some(pid)).then_some(Self { pid, pidfd })
+    }
+
+    fn number(&self) -> u32 {
+        self.pid.as_raw_nonzero().get().unsigned_abs()
     }
 
     fn read(&self, file: &str) -> Vec<u8> {
@@ -212,11 +226,19 @@ fn is_readable(file: BorrowedFd) -> bool {
     poll(&mut files, Some(&Timespec::default())).is_ok_and(|ready| ready > 0)
 }
 
+/// Why the core was not asked.
+enum NoQuestion {
+    NoCore,
+    Unreadable,
+}
+
 struct Asking<'a> {
     socket: PathBuf,
     patience: Patience,
     sudo: &'a SudoProcess,
     token: Option<Token>,
+    /// Where the present core asks for the second check.
+    checks: Option<UnixStream>,
 }
 
 /// How one connection to the core ended.
@@ -233,8 +255,10 @@ enum Conversation {
 impl Asking<'_> {
     fn until_the_end(mut self, user: &mut User) -> Stop {
         // Nothing listens: Alohomora is stopped, and not only being restarted.
-        let Ok(mut stream) = self.connect() else {
-            return Stop::NotRunning;
+        let mut stream = match self.connect() {
+            Ok(stream) => stream,
+            Err(NoQuestion::NoCore) => return Stop::NotRunning,
+            Err(NoQuestion::Unreadable) => return Stop::Ended(End::Failed),
         };
         let mut deadline = Instant::now() + self.patience.first;
         let mut late = Stop::NotAnswering;
@@ -251,8 +275,10 @@ impl Asking<'_> {
             }
             user.shows(Shown::Restarting);
             stream = loop {
-                if let Ok(stream) = self.connect() {
-                    break stream;
+                match self.connect() {
+                    Ok(stream) => break stream,
+                    Err(NoQuestion::NoCore) => {}
+                    Err(NoQuestion::Unreadable) => return Stop::Ended(End::Failed),
                 }
                 let pause = Instant::now() + PAUSE;
                 while Instant::now() < pause {
@@ -271,14 +297,27 @@ impl Asking<'_> {
     /// Connected, and the question asked. **If the core is only being restarted, the question waits in
     /// the socket.** So the next one hears it even if this process has ended by then, and can take the
     /// notification from the phone.
-    fn connect(&self) -> io::Result<UnixStream> {
+    fn connect(&mut self) -> Result<UnixStream, NoQuestion> {
         let question = match &self.token {
             None => FromHelper::Ask,
             Some(token) => FromHelper::AskAgain(token.clone()),
         };
-        let mut stream = UnixStream::connect(&self.socket)?;
-        stream.write_all((serde_json::to_string(&question)? + "\n").as_bytes())?;
+        let stream = UnixStream::connect(&self.socket).map_err(|_| NoQuestion::NoCore)?;
+        let report = self.report().ok_or(NoQuestion::Unreadable)?;
+        let (own, cores) = UnixStream::pair().map_err(|_| NoQuestion::Unreadable)?;
+        self.checks = Some(own);
+        let descriptors = [report.as_fd(), cores.as_fd()];
+        send(&stream, &question, &descriptors).map_err(|_| NoQuestion::NoCore)?;
         Ok(stream)
+    }
+
+    /// `None` if the process cannot be read, or not in time.
+    fn report(&self) -> Option<OwnedFd> {
+        let sudo = self.sudo.number();
+        let (tell, told) = mpsc::channel();
+        // The process ends with the main thread, whatever this one is waiting for.
+        std::thread::spawn(move || tell.send(Report::of(sudo).and_then(|report| report.to_file())));
+        told.recv_timeout(READ_TIMEOUT).ok()?.ok()
     }
 
     /// Why to stop, apart from what the core says.
@@ -309,8 +348,28 @@ impl Asking<'_> {
                 return Conversation::Late;
             }
             let tick = Timespec::try_from(TICK).expect("it is short");
-            let mut files = [PollFd::new(&stream, PollFlags::IN)];
+            let mut files = vec![PollFd::new(&stream, PollFlags::IN)];
+            files.extend(
+                self.checks
+                    .iter()
+                    .map(|checks| PollFd::new(checks, PollFlags::IN)),
+            );
             if !poll(&mut files, Some(&tick)).is_ok_and(|ready| ready > 0) {
+                continue;
+            }
+            let [is_told, is_checked] =
+                [0, 1].map(|at| files.get(at).is_some_and(|file| !file.revents().is_empty()));
+            if is_checked {
+                let answered = self
+                    .checks
+                    .as_mut()
+                    .is_some_and(|checks| answer_check(checks, self.sudo.number()).is_ok());
+                // Also once the core has closed it.
+                if !answered {
+                    self.checks = None;
+                }
+            }
+            if !is_told {
                 continue;
             }
             let mut bytes = [0; 4096];

@@ -58,9 +58,9 @@ grep -Eq '^Max core file size +0 +0 ' "/proc/${core}/limits" || fail "the core c
 grep -q '^VmFlags:.* lo' "/proc/${core}/smaps" || fail "no mapping of the core is locked"
 ok "the core's memory is locked (${locked} kB)"
 
-[[ "$(awk '/^CapEff:/ { print $2 }' "/proc/${core}/status")" == 0000000000080004 ]] || fail "the core has other capabilities"
+[[ "$(awk '/^CapEff:/ { print $2 }' "/proc/${core}/status")" == 0000000000000000 ]] || fail "the core has capabilities"
 [[ "$(readlink "/proc/${core}/ns/net")" != "$(readlink /proc/1/ns/net)" ]] || fail "the core sees the network"
-ok "the core has two capabilities and no network"
+ok "the core has no capability and no network"
 
 # What the network process's user may not do, without the sandbox and with it. Each `refused` has to
 # fail, and `works` shows that it does not fail for want of the tool.

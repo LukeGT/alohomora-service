@@ -3,24 +3,72 @@
 use std::{collections::BTreeMap, io, os::unix::ffi::OsStrExt, path::Path};
 
 use alohomora_protocol::{ChainEnd, Process, Requester, Spoof};
+use serde::{Deserialize, Serialize};
 
-use super::accounts::Account;
+use super::{accounts::Account, files::User};
 use crate::{
     caller_command::other_executable,
     process_tree::{self, ProcTree, MAX_ANCESTOR_DEPTH},
     root_core::requests::text,
 };
 
-pub fn real_uid(pid: u32) -> io::Result<u32> {
+/// Who started the process, whoever it runs as.
+pub fn user(pid: u32) -> io::Result<User> {
     let path = ProcTree::system().pid_dir(pid).join("status");
     let status = std::fs::read_to_string(path)?;
-    let line = status.lines().find_map(|line| line.strip_prefix("Uid:"));
-    let real = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
-    real.ok_or_else(|| io::ErrorKind::InvalidData.into())
+    let numbers = |name: &str| -> io::Result<Vec<u32>> {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        let line = line.ok_or(io::ErrorKind::InvalidData)?;
+        let numbers = line.split_whitespace().map(|number| {
+            let number = number.parse();
+            number.map_err(|_| io::ErrorKind::InvalidData.into())
+        });
+        numbers.collect()
+    };
+    // The real one comes first.
+    let real = |numbers: Vec<u32>| numbers.first().copied().ok_or(io::ErrorKind::InvalidData);
+    let mut groups = numbers("Groups:")?;
+    groups.push(real(numbers("Gid:")?)?);
+    Ok(User {
+        uid: real(numbers("Uid:")?)?,
+        groups,
+    })
 }
 
-/// The process itself first, and then all that led to it.
-pub fn requester(pid: u32, uid: u32) -> Requester {
+/// What gives a process away that pretends to be another. The kernel tells only root without a sandbox.
+#[derive(Serialize, Deserialize)]
+pub struct Disguise {
+    pid: u32,
+    real_executable: Option<Vec<u8>>,
+    arguments_moved: bool,
+}
+
+/// Of the process and all that led to it.
+pub fn disguises(pid: u32) -> Vec<Disguise> {
+    let tree = ProcTree::system();
+    let (chain, _) = tree.walk(pid, MAX_ANCESTOR_DEPTH);
+    let disguises = chain.iter().filter_map(|entry| disguise(&tree, entry.pid));
+    disguises.collect()
+}
+
+fn disguise(tree: &ProcTree, pid: u32) -> Option<Disguise> {
+    let disguise = Disguise {
+        pid,
+        real_executable: other_executable(tree, pid, &command_line(tree, pid))
+            .map(|path| path.as_os_str().as_bytes().to_vec()),
+        arguments_moved: tree.arg_area_moved(pid) == Some(true),
+    };
+    let is_one = disguise.real_executable.is_some() || disguise.arguments_moved;
+    is_one.then_some(disguise)
+}
+
+/// Empty if the process has just ended.
+fn command_line(tree: &ProcTree, pid: u32) -> Vec<u8> {
+    std::fs::read(tree.pid_dir(pid).join("cmdline")).unwrap_or_default()
+}
+
+/// The process itself first, and then all that led to it. For this alone the core reads `/proc`.
+pub fn requester(pid: u32, uid: u32, disguises: &[Disguise]) -> Requester {
     let tree = ProcTree::system();
     let (chain, end) = tree.walk(pid, MAX_ANCESTOR_DEPTH);
     let end = match end {
@@ -35,31 +83,30 @@ pub fn requester(pid: u32, uid: u32) -> Requester {
         username: account.map_or_else(|| format!("#{uid}"), |account| account.name),
         chain: chain
             .iter()
-            .map(|entry| process(&tree, entry.pid, &entry.comm))
+            .map(|entry| {
+                let own = disguises.iter().find(|disguise| disguise.pid == entry.pid);
+                process(&tree, entry.pid, &entry.comm, own)
+            })
             .collect(),
         chain_end: end.into(),
     }
 }
 
-fn process(tree: &ProcTree, pid: u32, comm: &str) -> Process {
-    // Without it, the process has just ended.
-    let arguments = std::fs::read(tree.pid_dir(pid).join("cmdline")).unwrap_or_default();
+fn process(tree: &ProcTree, pid: u32, comm: &str, disguise: Option<&Disguise>) -> Process {
+    let arguments = command_line(tree, pid);
     let line = arguments.strip_suffix(b"\0").unwrap_or(&arguments);
     let line: Vec<_> = line
         .iter()
         .map(|&byte| if byte == 0 { b' ' } else { byte })
         .collect();
-    let spoof = Spoof {
-        real_executable: other_executable(tree, pid, &arguments)
-            .map(|path| path.as_os_str().as_bytes().to_vec()),
-        arguments_moved: tree.arg_area_moved(pid) == Some(true),
-    };
-    let is_suspicious = spoof.real_executable.is_some() || spoof.arguments_moved;
     Process {
         pid,
         comm: comm.to_owned(),
         command_line: Some(text(&line)),
-        spoof: is_suspicious.then_some(spoof),
+        spoof: disguise.map(|disguise| Spoof {
+            real_executable: disguise.real_executable.clone(),
+            arguments_moved: disguise.arguments_moved,
+        }),
     }
 }
 
@@ -84,7 +131,14 @@ pub fn writers(pid: u32) -> Vec<Process> {
         !ancestors.any(|ancestor| writing.contains_key(&ancestor.pid))
     });
     first
-        .map(|entry| process(&tree, entry.pid, &entry.comm))
+        .map(|entry| {
+            process(
+                &tree,
+                entry.pid,
+                &entry.comm,
+                disguise(&tree, entry.pid).as_ref(),
+            )
+        })
         .collect()
 }
 

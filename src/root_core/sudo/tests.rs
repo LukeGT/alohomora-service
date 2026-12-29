@@ -12,8 +12,20 @@ use std::{
 use alohomora_protocol::{load, ApprovalRequest, Input, Operation, Sudo};
 use prost::Message;
 
-use super::{processes::*, reading::Reading};
-use crate::{root_core::requests::text, test_support::TempDir};
+use std::{io::Read, os::fd::AsFd, os::unix::net::UnixStream, sync::Arc};
+
+use rustix::process::{geteuid, Uid};
+use tokio::net::UnixListener;
+
+use super::{processes::*, reading::Reading, report::Report, serve};
+use crate::{
+    root_core::{
+        requests::{text, Requests, Settings},
+        tests::support::Sample,
+    },
+    sudo_socket::{send, End, FromHelper, ToHelper},
+    test_support::TempDir,
+};
 
 /// It waits, and is ended when dropped.
 struct Waiting(Child);
@@ -99,8 +111,8 @@ fn it_reads_who_asks_for_what() {
     assert!(!request.non_interactive);
 
     let uid = rustix::process::getuid().as_raw();
-    let requester = requester(sudo.pid(), uid);
-    assert_eq!(real_uid(sudo.pid()).unwrap(), uid);
+    let requester = requester(sudo.pid(), uid, &disguises(sudo.pid()));
+    assert_eq!(user(sudo.pid()).unwrap().uid, uid);
     assert_eq!(requester.uid, uid);
     assert_eq!(requester.chain[0].pid, sudo.pid());
     // It is no sudo, and that shows.
@@ -287,8 +299,109 @@ fn two_hundred_files_are_counted() {
 fn a_process_that_has_ended_cannot_be_read() {
     let directory = TempDir::new();
     let sudo = waiting(&directory, Stdio::null());
-    let (pid, seen) = (sudo.pid(), sudo.read().seen());
-    assert!(super::is_still(pid, seen));
+    let pid = sudo.pid();
+    sudo.read();
     drop(sudo);
-    assert!(!super::is_still(pid, seen));
+    assert!(Reading::of(pid).is_err());
+}
+
+#[test]
+fn other_arguments_and_another_directory_are_something_else() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let seen = |arguments: &[&str]| {
+        let sudo = Waiting::start(&place, Stdio::null(), "true", arguments);
+        let seen = sudo.read().seen();
+        seen
+    };
+    assert_eq!(seen(&["a", "b"]), seen(&["a", "b"]));
+    assert_ne!(seen(&["a", "b"]), seen(&["a", "c"]));
+    assert_ne!(seen(&["a", "b"]), seen(&["ab"]));
+
+    // The directory of `-D` may not become another one.
+    let [chosen, away] = ["chosen", "away"].map(|name| place.join(name));
+    fs::create_dir(&chosen).unwrap();
+    let sudo = Waiting::start(&place, Stdio::null(), "A=b", &["--chdir=chosen", "true"]);
+    let replace = || {
+        fs::rename(&chosen, &away).unwrap();
+        fs::create_dir(&chosen).unwrap();
+    };
+    still(
+        &sudo,
+        &[
+            ("nothing", &|| (), true),
+            ("the directory", &replace, false),
+        ],
+    );
+}
+
+/// The way to the command as the user can bend it: sudo may have found another program than is there
+/// now.
+#[test]
+fn a_command_that_can_come_to_mean_another_is_shown_as_typed() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("/usr/bin", place.join("l")).unwrap();
+    let words = [
+        place.join("l/env").to_str().unwrap().to_owned(),
+        "true".into(),
+    ];
+    let sudo = Waiting::start(&place, Stdio::null(), "A=b", &[&words[0], &words[1]]);
+    let request = sudo.request();
+    let typed = words[0].as_bytes();
+    assert_eq!(request.resolved_command.as_deref(), Some(typed));
+    assert_eq!(request.changeable_files, [typed]);
+    // What it leads to now is there too, and is not the command.
+    let real = Path::new("/usr/bin/env").canonicalize().unwrap();
+    let real = real.into_os_string().into_encoded_bytes();
+    assert_eq!(request.command_target, Some(real));
+}
+
+/// What the core says first to a helper of ours, whose report is about the process `sudo`. The core
+/// takes helpers of `user`. Empty if it hangs up.
+async fn first_answer(user: Uid, sudo: u32) -> String {
+    let directory = TempDir::new();
+    let socket = directory.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let store = Arc::new(Sample::new().store);
+    let (requests, worker) = Requests::new(store.clone(), Settings::default());
+    tokio::spawn(worker);
+    tokio::spawn(async move { match serve(&listener, &requests, store, user).await {} });
+    let asking = tokio::task::spawn_blocking(move || {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        let report = Report::of(sudo).unwrap().to_file().unwrap();
+        let (_own, cores) = UnixStream::pair().unwrap();
+        let descriptors = [report.as_fd(), cores.as_fd()];
+        // It may have hung up already.
+        let _ = send(&stream, &FromHelper::Ask, &descriptors);
+        let mut answer = Vec::new();
+        let mut byte = [0; 1];
+        while matches!(stream.read(&mut byte), Ok(1)) && byte != *b"\n" {
+            answer.push(byte[0]);
+        }
+        String::from_utf8(answer).unwrap()
+    });
+    asking.await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helper_asks_only_for_its_own_sudo_and_as_root() {
+    let own = geteuid();
+    let parent = std::os::unix::process::parent_id();
+    let answer = first_answer(own, parent).await;
+    let answer = serde_json::from_str(&answer).unwrap();
+    assert!(matches!(answer, ToHelper::Keep(_)), "{answer:?}");
+
+    // Itself, and a child: processes that run, but did not start it.
+    let directory = TempDir::new();
+    let child = waiting(&directory, Stdio::null());
+    child.read();
+    for other in [std::process::id(), child.pid()] {
+        let answer = first_answer(own, other).await;
+        let answer: ToHelper = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer, ToHelper::Ended(End::Failed));
+    }
+
+    let somebody_else = Uid::from_raw(own.as_raw() + 1);
+    assert_eq!(first_answer(somebody_else, parent).await, "");
 }

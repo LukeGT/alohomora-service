@@ -176,7 +176,7 @@ fn start_core(
     });
     core.spawn({
         let (store, requests) = (store.clone(), requests.clone());
-        async move { match sudo::serve(&helpers, &requests, store).await {} }
+        async move { match sudo::serve(&helpers, &requests, store, geteuid()).await {} }
     });
     (requests, tokio::spawn(worker), core)
 }

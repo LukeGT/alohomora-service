@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     accounts::{group_named, group_with_gid, Account},
-    files::{facts, resolve, Budget, Found, Root, Running},
+    files::{facts, resolve, Budget, Found, Program, Root, Running, User},
     options::{Options, UnknownOptions},
     processes,
     runs::Runs,
@@ -35,14 +35,13 @@ const MOST_PATH_BYTES: usize = 16 * 1024;
 const PSEUDO_TERMINALS: std::ops::RangeInclusive<u32> = 136..=143;
 
 pub struct Reading {
-    pub uid: u32,
+    user: User,
     arguments: Vec<Vec<u8>>,
     environment: Vec<Vec<u8>>,
     options: Result<Options, UnknownOptions>,
     working: PathBuf,
     input: InputReading,
-    /// How the command is called, and the file behind that.
-    command: Option<(PathBuf, Option<Found>)>,
+    command: Option<CommandReading>,
     shell: Option<Vec<u8>>,
     /// What decides what the command does. If any of it changes, an approval does not count.
     running: Vec<Running>,
@@ -53,6 +52,18 @@ pub struct Reading {
     changeable: Vec<PathBuf>,
     terminal: Option<String>,
     grace_seconds: u32,
+}
+
+struct CommandReading {
+    /// What the phone shows as the command.
+    ///
+    /// **As it was typed, if the requester can make that mean another program.** sudo had found its
+    /// command before it could be asked for, and it can be another than now.
+    shown: PathBuf,
+    /// What it is now.
+    path: PathBuf,
+    is_uncertain: bool,
+    file: Option<Found>,
 }
 
 struct InputReading {
@@ -67,12 +78,12 @@ impl Reading {
         let directory = ProcTree::system().pid_dir(pid);
         let arguments = list(&std::fs::read(directory.join("cmdline"))?);
         let environment = list(&std::fs::read(directory.join("environ"))?);
-        let uid = processes::real_uid(pid)?;
+        let user = processes::user(pid)?;
         let working = std::fs::read_link(directory.join("cwd"))?;
         let options = Options::read(&arguments);
         let sudoers = Sudoers::read();
         let mut reading = Self {
-            uid,
+            user,
             input: InputReading::of(&directory)?,
             command: None,
             shell: None,
@@ -96,12 +107,12 @@ impl Reading {
             return;
         };
         let shell = match options.operation() {
-            Operation::Login => target(options, self.uid).map(|account| account.shell),
+            Operation::Login => target(options, self.user.uid).map(|account| account.shell),
             // Without one that is text, sudo takes the requester's own.
             Operation::Shell => variable(&self.environment, "SHELL")
                 .filter(|shell| std::str::from_utf8(shell).is_ok())
                 .map(<[u8]>::to_vec)
-                .or_else(|| Account::with_uid(self.uid).map(|account| account.shell)),
+                .or_else(|| Account::with_uid(self.user.uid).map(|account| account.shell)),
             _ => None,
         };
         let command = match options.operation() {
@@ -114,11 +125,13 @@ impl Reading {
             SecurePath::Unset => own_path.as_deref(),
             SecurePath::Unknown => None,
         };
-        let command = command.and_then(|command| resolve(root, command, &self.working, path));
+        let typed = command;
+        let command =
+            command.and_then(|command| resolve(root, command, &self.working, path, &self.user));
         // sudo changes the directory only after it has found the command.
         let working = match (&options.directory, options.operation()) {
             (Some(directory), _) => self.working.join(directory),
-            (None, Operation::Login) => target(options, self.uid).map_or_else(
+            (None, Operation::Login) => target(options, self.user.uid).map_or_else(
                 || self.working.clone(),
                 |target| PathBuf::from(OsStr::from_bytes(&target.home)),
             ),
@@ -135,14 +148,14 @@ impl Reading {
         };
         let mut runs = Runs {
             root,
-            uid: self.uid,
+            user: &self.user,
             working: working.clone(),
             path,
             budget: Budget::new(),
             files: Vec::new(),
             reads_input: false,
         };
-        let program = command.as_deref();
+        let program = command.as_ref().map(|program| program.path.as_path());
         match (options.operation(), &shell) {
             (Operation::Run, _) => {
                 if let Some(name) = options.command.first() {
@@ -165,20 +178,34 @@ impl Reading {
                 runs.variable(name, value);
             }
         }
-        let named = arguments
-            .iter()
-            .filter_map(|argument| root.find(&working.join(OsStr::from_bytes(argument)), self.uid));
-        let running = runs.files.iter().map(|running| running.file.clone());
-        let mut listed = BTreeSet::new();
-        self.changeable = running
-            .chain(named)
-            .filter(|file| file.is_changeable && listed.insert(file.path.clone()))
-            .map(|file| file.path)
-            .collect();
-        self.command = command.map(|command| {
-            let file = root.find(&command, self.uid);
-            (command, file)
+        let named = arguments.iter().filter_map(|argument| {
+            root.find(&working.join(OsStr::from_bytes(argument)), &self.user)
         });
+        let running = runs.files.iter().map(|running| running.file.clone());
+        self.command = command
+            .zip(typed)
+            .map(|(Program { path, is_uncertain }, typed)| {
+                let typed = Path::new(OsStr::from_bytes(typed));
+                // A name without a slash was looked for, and has no place that is certain.
+                let typed = match typed.components().count() {
+                    1 if !typed.has_root() => typed.to_owned(),
+                    _ => self.working.join(typed).components().collect(),
+                };
+                CommandReading {
+                    shown: if is_uncertain { typed } else { path.clone() },
+                    file: root.find(&path, &self.user),
+                    path,
+                    is_uncertain,
+                }
+            });
+        let uncertain = self.command.iter().filter(|command| command.is_uncertain);
+        let uncertain = uncertain.map(|command| command.shown.clone());
+        let changeable = running.chain(named).filter(|file| file.is_changeable);
+        let mut listed = BTreeSet::new();
+        self.changeable = uncertain
+            .chain(changeable.map(|file| file.path))
+            .filter(|path| listed.insert(path.clone()))
+            .collect();
         self.runs_input = runs.reads_input;
         self.running = runs.files;
         self.shell = shell;
@@ -200,7 +227,7 @@ impl Reading {
             add(argument);
         }
         // sudo has worked this out already, and runs whatever is there.
-        let command = self.command.as_ref().map(|(path, _)| bytes(path));
+        let command = self.command.as_ref().map(|command| bytes(&command.path));
         add(&command.unwrap_or_default());
         add(&(self.running.len() as u64).to_be_bytes());
         for Running { version, .. } in &self.running {
@@ -257,7 +284,7 @@ impl Reading {
         sudo.set_operation(options.operation());
         sudo.non_interactive = options.non_interactive;
         sudo.shell = self.shell.clone();
-        let target = target(options, self.uid);
+        let target = target(options, self.user.uid);
         sudo.target_group = match &options.group {
             Some(group) => group_named(group),
             None => target
@@ -272,11 +299,15 @@ impl Reading {
             })
         });
         sudo.preserved_environment = kept.collect();
-        if let Some((path, file)) = &self.command {
-            sudo.resolved_command = Some(bytes(path));
-            let target = file.as_ref().map(|file| &file.path);
-            sudo.command_target = target
-                .filter(|target| *target != path)
+        if let Some(command) = &self.command {
+            sudo.resolved_command = Some(bytes(&command.shown));
+            // For an uncertain one, only what it leads to now.
+            let target = command
+                .file
+                .as_ref()
+                .map_or(&command.path, |file| &file.path);
+            sudo.command_target = Some(target)
+                .filter(|target| **target != command.shown)
                 .map(|path| bytes(path));
         }
         (sudo.changeable_files, sudo.omitted_changeable_files) = self.listed_files();
@@ -303,7 +334,7 @@ fn bytes(path: &Path) -> Vec<u8> {
 }
 
 /// Every entry ends with a zero, so that an empty one at the end is there too.
-fn list(entries: &[u8]) -> Vec<Vec<u8>> {
+pub fn list(entries: &[u8]) -> Vec<Vec<u8>> {
     let entries = entries
         .strip_suffix(b"\0")
         .map(|entries| entries.split(|&byte| byte == 0));

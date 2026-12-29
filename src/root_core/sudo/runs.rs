@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::files::{resolve, Budget, Root, Running};
+use super::files::{resolve, Budget, Root, Running, User};
 
 /// A command that starts a script that starts another, and so on.
 const DEEPEST: usize = 8;
@@ -156,7 +156,7 @@ const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_
 /// What the search has found so far.
 pub struct Runs<'a> {
     pub root: &'a Root,
-    pub uid: u32,
+    pub user: &'a User,
     /// Where relative names start.
     pub working: PathBuf,
     /// Where commands are looked for, if that is known.
@@ -199,8 +199,9 @@ impl Runs<'_> {
         let Some((name, arguments)) = command.split_first() else {
             return;
         };
-        let program = resolve(self.root, name, &self.working, self.path);
-        self.program(name, program.as_deref(), arguments, depth);
+        let program = resolve(self.root, name, &self.working, self.path, self.user);
+        let program = program.as_ref().map(|program| program.path.as_path());
+        self.program(name, program, arguments, depth);
     }
 
     /// The same, with the file that this is. If it could not be found, its name still says what it does.
@@ -240,7 +241,7 @@ impl Runs<'_> {
     /// Adds a file, if there is one. The words of its first line, if that says what runs it.
     fn file(&mut self, path: &Path) -> Option<Option<Vec<Vec<u8>>>> {
         let path = self.working.join(path);
-        let running = self.root.find_running(&path, self.uid, &mut self.budget)?;
+        let running = self.root.find_running(&path, self.user, &mut self.budget)?;
         let line = running.start.strip_prefix(b"#!").and_then(|rest| {
             let line = rest.split(|&byte| byte == b'\n').next()?.trim_ascii();
             // The kernel splits it once.
@@ -410,9 +411,13 @@ mod tests {
         write("script", &format!("#!{}/python3 -u\n", place.display()));
         write("by-env", "#!/usr/bin/env -S bash -x\n");
         let root = Root::of(std::process::id()).unwrap();
+        let user = User {
+            uid: rustix::process::geteuid().as_raw(),
+            groups: vec![],
+        };
         let mut runs = Runs {
             root: &root,
-            uid: rustix::process::geteuid().as_raw(),
+            user: &user,
             working: place.clone(),
             path: Some("/usr/bin:/bin"),
             budget: Budget::new(),
@@ -488,9 +493,13 @@ mod tests {
         let place = directory.path().canonicalize().unwrap().join("loop");
         fs::write(&place, format!("#!{}\n", place.display())).unwrap();
         let root = Root::of(std::process::id()).unwrap();
+        let user = User {
+            uid: rustix::process::geteuid().as_raw(),
+            groups: vec![],
+        };
         let mut runs = Runs {
             root: &root,
-            uid: 0,
+            user: &user,
             working: "/".into(),
             path: None,
             budget: Budget::new(),

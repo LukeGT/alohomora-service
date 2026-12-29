@@ -54,12 +54,12 @@ impl RequesterProcess {
         })
     }
 
-    pub fn pid(&self) -> Pid {
-        self.pid
+    pub fn number(&self) -> u32 {
+        self.pid.as_raw_nonzero().get().unsigned_abs()
     }
 
     pub fn identity(&self) -> io::Result<ProcessIdentity> {
-        let pid = self.pid.as_raw_nonzero().get().unsigned_abs();
+        let pid = self.number();
         let started = ProcTree::system().started(pid);
         // Its number was still its own while that was read, or this would say that it has ended.
         let started = started.filter(|_| self.is_running());

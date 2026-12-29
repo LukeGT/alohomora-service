@@ -86,19 +86,19 @@ pub struct Subject {
 
 impl Subject {
     pub fn new_id(&self, key: &DerivedKey) -> Result<RequestId> {
-        self.id_with(key, crypto::random_bytes()?)
+        Ok(self.id_with(key, &boot_id()?, crypto::random_bytes()?))
     }
 
     pub fn has(&self, key: &DerivedKey, id: &RequestId) -> Result<bool> {
         let (random, _) = id.as_bytes().split_at(HALF);
         let random = random.try_into().expect("it is half of the id");
-        let own = self.id_with(key, random)?;
+        let own = self.id_with(key, &boot_id()?, random);
         Ok(own.as_bytes().ct_eq(id.as_bytes()).into())
     }
 
-    fn id_with(&self, key: &DerivedKey, random: [u8; HALF]) -> Result<RequestId> {
+    fn id_with(&self, key: &DerivedKey, boot_id: &[u8], random: [u8; HALF]) -> RequestId {
         let mac = key.mac(&[
-            &boot_id()?,
+            boot_id,
             &self.process.pid.to_be_bytes(),
             &self.process.started.to_be_bytes(),
             &self.asked_at.as_nanos().to_be_bytes(),
@@ -108,7 +108,7 @@ impl Subject {
         let mut id = [0; 2 * HALF];
         id[..HALF].copy_from_slice(&random);
         id[HALF..].copy_from_slice(&mac[..HALF]);
-        Ok(RequestId::from_bytes(id))
+        RequestId::from_bytes(id)
     }
 }
 
@@ -151,6 +151,8 @@ mod tests {
             changed[at] ^= 1;
             assert!(!own.has(&key, &RequestId::from_bytes(changed)).unwrap());
         }
+        let after_a_reboot = own.id_with(&key, b"another start of the machine", [1; HALF]);
+        assert!(!own.has(&key, &after_a_reboot).unwrap());
         let other_key = crypto::derive(&[2; 32], "test").unwrap();
         assert!(!own.has(&other_key, &id).unwrap());
     }
