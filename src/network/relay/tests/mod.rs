@@ -135,7 +135,8 @@ impl World {
             requests: requests.clone(),
             settings: pairing_settings(RELAY, &maker, window),
         });
-        host.spawn(async move { match commands::serve(&commands, pairing).await {} });
+        let user = geteuid().as_raw();
+        host.spawn(async move { match commands::serve(&commands, user, pairing).await {} });
         let way = Way {
             host: store.host_key().public_key().unwrap(),
             relay: address,

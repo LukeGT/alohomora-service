@@ -41,7 +41,7 @@ pub enum Ask {
     /// Creates the emergency passphrase, and with it the master key. [`Reply::Done`]
     SetUp { passphrase: Typed },
     /// [`Reply::Link`], and then whatever happens, until [`Reply::Paired`] or [`Reply::Failed`].
-    /// Meanwhile only [`Ask::ApprovePairing`] may follow.
+    /// Meanwhile only [`Ask::ApprovePairing`] and [`Ask::Stop`] may follow.
     Pair {
         host_name: String,
         replaces: Option<DeviceId>,
@@ -60,6 +60,9 @@ pub enum Ask {
         request: RequestNumber,
         passphrase: Typed,
     },
+    /// Ends what is in progress. First comes the reply that is still missing, which says what became
+    /// of it, and then [`Reply::Stopped`].
+    Stop,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,13 +100,43 @@ pub enum Reply {
 
     Requests(Vec<Waiting>),
     Settled(Settled),
+    /// Nothing more follows.
+    Stopped,
+}
+
+/// What to do about a store in which something cannot be read that nothing here can make again.
+pub const REPAIR: &str =
+    "Try again, in case the disk had trouble. If that does not help, restore the \
+                          store from a backup.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassphraseState {
+    Set,
+    /// There never was one.
+    NotSetUp,
+    Unreadable,
+}
+
+impl PassphraseState {
+    /// For the user: why it cannot be used, and the way out.
+    pub fn problem(self) -> Option<String> {
+        match self {
+            Self::Set => None,
+            Self::NotSetUp => {
+                Some("Alohomora is not set up yet. Run: sudo alohomora setup".to_owned())
+            }
+            Self::Unreadable => Some(format!(
+                "Your emergency passphrase is set up, but it cannot be read. {REPAIR}"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Devices {
-    /// Whether the emergency passphrase was created. Without it nothing else works.
-    pub is_set_up: bool,
+    pub passphrase: PassphraseState,
     pub phones: Vec<PhoneInfo>,
     /// What is wrong with the store.
     pub problems: Vec<String>,

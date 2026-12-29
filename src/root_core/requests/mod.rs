@@ -406,13 +406,13 @@ impl<D: Disk + Send + Sync> Worker<D> {
         }
         let (tell, window) = mpsc::channel(QUEUE);
         self.window = Some(OpenWindow { token, tell });
-        self.step(Event::Pairing(true)).await;
+        self.step(Event::WindowChanged).await;
         Ok(window)
     }
 
     async fn close_window(&mut self) {
         self.window = None;
-        self.step(Event::Pairing(false)).await;
+        self.step(Event::WindowChanged).await;
     }
 
     /// For the pairing that is open, if there is one. It never waits: whoever pairs may be waiting
@@ -513,10 +513,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
 
     /// `approval` is for the request that the event ends.
     async fn step_with(&mut self, event: Event<Waiting>, mut approval: Option<Approval>) {
-        let mut effects = VecDeque::from(self.state.step(event, BootTime::now()));
+        let is_pairing = self.window.is_some();
+        let step = |state: &mut RequestsState<Waiting>, event| {
+            state.step(event, is_pairing, BootTime::now())
+        };
+        let mut effects = VecDeque::from(step(&mut self.state, event));
         while let Some(effect) = effects.pop_front() {
             if let Some(event) = self.perform(effect, &mut approval).await {
-                effects.extend(self.state.step(event, BootTime::now()));
+                effects.extend(step(&mut self.state, event));
             }
         }
         for (_, waiting, status) in self.state.statuses(BootTime::now()) {

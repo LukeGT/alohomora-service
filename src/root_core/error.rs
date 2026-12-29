@@ -65,10 +65,20 @@ pub enum StoreError {
     DeviceExists,
     #[error("the store has a master key already")]
     AlreadyInitialised,
-    #[error("the last device cannot be removed")]
+    #[error(
+        "the emergency passphrase cannot be read, so the last phone that can approve cannot be removed"
+    )]
     LastDevice,
     #[error("the emergency passphrase cannot be removed, only replaced")]
     OnlyReplaceable,
+    #[error("this device cannot be read, and it may be the emergency passphrase, so it stays")]
+    MayBePassphrase,
+    /// There never was a device.
+    #[error("there is no emergency passphrase yet")]
+    NotSetUp,
+    /// Its record is damaged or missing, or the disk does not give it.
+    #[error("the emergency passphrase cannot be read")]
+    UnreadablePassphrase,
     #[error("rotation needs a passphrase for the emergency device {0}")]
     PassphraseNeeded(DeviceId),
     #[error("{0} is not an emergency device")]

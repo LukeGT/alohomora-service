@@ -475,22 +475,25 @@ impl<D: Disk> Store<D> {
             .map_err(|_| StoreError::Damaged(PushAddressId::DAMAGED))
     }
 
-    /// Removes a phone at once, without the master key, also if its record is damaged. The master
-    /// key stays the same (7.6). The emergency passphrase can only be replaced (7.5).
+    /// Removes a phone at once, without the master key. The master key stays the same (7.6). The
+    /// emergency passphrase can only be replaced (7.5). So a device whose record cannot be read is
+    /// removed only if it cannot be the last emergency passphrase.
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
         let _state = self.write()?;
         let folder = self.folder();
         let exists = folder.device_exists(id)?;
         if exists {
-            let devices = folder.devices(&self.keys)?.records;
-            if !devices.iter().any(|(other, _)| other != id) {
-                return Err(StoreError::LastDevice);
-            }
-            let is_emergency = devices
-                .iter()
-                .any(|(other, device)| other == id && matches!(device, Device::Emergency { .. }));
-            if is_emergency {
-                return Err(StoreError::OnlyReplaceable);
+            let devices = folder.devices(&self.keys)?.records.into_iter();
+            let (own, others): (Vec<_>, Vec<_>) = devices.partition(|(other, _)| other == id);
+            if !others.iter().any(is_emergency) {
+                match own.first() {
+                    None => return Err(StoreError::MayBePassphrase),
+                    Some((_, Device::Emergency { .. })) => return Err(StoreError::OnlyReplaceable),
+                    Some((_, Device::Phone { .. })) if others.is_empty() => {
+                        return Err(StoreError::LastDevice);
+                    }
+                    Some((_, Device::Phone { .. })) => {}
+                }
             }
         }
         // Without this one, the device that it replaced could approve again.
@@ -503,6 +506,18 @@ impl<D: Disk> Store<D> {
     pub fn devices(&self) -> Result<Vec<(DeviceId, Device)>> {
         let _state = self.read()?;
         Ok(self.folder().devices(&self.keys)?.records)
+    }
+
+    /// The device that the emergency passphrase opens.
+    pub fn emergency_device(&self) -> Result<DeviceId> {
+        let _state = self.read()?;
+        let folder = self.folder();
+        let devices = folder.devices(&self.keys)?.records;
+        match devices.iter().find(|device| is_emergency(device)) {
+            Some((id, _)) => Ok(*id),
+            None if matches!(folder.is_uninitialised(), Ok(true)) => Err(StoreError::NotSetUp),
+            None => Err(StoreError::UnreadablePassphrase),
+        }
     }
 
     pub fn device(&self, id: &DeviceId) -> Result<Device> {
@@ -749,4 +764,16 @@ impl<D: Disk> Store<D> {
             _ => Ok(()),
         }
     }
+}
+
+fn is_emergency((_, device): &(DeviceId, Device)) -> bool {
+    matches!(device, Device::Emergency { .. })
+}
+
+/// Runs what takes a second and 256 MiB, as a passphrase does, where it holds up nothing else.
+pub async fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| StoreError::Closed).and_then(|done| done)
 }

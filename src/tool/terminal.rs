@@ -72,13 +72,20 @@ impl Terminal {
         ))
     }
 
-    /// The same, without showing what is typed.
-    pub async fn hidden_line(&self) -> io::Result<Zeroizing<String>> {
-        let hidden = Hidden::new(&self.input)?;
+    /// Asks for a line, without showing what is typed.
+    pub async fn ask_hidden(&self, text: &str) -> io::Result<Zeroizing<String>> {
+        let hidden = self.hide()?;
+        self.ask(text)?;
         let line = self.line().await;
         drop(hidden);
         self.say("")?;
         line
+    }
+
+    /// Shows nothing of what is typed, for as long as the result lives. Whatever was typed before
+    /// is forgotten.
+    pub fn hide(&self) -> io::Result<Hidden<'_>> {
+        Hidden::new(&self.input)
     }
 
     /// Shows this where it does not stay, for as long as the result lives.
@@ -94,7 +101,7 @@ fn is_readable(terminal: &OwnedFd) -> io::Result<bool> {
     Ok(poll(&mut input, Some(&Timespec::default()))? > 0)
 }
 
-struct Hidden<'a> {
+pub struct Hidden<'a> {
     terminal: &'a AsyncFd<OwnedFd>,
     before: Termios,
 }

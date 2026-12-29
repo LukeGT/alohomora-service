@@ -172,6 +172,21 @@ impl TestPhone {
         }
     }
 
+    /// A third phone, or more.
+    pub fn with_new_keys(&self) -> Self {
+        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let spki = key.to_public_key().to_public_key_der().unwrap();
+        let other = self.with_another_transport_key();
+        Self {
+            key,
+            phone: Phone {
+                fingerprint_key: FingerprintKey::from_spki(spki.as_bytes()).unwrap(),
+                ..other.phone
+            },
+            ..other
+        }
+    }
+
     pub fn open_any(&self, sealed: &[u8]) -> Vec<u8> {
         self.key
             .decrypt(Oaep::new_with_mgf_hash::<Sha256, Sha1>(), sealed)

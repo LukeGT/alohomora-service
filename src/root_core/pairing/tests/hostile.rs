@@ -3,8 +3,15 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alohomora_protocol::{host_message::Body, PairCommit, PairReveal, PairTrial};
-use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use alohomora_protocol::{
+    approval_request::Action, host_message::Body, PairCommit, PairDevice, PairReveal, PairTrial,
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::mpsc,
+    task::JoinHandle,
+    time::timeout,
+};
 
 use super::{
     super::{
@@ -15,8 +22,14 @@ use super::{
 };
 use crate::{
     boundary::{Command, ConnectionId, FromNetwork, PhonePin, ToNetwork},
+    control::{self, Ask, Reply},
     root_core::{
-        requests::tests::{hostile::Hostile, phone::check},
+        commands,
+        keys::MasterKey,
+        requests::{
+            tests::{hostile::Hostile, phone::check, questions::sudo},
+            Settlement,
+        },
         store::Store,
         tests::{
             crash::CRASHES,
@@ -125,9 +138,7 @@ impl Host {
         self.network.connect(APPROVER, &PHONE).await;
         let pending = self.network.pending().await;
         let shows = check(&PHONE, &self.network.host, pending).unwrap();
-        let Some(alohomora_protocol::approval_request::Action::PairDevice(asked)) =
-            &shows.request.action
-        else {
+        let Some(Action::PairDevice(asked)) = &shows.request.action else {
             panic!("something else");
         };
         let answer = if asked.code == code {
@@ -136,6 +147,21 @@ impl Host {
             shows.deny(false)
         };
         self.network.say(APPROVER, answer).await;
+    }
+
+    /// `phone` is there, and this is what it is asked.
+    async fn asked(&mut self, phone: &TestPhone) -> PairDevice {
+        self.network.connect(APPROVER, phone).await;
+        let pending = self.network.pending().await;
+        assert!(matches!(
+            self.network.message().await,
+            Body::AllPendingSent(_)
+        ));
+        let shows = check(phone, &self.network.host, pending).unwrap();
+        match shows.request.action {
+            Some(Action::PairDevice(asked)) => asked,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn phones(&self) -> usize {
@@ -437,7 +463,7 @@ async fn a_flood_of_connections_ends_the_pairing_and_nothing_else() {
     }
     drop(running);
     // The core still works.
-    let question = crate::root_core::requests::tests::questions::sudo();
+    let question = sudo();
     host.network.requests.ask(question).await.unwrap();
 }
 
@@ -535,4 +561,168 @@ fn a_phone_is_stored_only_with_its_own_blob() {
     let result = sample.store.add_tried_phone(on_trial, &blob, None);
     assert!(matches!(result, Err(StoreError::Refused)));
     assert!(sample.store.device(&OTHER_PHONE.id()).is_err());
+}
+
+/// The phone that approves learns whose it is, what is wrong with it, and which one goes for it. The
+/// one that goes learns nothing.
+#[tokio::test]
+async fn another_phone_is_asked_with_everything_that_it_has_to_show() {
+    let (maker, stranger) = (Maker::new(), Maker::new());
+    let approver = OTHER_PHONE.with_another_transport_key();
+    let mut other = PHONE.with_new_keys();
+    other.phone.name = "New phone".into();
+    other.phone.model = "Example 12".into();
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let store = &sample.store;
+    store
+        .add_device(&master, approver.new_device(), None)
+        .unwrap();
+    for replaces in [None, Some(PHONE.id())] {
+        let disk = sample.disk.copy();
+        let mut host = Host::with(open(&disk).unwrap(), disk, &maker).await;
+        let mut running = host.pair(replaces).await;
+        // Nobody vouches for its hardware.
+        let new = NewPhone::new(&other, &stranger, &running.link);
+        let (sent, reveal) = host.claim(&new, NEW).await;
+        let found = running.found().await;
+        let asked = host.asked(&approver).await;
+        assert_eq!(
+            asked,
+            PairDevice {
+                name: "New phone".into(),
+                model: "Example 12".into(),
+                device_id: other.id().as_bytes().to_vec(),
+                code: new.code(&sent, &reveal).unwrap(),
+                replaces: replaces.map(|_| "Phone".into()),
+                warnings: found.attestation.warnings().to_vec(),
+            }
+        );
+        assert_eq!(asked.warnings.len(), 2);
+        assert_eq!(found.asked.len(), if replaces.is_none() { 2 } else { 1 });
+        // What the first phone gets.
+        host.network.connect(ConnectionId(16), &PHONE).await;
+        let first = host.network.message().await;
+        let is_asked = matches!(first, Body::Pending(_));
+        assert_eq!(is_asked, replaces.is_none(), "{first:?}");
+    }
+}
+
+/// It takes the code as well, so knowing the request's number is not enough.
+#[tokio::test]
+async fn the_passphrase_does_not_approve_a_pairing_like_another_request() {
+    let (maker, other) = (Maker::new(), new_phone());
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    host.claim(&new, NEW).await;
+    running.found().await;
+    let store = &host.pairing.store;
+    let requests = &host.network.requests;
+    let approve = |number: &str| {
+        let device = store.emergency_device().unwrap();
+        let master = store
+            .open_emergency(&device, &passphrase(PASSPHRASE))
+            .unwrap();
+        requests.approve_here(serde_json::from_str(number).unwrap(), device, master)
+    };
+    assert_eq!(requests.list().await, []);
+    assert_eq!(approve("1").await, Settlement::NotWaiting);
+    // The number is right: the next one is the second.
+    let _ticket = requests.ask(sudo()).await.unwrap();
+    assert!(matches!(approve("2").await, Settlement::Settled(_)));
+    assert!(!running.result.is_finished());
+    assert_eq!(host.phones(), 1);
+}
+
+/// It came before the window was taken, and speaks afterwards.
+#[tokio::test]
+async fn what_another_connection_says_does_not_count_for_the_new_phone() {
+    let (maker, other, mine) = (Maker::new(), new_phone(), new_phone());
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    let [stranger, third] = [ConnectionId(5), ConnectionId(6)];
+    let another = NewPhone::new(&mine, &maker, &running.link);
+    host.commitment(&another, stranger).await;
+    host.commitment(&another, third).await;
+    let (sent, reveal) = host.claim(&new, NEW).await;
+    running.found().await;
+    // Before the approval, and during the trial.
+    host.network.say(stranger, sent.request.clone()).await;
+    host.closes(stranger).await;
+    running
+        .type_in(&new.code(&sent, &reveal).unwrap(), PASSPHRASE)
+        .await;
+    let trial = host.trial().await;
+    host.network.say(third, sent.request).await;
+    host.closes(third).await;
+    let answer = new.confirm(&host.network.host, &trial);
+    host.network.say(NEW, answer).await;
+    running.end().await.unwrap();
+    assert_eq!(host.phones(), 2);
+}
+
+#[tokio::test]
+async fn it_ends_with_the_network_process() {
+    let (maker, other) = (Maker::new(), new_phone());
+    for is_approved in [false, true] {
+        let mut host = Host::new(&maker).await;
+        let mut running = host.pair(None).await;
+        let new = NewPhone::new(&other, &maker, &running.link);
+        let (sent, reveal) = host.claim(&new, NEW).await;
+        running.found().await;
+        if is_approved {
+            let code = new.code(&sent, &reveal).unwrap();
+            running.type_in(&code, PASSPHRASE).await;
+            host.trial().await;
+        }
+        host.network.vanish();
+        assert!(matches!(running.end().await, Err(PairingError::Lost)));
+        assert_eq!(host.phones(), 1);
+    }
+}
+
+/// A key from before a rotation would make the new phone useless, and it would look fine.
+#[test]
+fn no_phone_is_tried_with_a_master_key_that_is_not_the_current_one() {
+    let store = Sample::new().store;
+    let old = MasterKey::generate().unwrap();
+    let on_trial = store.wrap_for_trial(&old, OTHER_PHONE.phone.clone());
+    assert!(matches!(on_trial, Err(StoreError::OutdatedKey)));
+}
+
+#[tokio::test]
+async fn only_the_user_that_the_core_runs_as_can_run_commands() {
+    let host = Host::new(&Maker::new()).await;
+    let own = rustix::process::geteuid().as_raw();
+    for user in [own, own + 1] {
+        let path = std::env::temp_dir().join(format!("alohomora-peer-{}", uuid::Uuid::new_v4()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let stream = UnixStream::connect(&path).await;
+        std::fs::remove_file(&path).unwrap();
+        let pairing = host.pairing.clone();
+        let core = tokio::spawn(async move { commands::serve(&listener, user, pairing).await });
+        let (mut reader, mut writer) = stream.unwrap().into_split();
+        let _ = control::write(&mut writer, &Ask::Devices).await;
+        let reply = timeout(Duration::from_secs(10), control::read::<Reply>(&mut reader)).await;
+        let is_served = matches!(reply.unwrap(), Ok(Some(Reply::Devices(_))));
+        assert_eq!(is_served, user == own);
+        core.abort();
+    }
+}
+
+#[tokio::test]
+async fn it_stops_when_nobody_listens_any_more() {
+    let (maker, other) = (Maker::new(), new_phone());
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    host.claim(&new, NEW).await;
+    running.found().await;
+    running.told.close();
+    assert!(matches!(running.end().await, Err(PairingError::Stopped)));
+    // Its window is closed, so there can be another.
+    host.pair(None).await;
+    assert_eq!(host.phones(), 1);
 }

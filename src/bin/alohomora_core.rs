@@ -36,6 +36,7 @@ use pass_secret_service::{
     },
     service_manager,
 };
+use rustix::process::geteuid;
 use tokio::{
     net::UnixListener,
     signal::unix::{signal, Signal, SignalKind},
@@ -93,7 +94,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             });
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
-                never = commands::serve(&commands, pairing) => match never {},
+                never = commands::serve(&commands, geteuid().as_raw(), pairing) => match never {},
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},

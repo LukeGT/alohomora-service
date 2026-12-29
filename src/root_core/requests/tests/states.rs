@@ -31,6 +31,7 @@ fn at(time: u64) -> BootTime {
 /// The state, and everything that it wanted done, with the time in seconds.
 struct Run {
     state: RequestsState<()>,
+    is_pairing: bool,
     now: u64,
     done: Vec<(u64, Effect<()>)>,
     /// Whenever a requester was told something new.
@@ -48,6 +49,7 @@ impl Run {
     fn with(settings: Settings) -> Self {
         Self {
             state: RequestsState::new(settings),
+            is_pairing: false,
             now: 0,
             done: Vec::new(),
             told: Vec::new(),
@@ -69,7 +71,7 @@ impl Run {
     }
 
     fn step(&mut self, event: Event<()>) {
-        let effects = self.state.step(event, at(self.now));
+        let effects = self.state.step(event, self.is_pairing, at(self.now));
         for effect in effects {
             let wake = match effect {
                 Effect::Wake { wake, .. } => Some(wake),
@@ -498,6 +500,7 @@ fn one_lost_push_says_nothing_about_the_other_phone() {
             devices: [PHONE, TABLET].into(),
             prepared: (),
         },
+        false,
         at(0),
     );
     let mut steps = vec![(Event::Time, Status::Asking)];
@@ -510,7 +513,7 @@ fn one_lost_push_says_nothing_about_the_other_phone() {
         (result, status)
     }));
     for (event, expected) in steps {
-        state.step(event, at(1));
+        state.step(event, false, at(1));
         let told: Vec<_> = state.statuses(at(1)).map(|(_, (), told)| told).collect();
         assert_eq!(told, [expected]);
     }
@@ -522,7 +525,7 @@ fn the_relay_is_left_alone_until_midnight_once_the_day_is_used_up() {
     let midnight = 40 * MINUTE;
     run.ask();
     run.state
-        .step(Event::WakesUsedUp(WakeId(77), at(midnight)), at(0));
+        .step(Event::WakesUsedUp(WakeId(77), at(midnight)), false, at(0));
     run.until(30 * MINUTE);
     run.ask();
     run.until(midnight - 1);
@@ -780,11 +783,13 @@ fn a_request_can_be_answered_only_while_it_lives() {
 #[test]
 fn a_pairing_window_keeps_the_host_reachable_and_a_while_after() {
     let mut run = Run::new();
-    run.step(Event::Pairing(true));
+    run.is_pairing = true;
+    run.step(Event::WindowChanged);
     run.until(5 * MINUTE);
     assert_eq!(run.done, [(0, Effect::Listen)]);
     // Who may connect has changed with it.
-    run.step(Event::Pairing(false));
+    run.is_pairing = false;
+    run.step(Event::WindowChanged);
     run.until(HOUR);
     let end = 5 * MINUTE;
     let expected = [(end, Effect::Listen), (end + 60, Effect::Disconnect)];
@@ -792,12 +797,14 @@ fn a_pairing_window_keeps_the_host_reachable_and_a_while_after() {
 
     // A request that ends in the meantime changes nothing.
     let mut run = Run::new();
-    run.step(Event::Pairing(true));
+    run.is_pairing = true;
+    run.step(Event::WindowChanged);
     let request = run.ask_of(ALICE, &[]).unwrap();
     run.step(Event::Ended(request, Outcome::Cancelled, None));
     run.until(5 * MINUTE);
     assert!(!run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
-    // Nor does a stop leave it open.
+    // Nor does a stop leave it open. Whoever has the window closes it before that.
+    run.is_pairing = false;
     run.step(Event::Stop);
     assert!(run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
 }

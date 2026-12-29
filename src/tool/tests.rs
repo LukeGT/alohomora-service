@@ -13,7 +13,7 @@ use rustix::{
     pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
     termios::{tcsetwinsize, Winsize},
 };
-use tokio::{io::unix::AsyncFd, task::JoinHandle, time::timeout};
+use tokio::{io::unix::AsyncFd, sync::oneshot, task::JoinHandle, time::timeout};
 
 use super::*;
 
@@ -24,6 +24,7 @@ pub struct User {
     shown: String,
     seen: usize,
     command: JoinHandle<Result<String, ToolError>>,
+    interrupt: oneshot::Sender<()>,
 }
 
 /// Sends the words to the command as `sudo alohomora …` does.
@@ -48,15 +49,22 @@ impl User {
         tcsetwinsize(&screen, size).unwrap();
         fcntl_setfl(&keyboard, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
         let (args, socket) = (args(words), socket.to_owned());
-        let command =
-            tokio::spawn(
-                async move { run(args, &socket, || Terminal::new(&screen, &screen)).await },
-            );
+        let (interrupt, interrupted) = oneshot::channel();
+        let command = tokio::spawn(async move {
+            let terminal = || Terminal::new(&screen, &screen);
+            let interrupted = async {
+                if interrupted.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            run(args, &socket, terminal, interrupted).await
+        });
         Self {
             keyboard: AsyncFd::new(keyboard).unwrap(),
             shown: String::new(),
             seen: 0,
             command,
+            interrupt,
         }
     }
 
@@ -96,8 +104,11 @@ impl User {
     }
 
     pub async fn types(&mut self, text: &str) {
-        let line = format!("{text}\n");
-        rustix::io::write(self.keyboard.get_ref(), line.as_bytes()).unwrap();
+        self.presses(&format!("{text}\n"));
+    }
+
+    pub fn presses(&mut self, keys: &str) {
+        rustix::io::write(self.keyboard.get_ref(), keys.as_bytes()).unwrap();
     }
 
     /// The new passphrase, once it is on the screen. It is typed back too.
@@ -130,8 +141,24 @@ impl User {
         (self.shown, end)
     }
 
-    /// As Ctrl+C does.
-    pub fn stops(self) {
+    /// Ctrl+C. Returns what the command says to that.
+    pub async fn interrupts(self) -> String {
+        match self.is_interrupted().await {
+            Err(ToolError::Interrupted(text)) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The same, if it may just have ended.
+    pub async fn is_interrupted(mut self) -> Result<String, ToolError> {
+        let (interrupt, _) = oneshot::channel();
+        let interrupt = std::mem::replace(&mut self.interrupt, interrupt);
+        let _ = interrupt.send(());
+        self.ends().await.1
+    }
+
+    /// It is killed, and says nothing any more.
+    pub fn dies(self) {
         self.command.abort();
     }
 }
@@ -139,13 +166,76 @@ impl User {
 #[tokio::test]
 async fn it_says_what_to_do_without_a_core_or_a_terminal() {
     let nowhere = Path::new("/nonexistent/socket");
-    let end = run(args(&["devices"]), nowhere, || {
-        Err(io::ErrorKind::Other.into())
-    })
+    let terminal = || Err(io::ErrorKind::Other.into());
+    let end = run(
+        args(&["devices"]),
+        nowhere,
+        terminal,
+        std::future::pending(),
+    )
     .await;
     assert!(end.unwrap_err().to_string().contains("systemctl status"));
     let file = std::fs::File::open("/dev/null").unwrap();
     assert!(Terminal::new(&file, &file).is_err());
+}
+
+/// The phone was stored right before the core heard of Ctrl+C, and the command had not heard of that.
+#[tokio::test]
+async fn an_interrupted_command_asks_the_core_what_was_done() {
+    let id = DeviceId::from_bytes([7; 32]);
+    let paired = || Reply::Paired { id, note: None };
+    let cases = [
+        (
+            &["pair"][..],
+            Some(paired()),
+            "paired already, with the id 07070707",
+        ),
+        (
+            &["pair"],
+            Some(Reply::Failed("No.".into())),
+            "Nothing was paired",
+        ),
+        (
+            &["approve"],
+            Some(Reply::Settled(Settled::Approved)),
+            "approved already",
+        ),
+        (
+            &["approve"],
+            Some(Reply::Settled(Settled::NotWaiting)),
+            "Nothing was approved",
+        ),
+        (&["pair"], None, "does not say"),
+    ];
+    for (words, last, expected) in cases {
+        let (own, core) = UnixStream::pair().unwrap();
+        let core = tokio::spawn(async move {
+            let (mut reader, mut writer) = core.into_split();
+            while let Ok(Some(ask)) = control::read::<Ask>(&mut reader).await {
+                match (ask, &last) {
+                    (Ask::Stop, Some(last)) => {
+                        control::write(&mut writer, last).await.unwrap();
+                        control::write(&mut writer, &Reply::Stopped).await.unwrap();
+                    }
+                    // It has gone.
+                    (Ask::Stop, None) => return,
+                    (Ask::Devices, _) => {
+                        let devices = Devices {
+                            passphrase: PassphraseState::Set,
+                            phones: vec![],
+                            problems: vec![],
+                        };
+                        let reply = Reply::Devices(devices);
+                        control::write(&mut writer, &reply).await.unwrap();
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        });
+        let text = interrupt(&args(words).command, &mut Core::with(own)).await;
+        assert!(text.contains(expected), "{words:?}: {text}");
+        core.await.unwrap();
+    }
 }
 
 #[test]

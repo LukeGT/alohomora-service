@@ -516,3 +516,59 @@ fn a_local_key_that_does_not_unseal_is_never_stored() {
     assert!(disk.files().is_empty());
     assert!(disk.everything_written().is_empty());
 }
+
+/// Nobody can tell what a record is that cannot be read. So it stays, unless there is another
+/// emergency passphrase for certain.
+#[test]
+fn the_last_emergency_passphrase_cannot_be_removed_whatever_its_file_says() {
+    for is_damaged in [true, false] {
+        let Sample {
+            store,
+            disk,
+            emergency: id,
+            ..
+        } = Sample::new();
+        let master = PHONE.unlock(&store).unwrap();
+        store
+            .add_device(&master, OTHER_PHONE.new_device(), None)
+            .unwrap();
+        assert!(matches!(
+            store.revoke_device(&id),
+            Err(StoreError::OnlyReplaceable)
+        ));
+        assert_eq!(store.emergency_device().unwrap(), id);
+        let path = device_path(&id);
+        if is_damaged {
+            disk.put(&path, "damaged");
+        } else {
+            disk.fail_reads(Some(&path), 0, usize::MAX);
+        }
+        let contents = disk.contents(&path);
+        assert!(matches!(
+            store.emergency_device(),
+            Err(StoreError::UnreadablePassphrase)
+        ));
+        assert!(matches!(
+            store.revoke_device(&id),
+            Err(StoreError::MayBePassphrase)
+        ));
+        // A phone is known to be one, and can go as long as another one is left.
+        store.revoke_device(&OTHER_PHONE.id()).unwrap();
+        assert!(matches!(
+            store.revoke_device(&PHONE.id()),
+            Err(StoreError::LastDevice)
+        ));
+        assert_eq!(disk.contents(&path), contents);
+
+        // With another one, it can go.
+        let new = store.add_device(&master, emergency("new"), None).unwrap();
+        store.revoke_device(&id).unwrap();
+        assert!(!disk.files().contains(&path));
+        assert_eq!(store.emergency_device().unwrap(), new);
+    }
+    let store = create(&SimDisk::default()).unwrap();
+    assert!(matches!(
+        store.emergency_device(),
+        Err(StoreError::NotSetUp)
+    ));
+}

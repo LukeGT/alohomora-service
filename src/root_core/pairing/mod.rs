@@ -44,7 +44,7 @@ use super::{
         message::{payload, text, Kind, Prepared},
         Approval, Ended, NoWindow, Question, RequesterProcess, Requests, Status, Ticket, Window,
     },
-    store::{Attestation, Device, Phone, Store},
+    store::{apart, Attestation, Device, Phone, Store},
     StoreError,
 };
 use crate::boundary::{FirebaseId, Payload, RelayName};
@@ -171,8 +171,8 @@ struct Run<'a> {
 }
 
 impl<D: Disk + Send + Sync + 'static> Pairing<D> {
-    /// Pairs one phone. `typed` is what the user types; it closes if the command ends. If this is
-    /// dropped, nothing was paired, unless the phone was stored at that very moment.
+    /// Pairs one phone. `typed` is what the user types. **It stops if the other end of `tell` is
+    /// closed**, and the result says whether that was in time. Dropping this instead leaves that open.
     pub async fn run(
         &self,
         wanted: Wanted,
@@ -196,6 +196,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         let (paired, link, connection) = tokio::select! {
             result = self.exchange(&mut run, &secret, &mut typed) => result?,
             _ = too_late => return Err(PairingError::TooLate),
+            () = tell.closed() => return Err(PairingError::Stopped),
         };
         // It is stored. If the phone does not hear this, it finds out when it connects again (7.2).
         if let Some(complete) = payload(Body::PairComplete(PairComplete {})) {
@@ -604,30 +605,17 @@ fn requester(command: Pid) -> Requester {
     }
 }
 
-/// The emergency device's id, and the master key that its passphrase opened. This takes a second and
-/// 256 MiB, in a thread of its own.
+/// The emergency device's id, and the master key that its passphrase opened.
 pub async fn open_emergency<D: Disk + Send + Sync + 'static>(
     store: &Arc<Store<D>>,
     passphrase: Passphrase,
 ) -> Result<(DeviceId, MasterKey), StoreError> {
     let store = store.clone();
-    let opened = tokio::task::spawn_blocking(move || {
-        let id = emergency_device(&store)?;
+    apart(move || {
+        let id = store.emergency_device()?;
         Ok((id, store.open_emergency(&id, &passphrase)?))
-    });
-    opened
-        .await
-        .map_err(|_| StoreError::Closed)
-        .and_then(|opened| opened)
-}
-
-pub fn emergency_device<D: Disk>(store: &Store<D>) -> Result<DeviceId, StoreError> {
-    let devices = store.devices()?.into_iter();
-    let mut emergency = devices.filter(|(_, device)| matches!(device, Device::Emergency { .. }));
-    let (id, _) = emergency
-        .next()
-        .ok_or(StoreError::NotFound("emergency passphrase"))?;
-    Ok(id)
+    })
+    .await
 }
 
 async fn ended_by(ticket: &mut Option<Ticket>) -> (Ended, Option<DeviceId>) {

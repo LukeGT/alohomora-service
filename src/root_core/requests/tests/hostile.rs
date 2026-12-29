@@ -106,6 +106,12 @@ impl Hostile {
         .await;
     }
 
+    /// The network process is gone, and the connection with it.
+    pub fn vanish(&mut self) {
+        let (gone, _) = UnixStream::pair().unwrap();
+        self.stream = gone;
+    }
+
     /// What the core has for the phone next, passing over anything else.
     pub async fn message(&mut self) -> Body {
         loop {

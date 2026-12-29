@@ -289,6 +289,29 @@ mod tests {
     }
 
     #[test]
+    fn hardware_is_shown_with_every_warning() {
+        let shows = |level| {
+            hardware(&Attestation::Verified {
+                level,
+                patch_level: 202_601,
+            })
+        };
+        assert_eq!(
+            shows(SecurityLevel::StrongBox),
+            ["Keys in a security chip (StrongBox), checked. Security update of 2026-01."]
+        );
+        assert_eq!(
+            shows(SecurityLevel::TrustedEnvironment),
+            ["Keys in secure hardware (TEE), checked. Security update of 2026-01."]
+        );
+        let warnings = vec!["One.".to_owned(), "\x1bTwo.".to_owned()];
+        assert_eq!(
+            hardware(&Attestation::Failed { warnings }),
+            ["Warning: One.", "Warning: \\u{1b}Two."]
+        );
+    }
+
+    #[test]
     fn a_qr_code_is_shown_only_if_it_fits() {
         let text = "x".repeat(150);
         assert_eq!(qr_code(&text, 40), None);

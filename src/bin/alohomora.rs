@@ -9,7 +9,7 @@ use std::{
 use pass_secret_service::{
     control::SOCKET_NAME,
     root_core::process::protect_memory,
-    tool::{self, Args, Terminal},
+    tool::{self, Args, Terminal, ToolError},
 };
 
 /// `RuntimeDirectory=` of the core's unit.
@@ -21,7 +21,7 @@ const INTERRUPTED: u8 = 130;
 async fn main() -> ExitCode {
     let args: Args = argh::from_env();
     if !rustix::process::geteuid().is_root() {
-        eprintln!("{}", tool::ToolError::NotRoot);
+        eprintln!("{}", ToolError::NotRoot);
         return ExitCode::FAILURE;
     }
     // The passphrase passes through here.
@@ -30,24 +30,27 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let socket = PathBuf::from(DIRECTORY).join(SOCKET_NAME);
-    let run = tool::run(args, &socket, || Terminal::new(&stdin(), &stdout()));
-    tokio::select! {
-        result = run => match result {
-            Ok(text) => {
-                if !text.is_empty() {
-                    println!("{text}");
-                }
-                ExitCode::SUCCESS
+    let terminal = || Terminal::new(&stdin(), &stdout());
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // Then Ctrl+C ends the program by itself.
+            std::future::pending::<()>().await;
+        }
+    };
+    match tool::run(args, &socket, terminal, interrupted).await {
+        Ok(text) => {
+            if !text.is_empty() {
+                println!("{text}");
             }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        },
-        // Dropping the rest restores the terminal, and the core closes a pairing window.
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!();
+            ExitCode::SUCCESS
+        }
+        Err(ToolError::Interrupted(text)) => {
+            eprintln!("\n{text}");
             ExitCode::from(INTERRUPTED)
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
         }
     }
 }

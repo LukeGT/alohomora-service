@@ -14,18 +14,21 @@ mod terminal;
 pub(crate) mod tests;
 mod words;
 
-use std::{io, path::Path, time::Duration};
+use std::{future::Future, io, path::Path, time::Duration};
 
 use argh::FromArgs;
-use tokio::net::{
-    unix::{OwnedReadHalf, OwnedWriteHalf},
-    UnixStream,
+use tokio::{
+    net::{unix::OwnedWriteHalf, UnixStream},
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
 };
 use zeroize::Zeroizing;
 
+use self::terminal::Hidden;
 pub use self::terminal::Terminal;
 use crate::{
-    control::{self, Ask, Devices, PhoneInfo, Reply, Settled, Typed, Waiting},
+    control::{self, Ask, Devices, PassphraseState, PhoneInfo, Reply, Settled, Typed, Waiting},
     root_core::{ids::DeviceId, requests::Status, store::Attestation},
 };
 
@@ -105,6 +108,9 @@ pub enum ToolError {
     OutOfPlace,
     #[error("{0}")]
     Failed(String),
+    /// By Ctrl+C, with what had come of it by then.
+    #[error("{0}")]
+    Interrupted(String),
     #[error("{0}")]
     Io(#[from] io::Error),
 }
@@ -115,8 +121,10 @@ fn failed(text: impl Into<String>) -> ToolError {
 
 /// A connection to the core, for as long as the command runs.
 struct Core {
-    reader: OwnedReadHalf,
+    /// From a task of its own: half of a reply would be lost if whoever waits for it were dropped.
+    replies: mpsc::Receiver<Reply>,
     writer: OwnedWriteHalf,
+    _reading: JoinSet<()>,
 }
 
 impl Core {
@@ -126,8 +134,25 @@ impl Core {
             io::ErrorKind::PermissionDenied => ToolError::NotRoot,
             _ => ToolError::NoCore,
         })?;
-        let (reader, writer) = stream.into_split();
-        Ok(Self { reader, writer })
+        Ok(Self::with(stream))
+    }
+
+    fn with(stream: UnixStream) -> Self {
+        let (mut reader, writer) = stream.into_split();
+        let (give, replies) = mpsc::channel(8);
+        let mut reading = JoinSet::new();
+        reading.spawn(async move {
+            while let Ok(Some(reply)) = control::read(&mut reader).await {
+                if give.send(reply).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            replies,
+            writer,
+            _reading: reading,
+        }
     }
 
     async fn say(&mut self, ask: &Ask) -> Result<(), ToolError> {
@@ -135,9 +160,21 @@ impl Core {
         said.map_err(|_| ToolError::CoreGone)
     }
 
+    /// It can be dropped while it waits.
     async fn hear(&mut self) -> Result<Reply, ToolError> {
-        let reply = control::read(&mut self.reader).await;
-        reply.ok().flatten().ok_or(ToolError::CoreGone)
+        self.replies.recv().await.ok_or(ToolError::CoreGone)
+    }
+
+    /// Ends what is in progress, and returns what the core still had to say of it.
+    async fn stop(&mut self) -> Result<Vec<Reply>, ToolError> {
+        self.say(&Ask::Stop).await?;
+        let mut said = Vec::new();
+        loop {
+            match self.hear().await? {
+                Reply::Stopped => return Ok(said),
+                reply => said.push(reply),
+            }
+        }
     }
 
     async fn ask(&mut self, ask: &Ask) -> Result<Reply, ToolError> {
@@ -156,43 +193,120 @@ impl Core {
     }
 }
 
-/// Runs one command, and returns what is left to print. `terminal` opens the user's terminal, for the commands that need one.
+/// Runs one command, and returns what is left to print. `terminal` opens the user's terminal, for the
+/// commands that need one. `interrupted` returns when the user presses Ctrl+C.
 pub async fn run(
     args: Args,
     socket: &Path,
     terminal: impl Fn() -> io::Result<Terminal>,
+    interrupted: impl Future<Output = ()>,
 ) -> Result<String, ToolError> {
     let mut core = Core::connect(socket).await?;
-    let done = match args.command {
-        Command::SetUp(SetUp { name }) => set_up(&mut core, &terminal()?, name).await,
+    let done = tokio::select! {
+        done = run_command(&args.command, &mut core, terminal) => Some(done),
+        () = interrupted => None,
+    };
+    match done {
+        Some(done) => done,
+        // The command was dropped, so the terminal is as it was before.
+        None => Err(ToolError::Interrupted(
+            interrupt(&args.command, &mut core).await,
+        )),
+    }
+}
+
+async fn run_command(
+    command: &Command,
+    core: &mut Core,
+    terminal: impl Fn() -> io::Result<Terminal>,
+) -> Result<String, ToolError> {
+    let done = match command {
+        Command::SetUp(SetUp { name }) => set_up(core, &terminal()?, name.as_deref()).await,
         Command::Pair(Pair { name, replaces }) => {
             let terminal = terminal()?;
             let devices = core.devices().await?;
-            let replaces = replaces.map(|phone| find(&devices.phones, &phone));
+            let replaces = replaces.as_deref();
+            let replaces = replaces.map(|phone| find(&devices.phones, phone));
             let replaces = replaces.transpose()?;
-            pair(&mut core, &terminal, name, replaces, None).await
+            pair(core, &terminal, name.as_deref(), replaces, None).await
         }
         Command::Devices(ListDevices {}) => return Ok(list(&core.devices().await?)),
-        Command::Revoke(Revoke { phone }) => return revoke(&mut core, &phone).await,
-        Command::Passphrase(ReplacePassphrase {}) => {
-            replace_passphrase(&mut core, &terminal()?).await
-        }
-        Command::Approve(Approve {}) => approve(&mut core, &terminal()?).await,
+        Command::Revoke(Revoke { phone }) => return revoke(core, phone).await,
+        Command::Passphrase(ReplacePassphrase {}) => replace_passphrase(core, &terminal()?).await,
+        Command::Approve(Approve {}) => approve(core, &terminal()?).await,
     };
     done.map(|()| String::new())
 }
 
+/// Stops what the core is doing for this command, and says what had come of it. The core knows that,
+/// and the command does not: the last step may just have happened.
+async fn interrupt(command: &Command, core: &mut Core) -> String {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    let said = match timeout(PATIENCE, core.stop()).await {
+        Ok(Ok(said)) => said,
+        _ => {
+            return "Stopped, but the Alohomora service does not say what had been done by then.\n\
+                    To see the paired phones, run: sudo alohomora devices"
+                .to_owned();
+        }
+    };
+    let is_done = said.iter().any(|reply| matches!(reply, Reply::Done { .. }));
+    match command {
+        Command::SetUp(_) | Command::Pair(_) => {
+            let paired = said.iter().find_map(|reply| match reply {
+                Reply::Paired { id, .. } => Some(id),
+                _ => None,
+            });
+            match paired {
+                Some(id) => format!(
+                    "Stopped, but the phone was paired already, with the id {}.\n\
+                     To remove it, run: sudo alohomora revoke {0}",
+                    short(id)
+                ),
+                None => match core.devices().await {
+                    Ok(devices) if devices.passphrase == PassphraseState::NotSetUp => {
+                        "Stopped. Nothing was set up.".to_owned()
+                    }
+                    _ => "Stopped. Nothing was paired. To pair a phone, run: sudo alohomora pair"
+                        .to_owned(),
+                },
+            }
+        }
+        Command::Passphrase(_) if is_done => {
+            "Stopped, but the new passphrase was set already. The old one no longer works.".into()
+        }
+        Command::Passphrase(_) => {
+            "Stopped. Your passphrase is still the one from before.".to_owned()
+        }
+        Command::Approve(_) => {
+            let is_approved = |reply: &Reply| matches!(reply, Reply::Settled(Settled::Approved));
+            if said.iter().any(is_approved) {
+                "Stopped, but the request was approved already.".to_owned()
+            } else {
+                "Stopped. Nothing was approved.".to_owned()
+            }
+        }
+        Command::Revoke(_) if is_done => "Stopped, but the phone was removed already.".to_owned(),
+        Command::Revoke(_) | Command::Devices(_) => "Stopped. Nothing was changed.".to_owned(),
+    }
+}
+
+/// How a phone's id is shown. [`find`] takes it.
+fn short(id: &DeviceId) -> String {
+    id.to_string()[..8].to_owned()
+}
+
 // ---- Setting up ----
 
-async fn set_up(
-    core: &mut Core,
-    terminal: &Terminal,
-    name: Option<String>,
-) -> Result<(), ToolError> {
-    if core.devices().await?.is_set_up {
-        return Err(failed(
-            "Alohomora is set up already. To pair a phone, run: sudo alohomora pair",
-        ));
+async fn set_up(core: &mut Core, terminal: &Terminal, name: Option<&str>) -> Result<(), ToolError> {
+    match core.devices().await?.passphrase {
+        PassphraseState::NotSetUp => {}
+        PassphraseState::Set => {
+            return Err(failed(
+                "Alohomora is set up already. To pair a phone, run: sudo alohomora pair",
+            ));
+        }
+        unreadable @ PassphraseState::Unreadable => return require(unreadable),
     }
     terminal.say("Step 1 of 2: your emergency passphrase")?;
     terminal.say("It approves requests when no phone is at hand. You cannot do without one.")?;
@@ -205,6 +319,12 @@ async fn set_up(
     terminal.say("")?;
     terminal.say("Step 2 of 2: your phone")?;
     pair(core, terminal, name, None, Some(passphrase)).await
+}
+
+fn require(passphrase: PassphraseState) -> Result<(), ToolError> {
+    passphrase
+        .problem()
+        .map_or(Ok(()), |text| Err(failed(text)))
 }
 
 /// Shows a new passphrase once, and has it typed back.
@@ -223,8 +343,8 @@ async fn new_passphrase(terminal: &Terminal) -> Result<Zeroizing<String>, ToolEr
     terminal.line().await?;
     drop(shown);
     for left in (0..TRIES).rev() {
-        terminal.ask("Type it to check it (it stays hidden):")?;
-        if words::tidy(&terminal.hidden_line().await?) == passphrase {
+        let question = "Type it to check it (it stays hidden):";
+        if words::tidy(&terminal.ask_hidden(question).await?) == passphrase {
             return Ok(passphrase);
         }
         if left > 0 {
@@ -237,13 +357,9 @@ async fn new_passphrase(terminal: &Terminal) -> Result<Zeroizing<String>, ToolEr
 }
 
 async fn replace_passphrase(core: &mut Core, terminal: &Terminal) -> Result<(), ToolError> {
-    if !core.devices().await?.is_set_up {
-        return Err(failed(
-            "There is no passphrase yet. Run: sudo alohomora setup",
-        ));
-    }
-    terminal.ask("Your present emergency passphrase (it stays hidden):")?;
-    let present = words::tidy(&terminal.hidden_line().await?);
+    require(core.devices().await?.passphrase)?;
+    let question = "Your present emergency passphrase (it stays hidden):";
+    let present = words::tidy(&terminal.ask_hidden(question).await?);
     let new = new_passphrase(terminal).await?;
     let ask = Ask::ReplacePassphrase {
         present: Typed(present),
@@ -272,13 +388,15 @@ fn say_note(terminal: &Terminal, note: Option<String>) -> Result<(), ToolError> 
 // ---- Pairing ----
 
 /// What the terminal waits for the user to type.
-enum Typing {
+enum Typing<'a> {
     Nothing,
     /// Enter, to use the passphrase instead of another phone.
     Enter,
     Code,
     Passphrase {
         code: String,
+        /// Kept for all of it. Hiding it anew would forget what was typed by then.
+        hidden: Hidden<'a>,
     },
 }
 
@@ -286,41 +404,29 @@ enum Typing {
 async fn pair(
     core: &mut Core,
     terminal: &Terminal,
-    host_name: Option<String>,
+    host_name: Option<&str>,
     replaces: Option<DeviceId>,
     passphrase: Option<Zeroizing<String>>,
 ) -> Result<(), ToolError> {
     let ask = Ask::Pair {
-        host_name: host_name.unwrap_or_else(own_name),
+        host_name: host_name.map_or_else(own_name, ToOwned::to_owned),
         replaces,
     };
     core.say(&ask).await?;
     let mut typing = Typing::Nothing;
-    // A reply is read in parts, so what waits for one must not be dropped when the user types.
-    let (tell, mut replies) = tokio::sync::mpsc::channel(8);
-    let Core { reader, writer } = core;
-    let reading = async {
-        loop {
-            let reply = control::read(reader).await.ok().flatten();
-            let is_end = reply.is_none();
-            if tell.send(reply).await.is_err() || is_end {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
     let conversation = async {
         loop {
             let typed = async {
                 match &typing {
                     Typing::Nothing => std::future::pending().await,
-                    Typing::Enter | Typing::Code => terminal.line().await,
-                    Typing::Passphrase { .. } => terminal.hidden_line().await,
+                    Typing::Enter | Typing::Code | Typing::Passphrase { .. } => {
+                        terminal.line().await
+                    }
                 }
             };
             tokio::select! {
-                reply = replies.recv() => {
-                    let reply = reply.flatten().ok_or(ToolError::CoreGone)?;
-                    match hear(terminal, reply, &mut typing)? {
+                reply = core.hear() => {
+                    match hear(terminal, reply?, &mut typing)? {
                         Heard::More => {}
                         Heard::Paired => return Ok(()),
                     }
@@ -341,30 +447,27 @@ async fn pair(
                                 Typing::Code
                             } else if let Some(passphrase) = &passphrase {
                                 let passphrase = Typed(passphrase.clone());
-                                say(writer, Ask::ApprovePairing { code, passphrase }).await?;
+                                core.say(&Ask::ApprovePairing { code, passphrase }).await?;
                                 Typing::Nothing
                             } else {
+                                let hidden = terminal.hide()?;
                                 ask_passphrase(terminal)?;
-                                Typing::Passphrase { code }
+                                Typing::Passphrase { code, hidden }
                             }
                         }
-                        Typing::Passphrase { code } => {
+                        Typing::Passphrase { code, hidden } => {
                             let passphrase = Typed(words::tidy(&line));
-                            terminal.say("Checking...")?;
+                            terminal.say("\nChecking...")?;
                             let ask = Ask::ApprovePairing { code: code.clone(), passphrase };
-                            say(writer, ask).await?;
-                            Typing::Passphrase { code }
+                            core.say(&ask).await?;
+                            Typing::Passphrase { code, hidden }
                         }
                     };
                 }
             }
         }
     };
-    let result = tokio::select! {
-        result = conversation => result,
-        () = reading => Err(ToolError::CoreGone),
-    };
-    result.map_err(|error| match error {
+    conversation.await.map_err(|error| match error {
         ToolError::Failed(text) => ToolError::Failed(format!(
             "{text}\nNothing was paired. To try again with a new code, run: sudo alohomora pair"
         )),
@@ -378,11 +481,6 @@ async fn pair(
     })
 }
 
-async fn say(writer: &mut OwnedWriteHalf, ask: Ask) -> Result<(), ToolError> {
-    let said = control::write(writer, &ask).await;
-    said.map_err(|_| ToolError::CoreGone)
-}
-
 fn ask_passphrase(terminal: &Terminal) -> io::Result<()> {
     terminal.ask("Your emergency passphrase (it stays hidden):")
 }
@@ -393,7 +491,7 @@ enum Heard {
 }
 
 /// One thing that the core says during a pairing.
-fn hear(terminal: &Terminal, reply: Reply, typing: &mut Typing) -> Result<Heard, ToolError> {
+fn hear(terminal: &Terminal, reply: Reply, typing: &mut Typing<'_>) -> Result<Heard, ToolError> {
     match reply {
         Reply::Link(link) => {
             terminal
@@ -469,7 +567,7 @@ fn hear(terminal: &Terminal, reply: Reply, typing: &mut Typing) -> Result<Heard,
             terminal.say("")?;
             terminal.say(&format!(
                 "Done. The phone is paired, with the id {}.",
-                &id.to_string()[..8]
+                short(&id)
             ))?;
             say_note(terminal, note)?;
             return Ok(Heard::Paired);
@@ -540,17 +638,14 @@ fn find(phones: &[PhoneInfo], wanted: &str) -> Result<DeviceId, ToolError> {
 
 fn list(devices: &Devices) -> String {
     let mut lines = Vec::new();
-    if devices.is_set_up {
-        if devices.phones.is_empty() {
-            lines.push("No phone is paired. To pair one, run: sudo alohomora pair".to_owned());
-        } else {
-            lines.push("Paired phones:".to_owned());
-        }
+    if !devices.phones.is_empty() {
+        lines.push("Paired phones:".to_owned());
         lines.extend(devices.phones.iter().map(show::phone));
-        lines.push("Emergency passphrase: set".to_owned());
-    } else {
-        lines.push("Alohomora is not set up yet. Run: sudo alohomora setup".to_owned());
+    } else if devices.passphrase == PassphraseState::Set {
+        lines.push("No phone is paired. To pair one, run: sudo alohomora pair".to_owned());
     }
+    let problem = devices.passphrase.problem();
+    lines.push(problem.unwrap_or_else(|| "Emergency passphrase: set".to_owned()));
     if !devices.problems.is_empty() {
         lines.push("Problems with the store:".to_owned());
     }
@@ -560,14 +655,23 @@ fn list(devices: &Devices) -> String {
 }
 
 async fn revoke(core: &mut Core, phone: &str) -> Result<String, ToolError> {
-    let device = find(&core.devices().await?.phones, phone)?;
+    let phones = core.devices().await?.phones;
+    let device = find(&phones, phone)?;
     core.ask(&Ask::Revoke { device }).await?;
+    let name = match phones.iter().find(|phone| phone.id == device) {
+        Some(phone) => show::phone_name(&phone.name, &phone.model),
+        None => format!("the device {}, which could not be read", short(&device)),
+    };
     let mut lines = vec![
-        "Removed. That phone can approve nothing any more.",
-        "Old backups still contain it, so replace them.",
+        format!("Removed: {name}. It can approve nothing any more."),
+        "Old backups still contain it, so replace them.".to_owned(),
+        "If it was lost or stolen, the master key should be changed too. This version of Alohomora \
+         cannot do that."
+            .to_owned(),
     ];
     if core.devices().await?.phones.is_empty() {
-        lines.push("No phone is paired now. Only your emergency passphrase can approve.");
+        let text = "No phone is paired now. Only your emergency passphrase can approve.";
+        lines.push(text.to_owned());
     }
     Ok(lines.join("\n"))
 }
@@ -614,10 +718,11 @@ async fn approve(core: &mut Core, terminal: &Terminal) -> Result<(), ToolError> 
     }
     terminal.say("")?;
     loop {
-        terminal.ask("To approve it, type your emergency passphrase (Ctrl+C stops):")?;
+        let question = "To approve it, type your emergency passphrase (Ctrl+C stops):";
+        let passphrase = words::tidy(&terminal.ask_hidden(question).await?);
         let ask = Ask::Approve {
             request: *number,
-            passphrase: Typed(words::tidy(&terminal.hidden_line().await?)),
+            passphrase: Typed(passphrase),
         };
         match core.ask(&ask).await? {
             Reply::WrongPassphrase => {

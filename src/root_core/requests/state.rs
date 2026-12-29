@@ -127,8 +127,8 @@ pub enum Event<P> {
     /// A denial that also blocks the user.
     DeniedAndBlocked(RequestNumber, DeviceId),
     Unblock(u32),
-    /// A pairing window opened or closed (7.1).
-    Pairing(bool),
+    /// The pairing window opened or closed (7.1), as [`RequestsState::step`] is told.
+    WindowChanged,
     /// This device is not paired any more.
     Removed(DeviceId),
     LinkUp,
@@ -233,8 +233,6 @@ pub struct RequestsState<P> {
     /// became of a farewell.
     wakes: BTreeMap<WakeId, (RequestNumber, DeviceId)>,
     no_wakes_until: Option<BootTime>,
-    /// A pairing window is open, so the host has to be reachable as if a request waited.
-    is_pairing: bool,
     reach: Reach,
 }
 
@@ -261,7 +259,6 @@ impl<P> RequestsState<P> {
             users: BTreeMap::new(),
             wakes: BTreeMap::new(),
             no_wakes_until: None,
-            is_pairing: false,
             reach: Reach::Nobody,
         }
     }
@@ -308,14 +305,16 @@ impl<P> RequestsState<P> {
         Some(&self.requests.get(&request)?.prepared)
     }
 
-    pub fn step(&mut self, event: Event<P>, now: BootTime) -> Vec<Effect<P>> {
+    /// While a pairing window is open (`is_pairing`), the host has to be reachable as if a request
+    /// waited.
+    pub fn step(&mut self, event: Event<P>, is_pairing: bool, now: BootTime) -> Vec<Effect<P>> {
         let mut effects = Vec::new();
         self.forget(now);
-        self.apply(event, now, &mut effects);
+        self.apply(event, is_pairing, now, &mut effects);
         self.expire(now, &mut effects);
         self.wake(now, &mut effects);
         self.say_farewell(now, &mut effects);
-        self.change_reach(now, &mut effects);
+        self.change_reach(is_pairing, now, &mut effects);
         effects
     }
 
@@ -336,7 +335,13 @@ impl<P> RequestsState<P> {
         self.no_wakes_until = self.no_wakes_until.filter(|until| *until > now);
     }
 
-    fn apply(&mut self, event: Event<P>, now: BootTime, effects: &mut Vec<Effect<P>>) {
+    fn apply(
+        &mut self,
+        event: Event<P>,
+        is_pairing: bool,
+        now: BootTime,
+        effects: &mut Vec<Effect<P>>,
+    ) {
         match event {
             Event::Asked {
                 uid,
@@ -367,9 +372,8 @@ impl<P> RequestsState<P> {
                     effects,
                 );
             }
-            Event::Pairing(is_open) => {
-                self.is_pairing = is_open;
-                if is_open {
+            Event::WindowChanged => {
+                if is_pairing {
                     self.reach = Reach::WhilePending;
                 }
                 if self.reach != Reach::Nobody {
@@ -399,7 +403,6 @@ impl<P> RequestsState<P> {
             Event::LinkDown => self.connections.clear(),
             Event::Stop => {
                 self.end_all(|_| true, Outcome::Cancelled, now, effects);
-                self.is_pairing = false;
                 self.reach = Reach::Until(now);
             }
             Event::Connected(connection, device) => {
@@ -685,9 +688,9 @@ impl<P> RequestsState<P> {
         }
     }
 
-    fn change_reach(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
+    fn change_reach(&mut self, is_pairing: bool, now: BootTime, effects: &mut Vec<Effect<P>>) {
         self.reach = match self.reach {
-            Reach::WhilePending if self.requests.is_empty() && !self.is_pairing => {
+            Reach::WhilePending if self.requests.is_empty() && !is_pairing => {
                 Reach::Until(now + self.settings.times.linger)
             }
             Reach::Until(until) if until <= now => {

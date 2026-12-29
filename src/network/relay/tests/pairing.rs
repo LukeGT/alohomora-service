@@ -40,6 +40,9 @@ with_each_relay!(
     a_second_device_in_the_window_is_refused,
     a_connection_that_drops_ends_it_at_every_step,
     a_command_that_ends_closes_the_window,
+    an_interrupted_command_says_what_was_paired,
+    what_a_phone_does_leaves_the_passphrase_alone,
+    a_passphrase_that_cannot_be_read_is_never_lost,
     a_core_that_restarts_ends_it,
     a_phone_that_does_not_hear_the_end_finds_out,
     a_phone_replaces_another_one,
@@ -236,6 +239,13 @@ async fn a_phone_approves_another_one(kind: Kind) {
     let (screen, end) = user.ends().await;
     end.unwrap();
     print_screen("second phone", &screen);
+    for line in [
+        "Connected: Tablet (Example 12)",
+        "  Keys in a security chip (StrongBox), checked. Security update of 2026-11.",
+        "Approved by: Phone",
+    ] {
+        assert!(screen.contains(&format!("{line}\r\n")), "no {line:?}");
+    }
     // It is not typed in the terminal as well.
     assert!(!screen.contains("Type the code"));
     assert_eq!(world.phones().len(), 2);
@@ -375,12 +385,124 @@ async fn a_command_that_ends_closes_the_window(kind: Kind) {
             assert_eq!(approve_on(&world, &joined.code).await, Outcome::Approved);
             joined.trial().await;
         }
-        user.stops();
+        user.dies();
         assert!(joined.session.next().await.is_none());
         assert_eq!(world.phones(), ["Phone"]);
     }
     let mut session = world.way.connect(&PHONE).await.unwrap();
     assert!(session.list().await.is_empty());
+}
+
+async fn an_interrupted_command_says_what_was_paired(kind: Kind) {
+    let store = create(&Default::default()).unwrap();
+    let world = World::with(kind, store, settings(), None).await;
+    let mut user = world.runs(&["setup"]);
+    user.sees("Press Enter to see it.").await;
+    assert!(user.interrupts().await.contains("Nothing was set up"));
+    let mut user = world.runs(&["setup"]);
+    user.makes_passphrase().await;
+    user.scans().await;
+    // From here on it is another command.
+    let text = user.interrupts().await;
+    assert!(text.contains("Nothing was paired"), "{text}");
+    assert!(text.contains("alohomora pair"), "{text}");
+
+    let world = World::new(kind).await;
+    let phone = new_phone("Tablet");
+    let mut user = world.runs(&["pair"]);
+    let link = user.scans().await;
+    let mut joined = world.joins(&phone, &link).await;
+    user.sees("Now approve it").await;
+    let text = user.interrupts().await;
+    assert!(text.contains("Nothing was paired"), "{text}");
+    assert!(joined.session.next().await.is_none());
+    assert_eq!(world.phones(), ["Phone"]);
+
+    // In the very moment in which the phone confirms, it is one or the other, and what it says holds.
+    let mut user = world.runs(&["pair"]);
+    let link = user.scans().await;
+    let mut joined = world.joins(&phone, &link).await;
+    user.sees("Now approve it").await;
+    assert_eq!(approve_on(&world, &joined.code).await, Outcome::Approved);
+    let trial = joined.trial().await;
+    let answer = joined.new.confirm(&world.way.host, &trial);
+    joined.session.say(answer).await;
+    let says_paired = match user.is_interrupted().await {
+        Ok(_) => true,
+        Err(ToolError::Interrupted(text)) => text.contains("paired already"),
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(world.phones().len(), if says_paired { 2 } else { 1 });
+}
+
+/// The phone fetches the request while the user is typing.
+async fn what_a_phone_does_leaves_the_passphrase_alone(kind: Kind) {
+    let world = World::new(kind).await;
+    let phone = new_phone("Tablet");
+    let mut user = world.runs(&["pair"]);
+    let link = user.scans().await;
+    let mut joined = world.joins(&phone, &link).await;
+    user.sees("Press Enter to use your emergency passphrase.")
+        .await;
+    user.types("").await;
+    user.sees("shows:").await;
+    user.types(&joined.code).await;
+    user.sees("(it stays hidden):").await;
+    let (first, rest) = PASSPHRASE.split_at(5);
+    user.presses(first);
+    let mut session = world.way.connect(&PHONE).await.unwrap();
+    session.fetch().await;
+    sleep(Duration::from_millis(500)).await;
+    user.types(rest).await;
+    joined.confirms(&world).await;
+    let (screen, end) = user.ends().await;
+    end.unwrap();
+    assert!(!screen.contains("Try again"), "{screen}");
+    assert!(!screen.contains(PASSPHRASE), "{screen}");
+}
+
+/// Whether its record is damaged, or intact and the disk does not give it.
+async fn a_passphrase_that_cannot_be_read_is_never_lost(kind: Kind) {
+    for is_damaged in [true, false] {
+        let Sample {
+            store,
+            disk,
+            emergency,
+            ..
+        } = Sample::new();
+        let path = device_path(&emergency);
+        let world = World::with(kind, store, settings(), None).await;
+        if is_damaged {
+            disk.put(&path, "damaged");
+        } else {
+            disk.fail_reads(Some(&path), 0, usize::MAX);
+        }
+        let contents = disk.contents(&path);
+        let id = emergency.to_string();
+        for command in [
+            &["devices"][..],
+            &["pair"],
+            &["setup"],
+            &["passphrase"],
+            &["revoke", &id],
+            &["revoke", "Phone"],
+        ] {
+            let (_, end) = world.runs(command).ends().await;
+            let text = end.unwrap_or_else(|error| error.to_string());
+            assert!(text.contains("cannot be read"), "{command:?}: {text}");
+            // The way out, and not one that is refused.
+            assert!(text.contains("from a backup"), "{command:?}: {text}");
+            assert!(!text.contains("alohomora setup"), "{command:?}: {text}");
+            assert_eq!(disk.contents(&path), contents, "{command:?}");
+        }
+        assert_eq!(world.phones(), ["Phone"]);
+        // Trying again helps if it was only the disk.
+        if !is_damaged {
+            disk.fail_reads(None, 0, 0);
+            let (_, end) = world.runs(&["devices"]).ends().await;
+            assert!(end.unwrap().contains("Emergency passphrase: set"));
+        }
+    }
 }
 
 async fn a_core_that_restarts_ends_it(kind: Kind) {
@@ -464,7 +586,7 @@ async fn a_key_may_take_half_a_minute(kind: Kind) {
     session.say(new.request(&commit).request).await;
     assert!(matches!(session.next().await, Some(Body::PairReveal(_))));
     user.sees("Now approve it").await;
-    user.stops();
+    user.dies();
 }
 
 async fn it_ends_after_its_time(kind: Kind) {
@@ -536,8 +658,8 @@ async fn the_passphrase_approves_a_request(kind: Kind) {
     pairing.sees("Now approve it").await;
     let mut user = world.runs(&["approve"]);
     user.sees("Nothing is waiting.").await;
-    user.stops();
-    pairing.stops();
+    user.dies();
+    pairing.dies();
 }
 
 async fn the_passphrase_can_be_replaced(kind: Kind) {
@@ -601,6 +723,7 @@ async fn a_phone_can_be_removed(kind: Kind) {
     let (_, end) = world.runs(&["revoke", "Phone"]).ends().await;
     let text = end.unwrap();
     print_screen("revoke", &text);
+    assert!(text.contains("Removed: Phone (Model)."));
     assert!(text.contains("No phone is paired now."));
     // It is thrown out at once, and its approval comes too late.
     session.say(shows.approve(&PHONE)).await;
