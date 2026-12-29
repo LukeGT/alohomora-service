@@ -11,7 +11,10 @@ use qrcode::{types::Color, EcLevel, QrCode};
 
 use crate::{
     control::PhoneInfo,
-    root_core::store::{Attestation, SecurityLevel},
+    root_core::{
+        requests::Status,
+        store::{Attestation, SecurityLevel},
+    },
 };
 
 /// The escaping rule of 6.3. Letters outside ASCII are not marked here.
@@ -47,15 +50,35 @@ fn mark_spaces(text: &str) -> String {
     shown + rest
 }
 
-/// Black on white, whatever the terminal's own colours are, with the margin that cameras need.
-/// `None` if it does not fit in this many columns.
-pub fn qr_code(text: &str, columns: usize) -> Option<String> {
+/// What `setup` and `pair` print. `next` says what to do with the code.
+pub fn invitation(link: &str, columns: Option<usize>, next: &str) -> String {
+    let code = match qr_code(link, columns) {
+        Some(code) => format!(
+            "Scan this code with the camera of the new phone, or open the link on it:\n\n{code}"
+        ),
+        None => {
+            "Open this link on the new phone. (This window is too narrow for a QR code.)".into()
+        }
+    };
+    format!(
+        "{code}\n\n{link}\n\n\
+         Whoever opens the link first takes the place of your phone, so give it to nobody else.\n\
+         {next}"
+    )
+}
+
+/// With the margin that cameras need. In a terminal it is black on white, whatever its own colours are,
+/// and `None` if it does not fit. Anywhere else (`columns` is `None`) there are no colours.
+fn qr_code(text: &str, columns: Option<usize>) -> Option<String> {
     const MARGIN: usize = 4;
-    const BLACK_ON_WHITE: &str = "\x1b[38;5;16;48;5;231m";
+    let (start, end) = match columns {
+        Some(_) => ("\x1b[38;5;16;48;5;231m", "\x1b[0m"),
+        None => ("", ""),
+    };
     let code = QrCode::with_error_correction_level(text, EcLevel::L).ok()?;
     let width = code.width();
     let full = width + 2 * MARGIN;
-    if full > columns {
+    if columns.is_some_and(|columns| full > columns) {
         return None;
     }
     let colors = code.to_colors();
@@ -70,7 +93,7 @@ pub fn qr_code(text: &str, columns: usize) -> Option<String> {
             (false, true) => '▄',
             (false, false) => ' ',
         });
-        format!("{BLACK_ON_WHITE}{}\x1b[0m", blocks.collect::<String>())
+        format!("{start}{}{end}", blocks.collect::<String>())
     });
     Some(lines.collect::<Vec<_>>().join("\n"))
 }
@@ -124,8 +147,24 @@ fn text(text: &Text) -> String {
     format!("{start} [{} bytes left out] {end}", text.omitted_bytes)
 }
 
-/// A request for the emergency passphrase: one line, and everything there is to know.
+/// What became of a request on the phones, if the user can do something about it.
+pub fn reached(status: Status) -> &'static str {
+    match status {
+        Status::Asking | Status::Sent => "",
+        Status::Reached => " It has the request.",
+        Status::NotificationsOff => {
+            " It has the request, but its notifications are off. Open the app."
+        }
+        Status::NotReached => " It has not been reached yet. Open the app on it.",
+        Status::PushLimit => " No more push messages can be sent now. Open the app.",
+        Status::OutdatedKey => " Its key is outdated, so it cannot approve this.",
+    }
+}
+
+/// A request for the backup password: one line, and everything there is to know.
 pub struct Shown {
+    /// In hexadecimal.
+    pub id: String,
     pub title: String,
     pub details: Vec<String>,
 }
@@ -157,6 +196,8 @@ fn target(target: &Target) -> String {
 pub fn request(bytes: &[u8]) -> Option<Shown> {
     let request: ApprovalRequest = load(bytes).ok()?;
     let requester = request.requester?;
+    let id = request.request_id.iter();
+    let id = id.map(|byte| format!("{byte:02x}")).collect();
     let targets = |targets: &[Target]| targets.iter().map(target).collect::<Vec<_>>();
     let quoted = |label: &str| format!("\"{}\"", escape(label.as_bytes()));
     let (title, mut details) = match request.action? {
@@ -185,7 +226,9 @@ pub fn request(bytes: &[u8]) -> Option<Shown> {
         Action::RotateMaster(_) => ("Change the master key".to_owned(), vec![]),
         Action::RekeyHost(_) => ("Replace all keys of this machine".to_owned(), vec![]),
         // These are not in the list.
-        Action::PairDevice(_) | Action::ConfirmPairing(_) => return None,
+        Action::PairDevice(_) | Action::ConfirmPairing(_) | Action::SetBackupPassword(_) => {
+            return None
+        }
     };
     details.push(format!(
         "Asked by user {} ({})",
@@ -202,7 +245,7 @@ pub fn request(bytes: &[u8]) -> Option<Shown> {
             details.push(format!("  Warning: it hides what it is.{real}"));
         }
     }
-    Some(Shown { title, details })
+    Some(Shown { id, title, details })
 }
 
 fn sudo_command(sudo: &alohomora_protocol::Sudo) -> (String, Vec<String>) {
@@ -314,8 +357,8 @@ mod tests {
     #[test]
     fn a_qr_code_is_shown_only_if_it_fits() {
         let text = "x".repeat(150);
-        assert_eq!(qr_code(&text, 40), None);
-        let shown = qr_code(&text, 80).unwrap();
+        assert_eq!(qr_code(&text, Some(40)), None);
+        let shown = qr_code(&text, Some(80)).unwrap();
         let lines: Vec<_> = shown.lines().collect();
         // Black on white on every line, and white around it.
         assert!(lines
@@ -323,6 +366,9 @@ mod tests {
             .all(|line| line.starts_with("\x1b[38;5;16;48;5;231m    ")));
         assert!(!lines[0].contains(['█', '▀', '▄']) && lines[2].contains('█'));
         assert!(lines.len() < 30);
+        // In a chat, colours would only be noise.
+        let plain = qr_code(&text, None).unwrap();
+        assert!(!plain.contains('\x1b') && plain.lines().count() == lines.len());
     }
 
     #[test]
@@ -342,9 +388,11 @@ mod tests {
             }
             let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
             let request = request(&std::fs::read(&path).unwrap());
-            let is_pairing = ["pair-device", "confirm-pairing"].contains(&&name[..]);
-            assert_eq!(request.is_none(), is_pairing, "{name}");
-            if let Some(Shown { title, details }) = request {
+            let is_for_phones =
+                ["pair-device", "confirm-pairing", "set-backup-password"].contains(&&name[..]);
+            assert_eq!(request.is_none(), is_for_phones, "{name}");
+            if let Some(Shown { id, title, details }) = request {
+                assert_eq!(id.len(), 64);
                 assert!(!title.is_empty() && !details.is_empty(), "{name}");
                 let lines = [&[title], &details[..]].concat();
                 assert!(!lines.concat().contains(char::is_control), "{name}");

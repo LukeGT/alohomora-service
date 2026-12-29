@@ -1,34 +1,31 @@
 //! The core's end of the `alohomora` command (7.5): one connection for each time that it is run.
 //!
-//! Whoever may connect is root, and may do all of this. A connection remembers nothing. What a pairing
-//! remembers is in [`Pairing::run`], and ends with the connection.
+//! Whoever may connect is root, and may do all of this. A connection remembers nothing. What takes
+//! longer than an answer is one of the [`Tasks`].
 
 use std::{convert::Infallible, io, path::Path, sync::Arc};
 
+use alohomora_protocol::{ChainEnd, Outcome, Process, Requester};
 use log::warn;
 use rustix::process::Pid;
 use tokio::{
-    net::{unix::OwnedWriteHalf, UnixListener, UnixStream},
-    sync::mpsc,
+    net::{UnixListener, UnixStream},
     task::JoinSet,
 };
-
-use alohomora_protocol::Outcome;
 
 use super::{
     disk::Disk,
     keys::Passphrase,
-    pairing::{
-        is_name, open_emergency, Found, Paired, Pairing, PairingError, Progress, Typed, Wanted,
-    },
-    requests::{RequestNumber, Settlement},
-    store::{apart, Device, NewDevice, Store},
+    pairing::{is_name, open_emergency, Approver, Pairing, PairingError, Wanted},
+    requests::{text, RequestNumber, Settlement},
+    store::{Device, Store},
+    tasks::{minutes_left, phones, NotStarted, Tasks},
     StoreError,
 };
-use crate::control::{self, Ask, Devices, PassphraseState, PhoneInfo, Reply, Settled, Waiting};
+use crate::control::{
+    self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Waiting,
+};
 
-/// How the emergency device is called wherever the user sees who approved something.
-const PASSPHRASE_NAME: &str = "Emergency passphrase";
 const MAX_CONNECTIONS: usize = 16;
 
 /// Opens the socket. Its directory has to be reachable for root alone, as `RuntimeDirectory=` with
@@ -50,6 +47,7 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
     user: u32,
     pairing: Arc<Pairing<D>>,
 ) -> Infallible {
+    let tasks = Arc::new(Tasks::default());
     let mut connections = JoinSet::new();
     loop {
         while connections.try_join_next().is_some() {}
@@ -58,9 +56,9 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
         }
         match listener.accept().await {
             Ok((stream, _)) => {
-                let pairing = pairing.clone();
+                let (pairing, tasks) = (pairing.clone(), tasks.clone());
                 connections.spawn(async move {
-                    if let Err(error) = converse(stream, user, &pairing).await {
+                    if let Err(error) = converse(stream, user, &pairing, &tasks).await {
                         warn!("A command's connection ended: {error}");
                     }
                 });
@@ -73,14 +71,11 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
     }
 }
 
-fn passphrase(control::Typed(typed): control::Typed) -> Passphrase {
-    Passphrase::new(typed)
-}
-
 async fn converse<D: Disk + Send + Sync + 'static>(
-    stream: UnixStream,
+    mut stream: UnixStream,
     user: u32,
-    pairing: &Pairing<D>,
+    pairing: &Arc<Pairing<D>>,
+    tasks: &Tasks,
 ) -> io::Result<()> {
     let peer = stream.peer_cred()?;
     if peer.uid() != user {
@@ -88,58 +83,96 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     }
     let command = peer.pid().and_then(Pid::from_raw);
     let command = command.ok_or_else(|| io::Error::other("it does not say which process it is"))?;
-    let (mut reader, mut writer) = stream.into_split();
-    // Read by a task of its own, so that a pairing also notices when the command ends.
-    let (give, mut asked) = mpsc::channel(8);
-    let mut reading = JoinSet::new();
-    reading.spawn(async move {
-        while let Ok(Some(ask)) = control::read::<Ask>(&mut reader).await {
-            if give.send(ask).await.is_err() {
-                return;
+    while let Some(ask) = control::read::<Ask>(&mut stream).await? {
+        let reply = reply_to(pairing, tasks, command, ask).await;
+        let reply = reply.unwrap_or_else(|error| match error {
+            NotStarted::Store(StoreError::Refused) => Reply::WrongPassword,
+            NotStarted::Store(error) | NotStarted::Pairing(PairingError::Store(error)) => {
+                Reply::Failed(explain(&error))
             }
-        }
-    });
-    while let Some(ask) = asked.recv().await {
-        let (reply, is_stopped) = match ask {
-            Ask::Pair {
-                host_name,
-                replaces,
-            } => {
-                let wanted = Wanted {
-                    host_name,
-                    replaces,
-                    command,
-                };
-                pair(pairing, wanted, &mut asked, &mut writer).await?
-            }
-            // Nothing is in progress any more.
-            Ask::Stop => (Reply::Stopped, false),
-            ask => (reply_to(pairing, ask).await, false),
-        };
-        control::write(&mut writer, &reply).await?;
-        if is_stopped {
-            control::write(&mut writer, &Reply::Stopped).await?;
-        }
+            error => Reply::Failed(sentence(&error.to_string())),
+        });
+        control::write(&mut stream, &reply).await?;
     }
     Ok(())
 }
 
-async fn reply_to<D: Disk + Send + Sync + 'static>(pairing: &Pairing<D>, ask: Ask) -> Reply {
+async fn reply_to<D: Disk + Send + Sync + 'static>(
+    pairing: &Arc<Pairing<D>>,
+    tasks: &Tasks,
+    command: Pid,
+    ask: Ask,
+) -> Result<Reply, NotStarted> {
     let Pairing {
         store, requests, ..
-    } = pairing;
-    let result = match ask {
-        Ask::Devices => devices(store),
-        Ask::SetUp { passphrase: typed } => set_up(store, passphrase(typed)).await,
-        Ask::Revoke { device } => match store.revoke_device(&device) {
-            Ok(()) => {
-                requests.removed(device).await;
-                Ok(Reply::Done { note: None })
+    } = &**pairing;
+    let pair = |host_name: String, replaces, approver| {
+        let wanted = Wanted {
+            host_name,
+            replaces,
+            requester: requester(command),
+        };
+        async move {
+            if !is_name(&wanted.host_name) {
+                let text = "This name cannot be shown on a phone.";
+                return Ok(Reply::Failed(text.to_owned()));
             }
-            Err(error) => Err(error),
+            tasks
+                .pair(pairing.clone(), wanted, approver)
+                .await
+                .map(Reply::Link)
+        }
+    };
+    Ok(match ask {
+        Ask::Devices => devices(store)?,
+        Ask::SetUp { host_name } => match store.emergency_device() {
+            Err(StoreError::NotSetUp) => pair(host_name, None, Approver::First).await?,
+            Ok(_) => Reply::Failed(
+                "Alohomora is set up already. To pair another phone, run: sudo alohomora pair"
+                    .into(),
+            ),
+            Err(error) => return Err(error.into()),
         },
-        Ask::ReplacePassphrase { present, new } => {
-            replace_passphrase(store, passphrase(present), passphrase(new)).await
+        Ask::Pair {
+            host_name,
+            replaces,
+            password,
+        } => {
+            if let Some(old) = &replaces {
+                let Device::Phone { .. } = store.device(old)? else {
+                    return Err(StoreError::NotFound("phone").into());
+                };
+            }
+            // There has to be one, whoever approves.
+            store.emergency_device()?;
+            let approver = if let Some(typed) = password {
+                let (device, master) = open_emergency(store, Passphrase::new(typed.0)).await?;
+                Approver::BackupPassword(device, master)
+            } else {
+                phones(store, replaces)?;
+                Approver::Phone
+            };
+            pair(host_name, replaces, approver).await?
+        }
+        Ask::Code(code) => Reply::Code(tasks.code(code).await),
+        Ask::Status => Reply::Status(tasks.progress().await.map(|(task, progress)| Standing {
+            task,
+            step: progress.step,
+            minutes_left: progress.until.map(minutes_left),
+        })),
+        Ask::NewPassword => {
+            if matches!(store.emergency_device(), Err(StoreError::NotSetUp)) {
+                return Err(StoreError::NotSetUp.into());
+            }
+            tasks
+                .new_password(store.clone(), requests, requester(command))
+                .await?;
+            Reply::Done
+        }
+        Ask::Revoke { device } => {
+            store.revoke_device(&device)?;
+            requests.removed(device).await;
+            Reply::Done
         }
         Ask::Requests => {
             let requests = requests.list().await.into_iter();
@@ -147,35 +180,29 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(pairing: &Pairing<D>, ask: As
                 number: listed.number,
                 request: listed.request,
             });
-            Ok(Reply::Requests(waiting.collect()))
+            Reply::Requests(waiting.collect())
         }
-        Ask::Approve {
-            request,
-            passphrase: typed,
-        } => approve(pairing, request, passphrase(typed)).await,
-        // It came too late, or there never was a pairing.
-        Ask::ApprovePairing { .. } | Ask::Pair { .. } | Ask::Stop => {
-            Ok(Reply::Failed("No pairing is in progress.".to_owned()))
+        Ask::Approve { request, password } => {
+            approve(pairing, request, Passphrase::new(password.0)).await?
         }
-    };
-    result.unwrap_or_else(|error| match error {
-        StoreError::Refused => Reply::WrongPassphrase,
-        error => Reply::Failed(explain(&error)),
     })
 }
 
 /// With the way out, if there is one that is not plain from the error itself.
 fn explain(error: &StoreError) -> String {
     let what = sentence(&error.to_string());
-    match error {
-        StoreError::NotSetUp => PassphraseState::NotSetUp.problem().unwrap_or(what),
-        StoreError::UnreadablePassphrase => PassphraseState::Unreadable.problem().unwrap_or(what),
-        StoreError::MayBePassphrase | StoreError::LastDevice => {
-            format!("{what} {}", control::REPAIR)
+    let way_out = match error {
+        StoreError::NotSetUp => "Run: sudo alohomora setup",
+        StoreError::NoPhone => {
+            "To pair a phone with your backup password, run: sudo alohomora pair --backup-password"
         }
-        StoreError::OnlyReplaceable => format!("{what} Run: sudo alohomora passphrase"),
-        _ => what,
-    }
+        StoreError::UnreadablePassphrase | StoreError::MayBePassphrase | StoreError::LastDevice => {
+            control::REPAIR
+        }
+        StoreError::OnlyReplaceable => "Run: sudo alohomora backup-password",
+        _ => return what,
+    };
+    format!("{what} {way_out}")
 }
 
 /// With a capital letter and a full stop.
@@ -191,10 +218,10 @@ fn sentence(text: &str) -> String {
 }
 
 fn devices<D: Disk>(store: &Store<D>) -> Result<Reply, StoreError> {
-    let passphrase = match store.emergency_device() {
-        Ok(_) => PassphraseState::Set,
-        Err(StoreError::NotSetUp) => PassphraseState::NotSetUp,
-        Err(StoreError::UnreadablePassphrase) => PassphraseState::Unreadable,
+    let password = match store.emergency_device() {
+        Ok(_) => PasswordState::Set,
+        Err(StoreError::NotSetUp) => PasswordState::NotSetUp,
+        Err(StoreError::UnreadablePassphrase) => PasswordState::Unreadable,
         Err(error) => return Err(error),
     };
     let phones = store
@@ -211,54 +238,18 @@ fn devices<D: Disk>(store: &Store<D>) -> Result<Reply, StoreError> {
         });
     let problems = store.problems()?;
     Ok(Reply::Devices(Devices {
-        passphrase,
+        password,
         phones: phones.collect(),
         problems: problems.iter().map(ToString::to_string).collect(),
     }))
 }
 
-fn emergency(passphrase: Passphrase) -> NewDevice {
-    NewDevice::Emergency {
-        name: PASSPHRASE_NAME.to_owned(),
-        passphrase,
-    }
-}
-
-async fn set_up<D: Disk + Send + Sync + 'static>(
-    store: &Arc<Store<D>>,
-    passphrase: Passphrase,
-) -> Result<Reply, StoreError> {
-    let store = store.clone();
-    apart(move || store.enrol_first_device(emergency(passphrase))).await?;
-    Ok(Reply::Done { note: None })
-}
-
-async fn replace_passphrase<D: Disk + Send + Sync + 'static>(
-    store: &Arc<Store<D>>,
-    present: Passphrase,
-    new: Passphrase,
-) -> Result<Reply, StoreError> {
-    let store = store.clone();
-    apart(move || {
-        let old = store.emergency_device()?;
-        let master = store.open_emergency(&old, &present)?;
-        match store.add_device(&master, emergency(new), Some(&old)) {
-            Ok(_) => Ok(Reply::Done { note: None }),
-            Err(error @ StoreError::NotReplaced { .. }) => Ok(Reply::Done {
-                note: Some(sentence(&error.to_string())),
-            }),
-            Err(error) => Err(error),
-        }
-    })
-    .await
-}
-
 async fn approve<D: Disk + Send + Sync + 'static>(
     pairing: &Pairing<D>,
     request: RequestNumber,
-    passphrase: Passphrase,
+    password: Passphrase,
 ) -> Result<Reply, StoreError> {
-    let (device, master) = open_emergency(&pairing.store, passphrase).await?;
+    let (device, master) = open_emergency(&pairing.store, password).await?;
     let settlement = pairing.requests.approve_here(request, device, master).await;
     Ok(Reply::Settled(match settlement {
         Settlement::Settled(Outcome::Approved) => Settled::Approved,
@@ -268,83 +259,26 @@ async fn approve<D: Disk + Send + Sync + 'static>(
     }))
 }
 
-/// Runs one pairing, and tells the command what happens. The last reply is for the caller to send,
-/// and whether the command asked to stop.
-async fn pair<D: Disk + Send + Sync + 'static>(
-    pairing: &Pairing<D>,
-    wanted: Wanted,
-    asked: &mut mpsc::Receiver<Ask>,
-    writer: &mut OwnedWriteHalf,
-) -> io::Result<(Reply, bool)> {
-    if !is_name(&wanted.host_name) {
-        let text = "This name cannot be shown on a phone.";
-        return Ok((Reply::Failed(text.to_owned()), false));
-    }
-    if let Err(error) = pairing.store.emergency_device() {
-        return Ok((Reply::Failed(explain(&error)), false));
-    }
-    let (tell, mut told) = mpsc::channel(8);
-    let (give, typed) = mpsc::channel(1);
-    let mut running = std::pin::pin!(pairing.run(wanted, tell, typed));
-    let end = loop {
-        tokio::select! {
-            // What was said before the end goes out before it.
-            biased;
-            Some(progress) = told.recv() => control::write(writer, &report(progress)).await?,
-            result = &mut running => break Ok(result),
-            ask = asked.recv() => match ask {
-                Some(Ask::ApprovePairing { code, passphrase: typed }) => {
-                    let typed = Typed { code, passphrase: passphrase(typed) };
-                    // If one waits already, the command is not the one that belongs here.
-                    give.try_send(typed).map_err(|_| io::ErrorKind::InvalidData)?;
-                }
-                other => break Err(other),
-            },
-        }
-    };
-    let (result, is_stopped) = match end {
-        Ok(result) => (result, false),
-        Err(ask) => {
-            // It ends in its own way, because the phone may be stored already.
-            told.close();
-            let result = running.await;
-            match ask {
-                Some(Ask::Stop) => (result, true),
-                Some(_) => return Err(io::ErrorKind::InvalidData.into()),
-                None => return Err(io::ErrorKind::UnexpectedEof.into()),
-            }
-        }
-    };
-    while let Ok(progress) = told.try_recv() {
-        control::write(writer, &report(progress)).await?;
-    }
-    let reply = match result {
-        Ok(Paired { id, unfinished }) => Reply::Paired {
-            id,
-            note: unfinished.map(|note| sentence(&note)),
-        },
-        Err(PairingError::Store(error)) => Reply::Failed(explain(&error)),
-        Err(error) => Reply::Failed(sentence(&error.to_string())),
-    };
-    Ok((reply, is_stopped))
-}
-
-fn report(progress: Progress) -> Reply {
-    match progress {
-        Progress::Link(link) => Reply::Link(link),
-        Progress::Found(Found {
-            name,
-            model,
-            attestation,
-            asked,
-        }) => Reply::Found {
-            name,
-            model,
-            attestation,
-            asked,
-        },
-        Progress::Asked(status) => Reply::Asked(status),
-        Progress::WrongPassphrase => Reply::WrongPassphrase,
-        Progress::Approved(by) => Reply::Approved { by },
+/// Root's command, as a phone shows it.
+fn requester(command: Pid) -> Requester {
+    let pid = command.as_raw_nonzero().get().unsigned_abs();
+    let read = |file: &str| std::fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let arguments = read("cmdline");
+    let arguments = arguments.strip_suffix(&[0]).unwrap_or(&arguments);
+    let line: Vec<_> = arguments
+        .iter()
+        .map(|byte| if *byte == 0 { b' ' } else { *byte })
+        .collect();
+    Requester {
+        uid: 0,
+        username: "root".to_owned(),
+        chain: vec![Process {
+            pid,
+            comm: String::from_utf8_lossy(&read("comm")).trim_end().to_owned(),
+            command_line: Some(text(&line)),
+            spoof: None,
+        }],
+        // The programs that started it are not looked up.
+        chain_end: ChainEnd::DepthLimit.into(),
     }
 }

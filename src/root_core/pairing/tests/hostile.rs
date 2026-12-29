@@ -4,19 +4,18 @@
 use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    approval_request::Action, host_message::Body, PairCommit, PairDevice, PairReveal, PairTrial,
+    answer, approval_request::Action, host_message::Body, Answer, Deny, PairCommit, PairDevice,
+    PairReveal, PairTrial,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 
 use super::{
-    super::{
-        attestation::tests::Maker, Paired, Pairing, PairingError, Progress, Typed, Wanted, WINDOW,
-    },
+    super::{attestation::tests::Maker, Approver, Pairing, PairingError, Wanted, WINDOW},
     phone::{NewPhone, Sent},
     settings,
 };
@@ -25,12 +24,14 @@ use crate::{
     control::{self, Ask, Reply},
     root_core::{
         commands,
+        ids::DeviceId,
         keys::MasterKey,
         requests::{
             tests::{hostile::Hostile, phone::check, questions::sudo},
             Settlement,
         },
-        store::Store,
+        store::{Device, Store},
+        tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step},
         tests::{
             crash::CRASHES,
             never_stored::{contains, forms},
@@ -53,9 +54,9 @@ struct Host {
 
 /// A pairing in progress, from the side of whoever ran the command.
 struct Running {
-    result: JoinHandle<Result<Paired, PairingError>>,
-    told: mpsc::Receiver<Progress>,
-    typed: mpsc::Sender<Typed>,
+    result: JoinHandle<Result<Step, PairingError>>,
+    progress: watch::Receiver<Progress>,
+    codes: mpsc::Sender<GivenCode>,
     link: String,
 }
 
@@ -80,23 +81,37 @@ impl Host {
         }
     }
 
-    async fn pair(&self, replaces: Option<crate::root_core::ids::DeviceId>) -> Running {
-        let (tell, mut told) = mpsc::channel(8);
-        let (typed, typing) = mpsc::channel(1);
+    /// Another phone is to approve it.
+    async fn pair(&self, replaces: Option<DeviceId>) -> Running {
+        self.pair_by(Approver::Phone, replaces).await
+    }
+
+    /// The code is typed on the host.
+    async fn pair_by_password(&self, replaces: Option<DeviceId>) -> Running {
+        let store = &self.pairing.store;
+        let device = store.emergency_device().unwrap();
+        let master = store.open_emergency(&device, &passphrase(PASSPHRASE));
+        let approver = Approver::BackupPassword(device, master.unwrap());
+        self.pair_by(approver, replaces).await
+    }
+
+    async fn pair_by(&self, approver: Approver, replaces: Option<DeviceId>) -> Running {
+        let (codes, given) = mpsc::channel(1);
         let pairing = self.pairing.clone();
         let wanted = Wanted {
             host_name: "host".into(),
             replaces,
-            command: rustix::process::getpid(),
+            requester: sudo().requester,
         };
-        let result = tokio::spawn(async move { pairing.run(wanted, tell, typing).await });
-        let Some(Progress::Link(link)) = told.recv().await else {
-            panic!("no link: {:?}", result.await.unwrap().err());
-        };
+        let opened = pairing.open().await.unwrap();
+        let link = opened.link.clone();
+        let (step, until) = (Step::Phone, None);
+        let (tell, progress) = watch::channel(Progress { step, until });
+        let run = async move { pairing.run(opened, wanted, approver, &tell, given).await };
         Running {
-            result,
-            told,
-            typed,
+            result: tokio::spawn(run),
+            progress,
+            codes,
             link,
         }
     }
@@ -170,26 +185,35 @@ impl Host {
 }
 
 impl Running {
-    async fn found(&mut self) -> super::super::Found {
+    /// The new phone, once it has shown its proof, and the phones that can approve it.
+    async fn found(&mut self) -> (Shown, Vec<String>) {
         loop {
-            if let Progress::Found(found) = self.told.recv().await.expect("it ended") {
-                return found;
+            match self.progress.borrow_and_update().step.clone() {
+                Step::Phone => {}
+                Step::Code(phone) => return (phone, vec![]),
+                Step::Approval { phone, asked, .. } => return (phone, asked),
+                other => panic!("{other:?}"),
             }
+            self.progress.changed().await.expect("it ended");
         }
     }
 
-    async fn end(self) -> Result<Paired, PairingError> {
-        let Self { result, .. } = self;
+    async fn end(self) -> Result<Step, PairingError> {
+        // What holds the rest stays until it has ended.
+        let Self {
+            result,
+            progress: _progress,
+            codes: _codes,
+            ..
+        } = self;
         let end = timeout(Duration::from_secs(20), result).await;
         end.expect("it goes on").unwrap()
     }
 
-    async fn type_in(&self, code: &str, words: &str) {
-        let typed = Typed {
-            code: code.to_owned(),
-            passphrase: passphrase(words),
-        };
-        assert!(self.typed.send(typed).await.is_ok());
+    async fn type_in(&self, code: &str) -> CodeAnswer {
+        let (reply, answer) = oneshot::channel();
+        self.codes.send((code.to_owned(), reply)).await.unwrap();
+        answer.await.unwrap()
     }
 }
 
@@ -204,9 +228,9 @@ async fn nothing_secret_reaches_the_network_process_or_the_disk() {
     let mut running = host.pair(None).await;
     let new = NewPhone::new(&other, &maker, &running.link);
     let (sent, reveal) = host.claim(&new, NEW).await;
-    let found = running.found().await;
+    let (shown, asked) = running.found().await;
     assert_eq!(
-        (found.asked, found.attestation.warnings()),
+        (asked, shown.attestation.warnings()),
         (vec!["Phone".into()], &[][..])
     );
     let code = new.code(&sent, &reveal).unwrap();
@@ -216,7 +240,8 @@ async fn nothing_secret_reaches_the_network_process_or_the_disk() {
     assert_eq!(host.phones(), 1);
     let answer = new.confirm(&host.network.host, &trial);
     host.network.say(NEW, answer).await;
-    assert_eq!(running.end().await.unwrap().id, other.id());
+    running.end().await.unwrap();
+    assert!(host.pairing.store.device(&other.id()).is_ok());
     assert_eq!(host.phones(), 2);
 
     let store = &host.pairing.store;
@@ -282,11 +307,7 @@ async fn what_was_said_in_one_pairing_is_worth_nothing_in_the_next() {
     let running = host.pair(None).await;
     let first = NewPhone::new(&other, &maker, &running.link);
     let (sent, _) = host.claim(&first, NEW).await;
-    let connection = NEW;
-    host.network
-        .send(FromNetwork::PhoneGone { connection })
-        .await;
-    assert!(matches!(running.end().await, Err(PairingError::Lost)));
+    drop(running);
 
     let running = host.pair(None).await;
     let connection = ConnectionId(11);
@@ -300,15 +321,13 @@ async fn what_was_said_in_one_pairing_is_worth_nothing_in_the_next() {
 #[tokio::test]
 async fn an_answer_that_does_not_open_the_right_thing_pairs_nothing() {
     let maker = Maker::new();
-    for change in 0..4 {
+    for change in 0..5 {
         let other = new_phone();
         let mut host = Host::new(&maker).await;
-        let running = host.pair(None).await;
+        let running = host.pair_by_password(None).await;
         let new = NewPhone::new(&other, &maker, &running.link);
         let (sent, reveal) = host.claim(&new, NEW).await;
-        running
-            .type_in(&new.code(&sent, &reveal).unwrap(), PASSPHRASE)
-            .await;
+        running.type_in(&new.code(&sent, &reveal).unwrap()).await;
         let trial = host.trial().await;
         let shows = new.trial(&host.network.host, &trial);
         let mut blob = shows.open(&other);
@@ -320,6 +339,8 @@ async fn an_answer_that_does_not_open_the_right_thing_pairs_nothing() {
             // What another phone would return.
             1 => shows.seal(&[&[1], &PHONE.raw_blob(&host.pairing.store)[..]].concat()),
             2 => shows.deny(false),
+            // It was not asked for a password.
+            3 => shows.approve_with(&other, NEW_PASSWORD),
             _ => {
                 let mut answer = shows.approve(&other);
                 answer.request_hash[0] ^= 1;
@@ -339,9 +360,13 @@ async fn an_answer_before_the_approval_ends_it() {
     let mut host = Host::new(&maker).await;
     let mut running = host.pair(None).await;
     let new = NewPhone::new(&other, &maker, &running.link);
-    let (sent, _) = host.claim(&new, NEW).await;
+    host.claim(&new, NEW).await;
     running.found().await;
-    host.network.say(NEW, sent.request).await;
+    let answer = Answer {
+        request_hash: vec![0; 32],
+        answer: Some(answer::Answer::Deny(Deny { block: false })),
+    };
+    host.network.say(NEW, answer).await;
     assert!(matches!(running.end().await, Err(PairingError::OutOfPlace)));
     // The phone that was asked is told that it is over.
     host.network.connect(ConnectionId(30), &PHONE).await;
@@ -425,23 +450,20 @@ async fn a_phone_that_does_not_say_properly_what_it_is_is_refused() {
 async fn hardware_that_nobody_vouches_for_can_be_paired_with_a_warning() {
     let (maker, stranger, other) = (Maker::new(), Maker::new(), new_phone());
     let mut host = Host::new(&maker).await;
-    let mut running = host.pair(None).await;
+    let mut running = host.pair_by_password(None).await;
     let mut new = NewPhone::new(&other, &stranger, &running.link);
     // Without Google's services there is no address for push messages either.
     new.registration.firebase_id.clear();
     let (sent, reveal) = host.claim(&new, NEW).await;
-    let warnings = running.found().await.attestation.warnings().to_vec();
+    let warnings = running.found().await.0.attestation.warnings().to_vec();
     assert_eq!(warnings.len(), 2);
-    running
-        .type_in(&new.code(&sent, &reveal).unwrap(), PASSPHRASE)
-        .await;
+    running.type_in(&new.code(&sent, &reveal).unwrap()).await;
     let trial = host.trial().await;
     let answer = new.confirm(&host.network.host, &trial);
     host.network.say(NEW, answer).await;
     running.end().await.unwrap();
     let store = &host.pairing.store;
-    let crate::root_core::store::Device::Phone { phone, .. } = store.device(&other.id()).unwrap()
-    else {
+    let Device::Phone { phone, .. } = store.device(&other.id()).unwrap() else {
         panic!("not a phone");
     };
     assert_eq!(phone.attestation.warnings(), warnings);
@@ -473,7 +495,7 @@ async fn a_replaced_phone_has_no_part_in_it() {
     let (maker, other) = (Maker::new(), new_phone());
     let mut host = Host::new(&maker).await;
     host.network.connect(ConnectionId(1), &PHONE).await;
-    let mut running = host.pair(Some(PHONE.id())).await;
+    let mut running = host.pair_by_password(Some(PHONE.id())).await;
     let new = NewPhone::new(&other, &maker, &running.link);
     // `Hostile::message` would return a request for the old phone here.
     host.network.connect(NEW, &other).await;
@@ -490,10 +512,8 @@ async fn a_replaced_phone_has_no_part_in_it() {
     let Body::PairReveal(reveal) = host.network.message().await else {
         panic!("no reveal");
     };
-    assert!(running.found().await.asked.is_empty());
-    running
-        .type_in(&new.code(&sent, &reveal).unwrap(), PASSPHRASE)
-        .await;
+    assert!(running.found().await.1.is_empty());
+    running.type_in(&new.code(&sent, &reveal).unwrap()).await;
     let trial = host.trial().await;
     let answer = new.confirm(&host.network.host, &trial);
     host.network.say(NEW, answer).await;
@@ -518,7 +538,7 @@ fn a_crash_while_the_phone_is_stored_leaves_it_paired_or_not() {
                 .wrap_for_trial(&master, OTHER_PHONE.phone.clone())
                 .unwrap();
             let (_, device) = on_trial.device();
-            let crate::root_core::store::Device::Phone { sealed_master, .. } = device else {
+            let Device::Phone { sealed_master, .. } = device else {
                 panic!("not a phone");
             };
             let blob = InnerBlob::from_answer(OTHER_PHONE.open(sealed_master.as_bytes())).unwrap();
@@ -585,7 +605,7 @@ async fn another_phone_is_asked_with_everything_that_it_has_to_show() {
         // Nobody vouches for its hardware.
         let new = NewPhone::new(&other, &stranger, &running.link);
         let (sent, reveal) = host.claim(&new, NEW).await;
-        let found = running.found().await;
+        let (shown, may_approve) = running.found().await;
         let asked = host.asked(&approver).await;
         assert_eq!(
             asked,
@@ -595,11 +615,11 @@ async fn another_phone_is_asked_with_everything_that_it_has_to_show() {
                 device_id: other.id().as_bytes().to_vec(),
                 code: new.code(&sent, &reveal).unwrap(),
                 replaces: replaces.map(|_| "Phone".into()),
-                warnings: found.attestation.warnings().to_vec(),
+                warnings: shown.attestation.warnings().to_vec(),
             }
         );
         assert_eq!(asked.warnings.len(), 2);
-        assert_eq!(found.asked.len(), if replaces.is_none() { 2 } else { 1 });
+        assert_eq!(may_approve.len(), if replaces.is_none() { 2 } else { 1 });
         // What the first phone gets.
         host.network.connect(ConnectionId(16), &PHONE).await;
         let first = host.network.message().await;
@@ -640,7 +660,7 @@ async fn the_passphrase_does_not_approve_a_pairing_like_another_request() {
 async fn what_another_connection_says_does_not_count_for_the_new_phone() {
     let (maker, other, mine) = (Maker::new(), new_phone(), new_phone());
     let mut host = Host::new(&maker).await;
-    let mut running = host.pair(None).await;
+    let mut running = host.pair_by_password(None).await;
     let new = NewPhone::new(&other, &maker, &running.link);
     let [stranger, third] = [ConnectionId(5), ConnectionId(6)];
     let another = NewPhone::new(&mine, &maker, &running.link);
@@ -651,9 +671,7 @@ async fn what_another_connection_says_does_not_count_for_the_new_phone() {
     // Before the approval, and during the trial.
     host.network.say(stranger, sent.request.clone()).await;
     host.closes(stranger).await;
-    running
-        .type_in(&new.code(&sent, &reveal).unwrap(), PASSPHRASE)
-        .await;
+    running.type_in(&new.code(&sent, &reveal).unwrap()).await;
     let trial = host.trial().await;
     host.network.say(third, sent.request).await;
     host.closes(third).await;
@@ -663,24 +681,64 @@ async fn what_another_connection_says_does_not_count_for_the_new_phone() {
     assert_eq!(host.phones(), 2);
 }
 
+/// It has not seen the code, so what it may do is to say the same as before, or nothing.
 #[tokio::test]
-async fn it_ends_with_the_network_process() {
+async fn a_phone_that_comes_back_gets_no_second_guess() {
+    let (maker, other, mine) = (Maker::new(), new_phone(), new_phone());
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair_by_password(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    let (sent, reveal) = host.claim(&new, NEW).await;
+    running.found().await;
+    let code = new.code(&sent, &reveal).unwrap();
+
+    // The same key, with another nonce.
+    let [second, third, fourth] = [11, 12, 13].map(ConnectionId);
+    let again = NewPhone::new(&other, &maker, &running.link);
+    let commit = host.commitment(&again, second).await;
+    host.network
+        .say(second, again.request(&commit).request)
+        .await;
+    host.closes(second).await;
+    // The same words, with another key.
+    host.network.connect(third, &mine).await;
+    host.closes(third).await;
+    // The same of both: the same number, so the same code.
+    let commit = host.commitment(&new, fourth).await;
+    assert_eq!(new.request(&commit).request, sent.request);
+    host.network.say(fourth, sent.request.clone()).await;
+    let Body::PairReveal(same) = host.network.message().await else {
+        panic!("no reveal");
+    };
+    assert_eq!(same, reveal);
+    assert!(matches!(
+        running.type_in(&code).await,
+        CodeAnswer::Right { .. }
+    ));
+    let trial = host.trial().await;
+
+    // Even if the network process had to start again.
+    let answer = new.confirm(&host.network.host, &trial);
+    host.network.say(fourth, answer).await;
+    running.end().await.unwrap();
+    assert_eq!(host.phones(), 2);
+}
+
+/// Whoever carries the messages may leave, and the phone may come back. The pairing waits for both.
+#[tokio::test]
+async fn it_does_not_end_with_the_network_process() {
     let (maker, other) = (Maker::new(), new_phone());
-    for is_approved in [false, true] {
-        let mut host = Host::new(&maker).await;
-        let mut running = host.pair(None).await;
-        let new = NewPhone::new(&other, &maker, &running.link);
-        let (sent, reveal) = host.claim(&new, NEW).await;
-        running.found().await;
-        if is_approved {
-            let code = new.code(&sent, &reveal).unwrap();
-            running.type_in(&code, PASSPHRASE).await;
-            host.trial().await;
-        }
-        host.network.vanish();
-        assert!(matches!(running.end().await, Err(PairingError::Lost)));
-        assert_eq!(host.phones(), 1);
-    }
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair_by_password(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    let (sent, reveal) = host.claim(&new, NEW).await;
+    running.found().await;
+    host.network.vanish();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answer = running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+    assert!(matches!(answer, CodeAnswer::Right { .. }));
+    assert!(!running.result.is_finished());
+    assert_eq!(host.phones(), 1);
 }
 
 /// A key from before a rotation would make the new phone useless, and it would look fine.
@@ -720,9 +778,128 @@ async fn it_stops_when_nobody_listens_any_more() {
     let new = NewPhone::new(&other, &maker, &running.link);
     host.claim(&new, NEW).await;
     running.found().await;
-    running.told.close();
-    assert!(matches!(running.end().await, Err(PairingError::Stopped)));
+    let Running {
+        result, progress, ..
+    } = running;
+    drop(progress);
+    let end = timeout(Duration::from_secs(20), result).await;
+    assert!(matches!(end.unwrap().unwrap(), Err(PairingError::Stopped)));
     // Its window is closed, so there can be another.
     host.pair(None).await;
     assert_eq!(host.phones(), 1);
+}
+
+/// There is a phone exactly if there is a backup password, and both work.
+#[test]
+fn a_crash_while_the_first_phone_is_stored_leaves_all_or_nothing() {
+    use crate::root_core::keys::InnerBlob;
+    let new = SimDisk::default();
+    drop(create(&new).unwrap());
+    for steps in 0.. {
+        let disk = new.copy();
+        let store = open(&disk).unwrap();
+        let on_trial = store.wrap_first(PHONE.phone.clone()).unwrap();
+        let (_, device) = on_trial.device();
+        let Device::Phone { sealed_master, .. } = device else {
+            panic!("not a phone");
+        };
+        let blob = InnerBlob::from_answer(PHONE.open(sealed_master.as_bytes())).unwrap();
+        disk.crash_after(steps);
+        let name = "Backup password".to_owned();
+        let result = store.enrol_tried_phone(on_trial, &blob, name, passphrase(NEW_PASSWORD));
+        for crash in CRASHES {
+            let store = open(&disk.after(crash)).unwrap();
+            assert_eq!(store.problems().unwrap(), []);
+            if let Ok(device) = store.emergency_device() {
+                PHONE.unlock(&store).unwrap();
+                store
+                    .open_emergency(&device, &passphrase(NEW_PASSWORD))
+                    .unwrap();
+                assert_eq!(store.devices().unwrap().len(), 2);
+                continue;
+            }
+            assert!(result.is_err(), "step {steps}, {crash:?}");
+            assert!(store.devices().unwrap().is_empty());
+            // The next setup starts from the beginning.
+            assert!(store.wrap_first(PHONE.phone.clone()).is_ok());
+        }
+        if !disk.has_crashed() {
+            break;
+        }
+    }
+}
+
+/// There is always a password that works, or the damage from before.
+#[test]
+fn a_crash_while_the_backup_password_is_replaced_leaves_one() {
+    for is_damaged in [false, true] {
+        let sample = Sample::new();
+        if is_damaged {
+            let path = device_path(&sample.emergency);
+            sample.disk.put(&path, "damaged");
+        }
+        for steps in 0.. {
+            let disk = sample.disk.copy();
+            let store = open(&disk).unwrap();
+            let master = PHONE.unlock(&store).unwrap();
+            disk.crash_after(steps);
+            let result = store.replace_emergency(&master, "New".into(), passphrase(NEW_PASSWORD));
+            for crash in CRASHES {
+                let store = open(&disk.after(crash)).unwrap();
+                PHONE.unlock(&store).unwrap();
+                let Ok(device) = store.emergency_device() else {
+                    assert!(is_damaged && result.is_err());
+                    continue;
+                };
+                let opens = |text| store.open_emergency(&device, &passphrase(text)).is_ok();
+                // Never both.
+                assert_ne!(opens(PASSPHRASE), opens(NEW_PASSWORD));
+                assert!(opens(NEW_PASSWORD) || result.is_err());
+                assert_eq!(store.devices().unwrap().len(), 2);
+            }
+            if !disk.has_crashed() {
+                break;
+            }
+        }
+    }
+}
+
+/// With two that cannot be read, nobody can tell which one is the password.
+#[test]
+fn a_new_backup_password_leaves_alone_what_may_be_a_phone() {
+    use crate::root_core::store::Replaced;
+    let Sample {
+        store,
+        disk,
+        emergency,
+        ..
+    } = Sample::new();
+    let master = PHONE.unlock(&store).unwrap();
+    store
+        .add_device(&master, OTHER_PHONE.new_device(), None)
+        .unwrap();
+    let both = [emergency, OTHER_PHONE.id()];
+    let intact = disk.contents(&device_path(&emergency));
+    for id in &both {
+        disk.put(&device_path(id), "damaged");
+    }
+    let new = |text| store.replace_emergency(&master, "New".into(), passphrase(text));
+    let Replaced::OneOf(mut left) = new(NEW_PASSWORD).unwrap() else {
+        panic!("it chose one");
+    };
+    left.sort();
+    let mut expected = both.to_vec();
+    expected.sort();
+    assert_eq!(left, expected);
+    store.revoke_device(&OTHER_PHONE.id()).unwrap();
+    // The old one comes back, for example because the disk works again. The next new one ends both.
+    disk.put(&device_path(&emergency), intact);
+    assert_eq!(new("another one").unwrap(), Replaced::Old);
+    assert_eq!(store.devices().unwrap().len(), 2);
+    assert!(store.device(&emergency).is_err());
+
+    // Without any file of it there is nothing to replace.
+    disk.take(&device_path(&store.emergency_device().unwrap()));
+    assert_eq!(new(NEW_PASSWORD).unwrap(), Replaced::OneOf(vec![]));
+    assert!(store.emergency_device().is_ok());
 }

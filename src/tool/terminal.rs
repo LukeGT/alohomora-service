@@ -1,40 +1,56 @@
-//! The user's terminal: what is typed, and what must not stay on the screen.
+//! Where the command is run: what it may assume, and how the backup password gets in.
 
 use std::{
     fs::File,
     io::{self, IsTerminal, Write},
     os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
 };
 
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     termios::{tcgetattr, tcgetwinsize, tcsetattr, LocalModes, OptionalActions, Termios},
 };
-use tokio::io::{unix::AsyncFd, Interest};
+use tokio::io::{unix::AsyncFd, AsyncReadExt, Interest};
 use zeroize::Zeroizing;
 
-/// More than a terminal gives in one line.
-const MAX_LINE: usize = 4096;
-/// The second screen that full-screen programs use. What is on it is in no scrollback.
-const OTHER_SCREEN: &str = "\x1b[?1049h\x1b[2J\x1b[H";
-const BACK: &str = "\x1b[?1049l";
+use super::ToolError;
 
-pub struct Terminal {
-    input: AsyncFd<OwnedFd>,
+/// More than a terminal gives in one line, and than a password has.
+const MAX_LINE: usize = 4096;
+
+/// What the command knows of its surroundings.
+pub struct Console {
+    input: OwnedFd,
+    /// For questions, and for what has to be read before the answer. It is not what the command prints.
     output: File,
+    /// The columns, if what the command prints goes to a terminal.
+    pub width: Option<usize>,
+    /// Who ran sudo, if sudo ran this.
+    pub caller: Option<String>,
+    pub sudo: PathBuf,
 }
 
-impl Terminal {
-    /// Fails if one of the two is no terminal. Both are kept open.
-    pub fn new(input: &impl AsFd, output: &impl AsFd) -> io::Result<Self> {
-        let (input, output) = (input.as_fd(), output.as_fd());
-        if !input.is_terminal() || !output.is_terminal() {
-            return Err(io::Error::other("this command needs a terminal"));
-        }
+impl Console {
+    pub fn new(
+        input: &impl AsFd,
+        output: &impl AsFd,
+        printed: &impl AsFd,
+        caller: Option<String>,
+        sudo: PathBuf,
+    ) -> io::Result<Self> {
+        let printed = printed.as_fd();
+        let width = if printed.is_terminal() {
+            Some(tcgetwinsize(printed)?.ws_col.into())
+        } else {
+            None
+        };
         Ok(Self {
-            // The terminal belongs to other programs too, so it is not made non-blocking.
-            input: AsyncFd::with_interest(input.try_clone_to_owned()?, Interest::READABLE)?,
-            output: output.try_clone_to_owned()?.into(),
+            input: input.as_fd().try_clone_to_owned()?,
+            output: output.as_fd().try_clone_to_owned()?.into(),
+            width,
+            caller,
+            sudo,
         })
     }
 
@@ -42,58 +58,63 @@ impl Terminal {
         writeln!(&self.output, "{text}")
     }
 
-    /// Without the end of the line, so that the answer comes right after it.
-    pub fn ask(&self, text: &str) -> io::Result<()> {
-        write!(&self.output, "{text} ")?;
-        (&self.output).flush()
-    }
-
-    /// Columns.
-    pub fn width(&self) -> io::Result<usize> {
-        Ok(tcgetwinsize(&self.output)?.ws_col.into())
-    }
-
-    /// One line, without its end. It can be dropped while it waits. What was typed of the line stays
-    /// for the next call.
-    pub async fn line(&self) -> io::Result<Zeroizing<String>> {
-        let mut line = Zeroizing::new(vec![0; MAX_LINE]);
-        // A terminal is readable once there is a whole line, and then gives just that. Another line
-        // may be there already, of which nobody is told again.
-        while !is_readable(self.input.get_ref())? {
-            self.input.readable().await?.clear_ready();
+    /// Asks for it without showing what is typed. Without a terminal, it is the first line of the
+    /// input.
+    pub async fn password(&self, question: &str) -> Result<Zeroizing<String>, ToolError> {
+        let line = if self.input.as_fd().is_terminal() {
+            // Before the question, so that nothing typed in between is shown, or lost.
+            let hidden = Hidden::new(&self.input)?;
+            write!(&self.output, "{question} ")?;
+            (&self.output).flush()?;
+            let line = tokio::select! {
+                line = typed_line(&self.input) => line.map_err(ToolError::Io),
+                _ = tokio::signal::ctrl_c() => Err(ToolError::Interrupted),
+            };
+            drop(hidden);
+            self.say("")?;
+            line?
+        } else {
+            first_line(self.input.try_clone()?).await?
+        };
+        let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.trim().is_empty() {
+            return Err(super::failed(
+                "No backup password was given. Nothing was done.",
+            ));
         }
-        let length = rustix::io::read(self.input.get_ref(), &mut line[..])?;
-        if length == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+}
+
+/// It can be dropped while it waits.
+async fn typed_line(terminal: &OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
+    // The terminal belongs to other programs too, so it is not made non-blocking.
+    let input = AsyncFd::with_interest(terminal.as_fd(), Interest::READABLE)?;
+    // It is readable once there is a whole line, and then gives just that. Another line may be there
+    // already, of which nobody is told again.
+    while !is_readable(terminal)? {
+        input.readable().await?.clear_ready();
+    }
+    let mut line = Zeroizing::new(vec![0; MAX_LINE]);
+    let length = rustix::io::read(terminal, &mut line[..])?;
+    line.truncate(length);
+    Ok(line)
+}
+
+async fn first_line(input: OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut input = tokio::fs::File::from_std(input.into());
+    // Room for all of it, so that no copy is left behind.
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE));
+    while line.len() < MAX_LINE {
+        match input.read_u8().await {
+            Ok(b'\n') => break,
+            Ok(byte) => line.push(byte),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
         }
-        let text = std::str::from_utf8(&line[..length]).map_err(io::Error::other)?;
-        Ok(Zeroizing::new(
-            text.trim_end_matches(['\r', '\n']).to_owned(),
-        ))
     }
-
-    /// Asks for a line, without showing what is typed.
-    pub async fn ask_hidden(&self, text: &str) -> io::Result<Zeroizing<String>> {
-        let hidden = self.hide()?;
-        self.ask(text)?;
-        let line = self.line().await;
-        drop(hidden);
-        self.say("")?;
-        line
-    }
-
-    /// Shows nothing of what is typed, for as long as the result lives. Whatever was typed before
-    /// is forgotten.
-    pub fn hide(&self) -> io::Result<Hidden<'_>> {
-        Hidden::new(&self.input)
-    }
-
-    /// Shows this where it does not stay, for as long as the result lives.
-    pub fn show_apart(&self, text: &str) -> io::Result<Apart<'_>> {
-        write!(&self.output, "{OTHER_SCREEN}{text}")?;
-        (&self.output).flush()?;
-        Ok(Apart(&self.output))
-    }
+    Ok(line)
 }
 
 fn is_readable(terminal: &OwnedFd) -> io::Result<bool> {
@@ -101,33 +122,25 @@ fn is_readable(terminal: &OwnedFd) -> io::Result<bool> {
     Ok(poll(&mut input, Some(&Timespec::default()))? > 0)
 }
 
-pub struct Hidden<'a> {
-    terminal: &'a AsyncFd<OwnedFd>,
+/// For as long as it lives, the terminal does not show what is typed.
+struct Hidden<'a> {
+    terminal: &'a OwnedFd,
     before: Termios,
 }
 
 impl<'a> Hidden<'a> {
-    fn new(terminal: &'a AsyncFd<OwnedFd>) -> io::Result<Self> {
-        let before = tcgetattr(terminal.get_ref())?;
+    fn new(terminal: &'a OwnedFd) -> io::Result<Self> {
+        let before = tcgetattr(terminal)?;
         let mut modes = before.clone();
         modes.local_modes.remove(LocalModes::ECHO);
         // Forgets what was typed before the question was there.
-        tcsetattr(terminal.get_ref(), OptionalActions::Flush, &modes)?;
+        tcsetattr(terminal, OptionalActions::Flush, &modes)?;
         Ok(Self { terminal, before })
     }
 }
 
 impl Drop for Hidden<'_> {
     fn drop(&mut self) {
-        let _ = tcsetattr(self.terminal.get_ref(), OptionalActions::Now, &self.before);
-    }
-}
-
-pub struct Apart<'a>(&'a File);
-
-impl Drop for Apart<'_> {
-    fn drop(&mut self) {
-        let _ = write!(self.0, "{BACK}");
-        let _ = self.0.flush();
+        let _ = tcsetattr(self.terminal, OptionalActions::Now, &self.before);
     }
 }

@@ -63,7 +63,8 @@ pub fn check(phone: &TestPhone, host: &[u8], pending: Pending) -> Result<Shows, 
     let request: ApprovalRequest = load(&bytes).map_err(|_| "request")?;
     let expected = Kind::of(request.action.as_ref().unwrap());
     let found = match &pending.opens {
-        Some(Opens::SealedMaster(_)) => Kind::Release,
+        Some(Opens::SealedMaster(_)) if expected != Kind::NewPassword => Kind::Release,
+        Some(Opens::SealedMaster(_)) => Kind::NewPassword,
         _ => Kind::Decision,
     };
     if expected != found {
@@ -123,6 +124,16 @@ impl Shows {
 
     pub fn approve(&self, phone: &TestPhone) -> Answer {
         self.seal(&self.open(phone))
+    }
+
+    /// With a backup password that the user chose, exactly as it was typed.
+    pub fn approve_with(&self, phone: &TestPhone, password: &str) -> Answer {
+        let mut plaintext = self.open(phone);
+        plaintext[0] = 3;
+        plaintext.extend(u16::try_from(password.len()).unwrap().to_be_bytes());
+        plaintext.extend(password.as_bytes());
+        plaintext.resize(319, 0);
+        self.seal(&plaintext)
     }
 
     pub fn deny(&self, block: bool) -> Answer {

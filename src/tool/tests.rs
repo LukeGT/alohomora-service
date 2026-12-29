@@ -1,241 +1,147 @@
-//! A user at a terminal, for tests of the whole command.
+//! Running the whole command, for tests: as an agent does, and as somebody at a terminal does.
 
 use std::{
-    io,
-    os::fd::OwnedFd,
+    io::Write,
+    os::{fd::OwnedFd, unix::fs::PermissionsExt},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use argh::FromArgs;
 use rustix::{
     fs::{fcntl_setfl, Mode, OFlags},
     pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
-    termios::{tcsetwinsize, Winsize},
+    termios::{tcgetattr, LocalModes},
 };
-use tokio::{io::unix::AsyncFd, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{io::unix::AsyncFd, time::timeout};
 
 use super::*;
+use crate::root_core::store::Attestation;
 
-/// One run of the command in a terminal of its own.
-pub struct User {
-    keyboard: AsyncFd<OwnedFd>,
-    /// Everything that was shown, and how much of it the test has looked at.
-    shown: String,
-    seen: usize,
-    command: JoinHandle<Result<String, ToolError>>,
-    interrupt: oneshot::Sender<()>,
-}
-
-/// Sends the words to the command as `sudo alohomora …` does.
 pub fn args(words: &[&str]) -> Args {
     Args::from_args(&["alohomora"], words).unwrap_or_else(|exit| panic!("{}", exit.output))
 }
 
-impl User {
-    pub fn runs(words: &[&str], socket: &Path) -> Self {
+/// With no terminal anywhere, and this on standard input.
+pub async fn runs_with(input: &str, words: &[&str], socket: &Path) -> Result<Said, ToolError> {
+    runs_as(None, input, words, socket).await
+}
+
+pub async fn runs(words: &[&str], socket: &Path) -> Result<Said, ToolError> {
+    runs_with("", words, socket).await
+}
+
+/// `sudo -l` says this of the user who ran sudo.
+pub async fn runs_as(
+    rules: Option<&str>,
+    input: &str,
+    words: &[&str],
+    socket: &Path,
+) -> Result<Said, ToolError> {
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    std::fs::File::from(writer)
+        .write_all(input.as_bytes())
+        .unwrap();
+    let nowhere = std::fs::File::options()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let script = std::env::temp_dir().join(format!("alohomora-sudo-{}", uuid::Uuid::new_v4()));
+    if let Some(rules) = rules {
+        let text =
+            format!("#!/bin/sh\n[ \"$*\" = '-n -l -U alice' ] && cat <<'END'\n{rules}\nEND\n");
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let caller = rules.map(|_| "alice".to_owned());
+    let console = Console::new(&reader, &nowhere, &nowhere, caller, script.clone()).unwrap();
+    let end = timeout(Duration::from_secs(60), run(args(words), socket, &console)).await;
+    let _ = std::fs::remove_file(script);
+    end.expect("it waits")
+}
+
+/// Where somebody types.
+struct Keyboard {
+    keyboard: AsyncFd<OwnedFd>,
+    screen: OwnedFd,
+    shown: String,
+}
+
+impl Keyboard {
+    fn new() -> Self {
         let keyboard = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&keyboard).unwrap();
         unlockpt(&keyboard).unwrap();
         let name = ptsname(&keyboard, Vec::new()).unwrap();
         let flags = OFlags::RDWR | OFlags::NOCTTY;
         let screen = rustix::fs::open(name, flags, Mode::empty()).unwrap();
-        let size = Winsize {
-            ws_row: 60,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        tcsetwinsize(&screen, size).unwrap();
         fcntl_setfl(&keyboard, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
-        let (args, socket) = (args(words), socket.to_owned());
-        let (interrupt, interrupted) = oneshot::channel();
-        let command = tokio::spawn(async move {
-            let terminal = || Terminal::new(&screen, &screen);
-            let interrupted = async {
-                if interrupted.await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
-            run(args, &socket, terminal, interrupted).await
-        });
         Self {
             keyboard: AsyncFd::new(keyboard).unwrap(),
+            screen,
             shown: String::new(),
-            seen: 0,
-            command,
-            interrupt,
         }
     }
 
-    async fn read(&mut self) -> io::Result<usize> {
-        let mut bytes = [0; 4096];
-        loop {
-            let mut ready = self.keyboard.readable().await?;
+    async fn sees(&mut self, text: &str) {
+        while !self.shown.contains(text) {
+            let mut bytes = [0; 4096];
+            let mut ready = self.keyboard.readable().await.unwrap();
             let read =
                 ready.try_io(|keyboard| Ok(rustix::io::read(keyboard.get_ref(), &mut bytes)?));
-            if let Ok(read) = read {
-                let length = read?;
-                self.shown
-                    .push_str(&String::from_utf8_lossy(&bytes[..length]));
-                return Ok(length);
+            if let Ok(length) = read {
+                let part = String::from_utf8_lossy(&bytes[..length.unwrap()]).into_owned();
+                self.shown.push_str(&part);
             }
         }
     }
 
-    /// Waits until this is on the screen, after what was waited for before. Returns what came until
-    /// then.
-    pub async fn sees(&mut self, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(at) = self.shown[self.seen..].find(text) {
-                let end = self.seen + at + text.len();
-                let part = self.shown[self.seen..end].to_owned();
-                self.seen = end;
-                return part;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let read = timeout(left, self.read()).await;
-            // The other end of a terminal that is closed gives an error.
-            if !matches!(read, Ok(Ok(_))) {
-                panic!("no {text:?} after:\n{}", self.shown);
-            }
-        }
+    fn types(&self, text: &str) {
+        rustix::io::write(self.keyboard.get_ref(), text.as_bytes()).unwrap();
     }
 
-    pub async fn types(&mut self, text: &str) {
-        self.presses(&format!("{text}\n"));
-    }
-
-    pub fn presses(&mut self, keys: &str) {
-        rustix::io::write(self.keyboard.get_ref(), keys.as_bytes()).unwrap();
-    }
-
-    /// The new passphrase, once it is on the screen. It is typed back too.
-    pub async fn makes_passphrase(&mut self) -> String {
-        self.sees("Press Enter to see it.").await;
-        self.types("").await;
-        self.sees("Your emergency passphrase:").await;
-        let shown = self.sees("Write it down").await;
-        let passphrase = shown.trim_end_matches("Write it down").trim().to_owned();
-        self.types("").await;
-        self.sees("(it stays hidden):").await;
-        self.types(&passphrase).await;
-        passphrase
-    }
-
-    /// The link under the QR code.
-    pub async fn scans(&mut self) -> String {
-        self.sees("https://").await;
-        let link = self.sees("\r\n").await;
-        self.sees("Waiting for the phone").await;
-        format!("https://{}", link.trim_end())
-    }
-
-    /// Everything that was shown, and how it ended.
-    pub async fn ends(mut self) -> (String, Result<String, ToolError>) {
-        let command = &mut self.command;
-        let end = timeout(Duration::from_secs(60), command).await;
-        let end = end.expect("it goes on").unwrap();
-        while let Ok(Ok(1..)) = timeout(Duration::from_millis(200), self.read()).await {}
-        (self.shown, end)
-    }
-
-    /// Ctrl+C. Returns what the command says to that.
-    pub async fn interrupts(self) -> String {
-        match self.is_interrupted().await {
-            Err(ToolError::Interrupted(text)) => text,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// The same, if it may just have ended.
-    pub async fn is_interrupted(mut self) -> Result<String, ToolError> {
-        let (interrupt, _) = oneshot::channel();
-        let interrupt = std::mem::replace(&mut self.interrupt, interrupt);
-        let _ = interrupt.send(());
-        self.ends().await.1
-    }
-
-    /// It is killed, and says nothing any more.
-    pub fn dies(self) {
-        self.command.abort();
+    fn is_shown(&self) -> bool {
+        let modes = tcgetattr(&self.screen).unwrap().local_modes;
+        modes.contains(LocalModes::ECHO)
     }
 }
 
 #[tokio::test]
-async fn it_says_what_to_do_without_a_core_or_a_terminal() {
+async fn the_backup_password_is_typed_without_being_shown() {
+    let mut user = Keyboard::new();
+    let console = Console::new(&user.screen, &user.screen, &user.screen, None, "".into()).unwrap();
+    // Typed ahead, for something else.
+    user.types("before\n");
+    user.sees("before").await;
+    let (typed, ()) = tokio::join!(console.password("Which one?"), async {
+        user.sees("Which one?").await;
+        assert!(!user.is_shown());
+        user.types("lamp ri");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        user.types("ver\n");
+    });
+    assert_eq!(typed.unwrap().as_str(), "lamp river");
+    user.types("shown again\n");
+    user.sees("shown again").await;
+    assert!(!user.shown.contains("lamp") && !user.shown.contains("river"));
+
+    // The terminal is as before if it is given up.
+    let waiting = timeout(Duration::from_millis(100), console.password("Which one?"));
+    assert!(waiting.await.is_err());
+    assert!(user.is_shown());
+}
+
+#[tokio::test]
+async fn it_says_what_to_do_without_a_core_or_a_password() {
     let nowhere = Path::new("/nonexistent/socket");
-    let terminal = || Err(io::ErrorKind::Other.into());
-    let end = run(
-        args(&["devices"]),
-        nowhere,
-        terminal,
-        std::future::pending(),
-    )
-    .await;
+    let end = runs(&["devices"], nowhere).await;
     assert!(end.unwrap_err().to_string().contains("systemctl status"));
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    drop(writer);
     let file = std::fs::File::open("/dev/null").unwrap();
-    assert!(Terminal::new(&file, &file).is_err());
-}
-
-/// The phone was stored right before the core heard of Ctrl+C, and the command had not heard of that.
-#[tokio::test]
-async fn an_interrupted_command_asks_the_core_what_was_done() {
-    let id = DeviceId::from_bytes([7; 32]);
-    let paired = || Reply::Paired { id, note: None };
-    let cases = [
-        (
-            &["pair"][..],
-            Some(paired()),
-            "paired already, with the id 07070707",
-        ),
-        (
-            &["pair"],
-            Some(Reply::Failed("No.".into())),
-            "Nothing was paired",
-        ),
-        (
-            &["approve"],
-            Some(Reply::Settled(Settled::Approved)),
-            "approved already",
-        ),
-        (
-            &["approve"],
-            Some(Reply::Settled(Settled::NotWaiting)),
-            "Nothing was approved",
-        ),
-        (&["pair"], None, "does not say"),
-    ];
-    for (words, last, expected) in cases {
-        let (own, core) = UnixStream::pair().unwrap();
-        let core = tokio::spawn(async move {
-            let (mut reader, mut writer) = core.into_split();
-            while let Ok(Some(ask)) = control::read::<Ask>(&mut reader).await {
-                match (ask, &last) {
-                    (Ask::Stop, Some(last)) => {
-                        control::write(&mut writer, last).await.unwrap();
-                        control::write(&mut writer, &Reply::Stopped).await.unwrap();
-                    }
-                    // It has gone.
-                    (Ask::Stop, None) => return,
-                    (Ask::Devices, _) => {
-                        let devices = Devices {
-                            passphrase: PassphraseState::Set,
-                            phones: vec![],
-                            problems: vec![],
-                        };
-                        let reply = Reply::Devices(devices);
-                        control::write(&mut writer, &reply).await.unwrap();
-                    }
-                    other => panic!("{other:?}"),
-                }
-            }
-        });
-        let text = interrupt(&args(words).command, &mut Core::with(own)).await;
-        assert!(text.contains(expected), "{words:?}: {text}");
-        core.await.unwrap();
-    }
+    let console = Console::new(&reader, &file, &file, None, "".into()).unwrap();
+    let end = console.password("?").await.unwrap_err();
+    assert!(end.to_string().contains("No backup password was given"));
 }
 
 #[test]
@@ -258,4 +164,35 @@ fn a_phone_is_found_by_name_or_id_if_there_is_just_one() {
     );
     // One whose file is damaged is not in the list.
     assert_eq!(id(&"77".repeat(32)), Some(0x77));
+}
+
+#[test]
+fn a_status_is_one_line_unless_something_needs_to_be_known() {
+    let phone = |attestation| NewPhone {
+        name: "Pixel\x1b[2J".into(),
+        model: "Example 12".into(),
+        attestation,
+    };
+    let warnings = vec!["Unlocked.".to_owned()];
+    let (lines, exit) = standing_lines(
+        Task::Phone,
+        Step::NewPhone(phone(Attestation::Failed { warnings })),
+    );
+    assert_eq!(exit, Exit::Waiting);
+    assert_eq!(
+        lines,
+        [
+            "Waiting: confirm with your fingerprint on the phone Pixel\\u{1b}[2J (Example 12).",
+            "  Warning: Unlocked."
+        ]
+    );
+    for (task, next) in [
+        (Task::FirstPhone, "alohomora setup"),
+        (Task::Phone, "alohomora pair"),
+        (Task::BackupPassword, "alohomora backup-password"),
+    ] {
+        let (lines, exit) = standing_lines(task, Step::Failed("It ended.".into()));
+        assert_eq!((lines.len(), exit), (1, Exit::Failed));
+        assert!(lines[0].starts_with("Failed: It ended. ") && lines[0].ends_with(next));
+    }
 }

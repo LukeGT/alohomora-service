@@ -232,6 +232,8 @@ fn shared_transport_key() -> Vec<u8> {
 pub static PHONE: LazyLock<TestPhone> = LazyLock::new(|| TestPhone::new("rsa2048"));
 pub static OTHER_PHONE: LazyLock<TestPhone> = LazyLock::new(|| TestPhone::new("rsa3072"));
 pub const PASSPHRASE: &str = "test passphrase";
+/// One that a phone may choose.
+pub const NEW_PASSWORD: &str = "Lamp river cloud basket  window pencil";
 
 pub fn metadata(label: &str) -> ItemMetadata {
     ItemMetadata {

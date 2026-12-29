@@ -2,8 +2,8 @@
 //! can reach (7.5).
 //!
 //! Every frame is a 4-byte big-endian length and JSON. Both come from the same build, so there are no
-//! versions. The command asks one thing after the other, and gets one [`Reply`] for each, except
-//! where [`Ask`] says otherwise.
+//! versions. The command asks one thing after the other, and gets one [`Reply`] for each. None of them
+//! takes longer than some seconds.
 
 use std::{fmt, io};
 
@@ -13,8 +13,9 @@ use zeroize::Zeroizing;
 
 use crate::root_core::{
     ids::DeviceId,
-    requests::{RequestNumber, Status},
+    requests::RequestNumber,
     store::Attestation,
+    tasks::{CodeAnswer, Step, Task},
 };
 
 /// The socket's name in the core's runtime directory.
@@ -22,7 +23,7 @@ pub const SOCKET_NAME: &str = "core.sock";
 /// Thirty requests of 256 KiB, in base64.
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 
-/// A passphrase on its way. It is wiped when dropped, and never printed.
+/// A backup password on its way. It is wiped when dropped, and never printed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Typed(pub Zeroizing<String>);
@@ -38,105 +39,79 @@ impl fmt::Debug for Typed {
 pub enum Ask {
     /// [`Reply::Devices`]
     Devices,
-    /// Creates the emergency passphrase, and with it the master key. [`Reply::Done`]
-    SetUp { passphrase: Typed },
-    /// [`Reply::Link`], and then whatever happens, until [`Reply::Paired`] or [`Reply::Failed`].
-    /// Meanwhile only [`Ask::ApprovePairing`] and [`Ask::Stop`] may follow.
+    /// Starts pairing the first phone. [`Reply::Link`]
+    SetUp { host_name: String },
+    /// Starts pairing another one, which a phone approves, or this backup password. [`Reply::Link`]
+    /// or [`Reply::WrongPassword`]
     Pair {
         host_name: String,
         replaces: Option<DeviceId>,
+        password: Option<Typed>,
     },
-    /// The code of the new phone, with the emergency passphrase. It has no reply of its own.
-    ApprovePairing { code: String, passphrase: Typed },
+    /// What the new phone shows. [`Reply::Code`]
+    Code(String),
+    /// [`Reply::Status`]
+    Status,
+    /// Asks the phones for a new backup password. [`Reply::Done`]
+    NewPassword,
     /// [`Reply::Done`]
     Revoke { device: DeviceId },
-    /// [`Reply::Done`] or [`Reply::WrongPassphrase`]
-    ReplacePassphrase { present: Typed, new: Typed },
     /// [`Reply::Requests`]
     Requests,
-    /// [`Reply::Settled`] or [`Reply::WrongPassphrase`]. The number is one of [`Reply::Requests`] on
+    /// [`Reply::Settled`] or [`Reply::WrongPassword`]. The number is one of [`Reply::Requests`] on
     /// this same connection.
     Approve {
         request: RequestNumber,
-        passphrase: Typed,
+        password: Typed,
     },
-    /// Ends what is in progress. First comes the reply that is still missing, which says what became
-    /// of it, and then [`Reply::Stopped`].
-    Stop,
 }
 
+/// Each of them can also be answered with [`Reply::Failed`].
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Devices(Devices),
-    /// `note` is something that is left to do or to know.
-    Done {
-        note: Option<String>,
-    },
-    WrongPassphrase,
-    /// For the user, as a whole sentence.
+    Done,
+    WrongPassword,
+    /// For the user, as whole sentences.
     Failed(String),
-
     /// For the QR code. **It holds the secret of the pairing.**
     Link(String),
-    /// A phone connected with the QR code. `asked` are the phones that can approve it. If there is
-    /// none, it takes the passphrase.
-    Found {
-        name: String,
-        model: String,
-        attestation: Attestation,
-        asked: Vec<String>,
-    },
-    /// What became of the request on the phones that were asked.
-    Asked(Status),
-    /// By the device of this name. The new phone has to try its key next.
-    Approved {
-        by: String,
-    },
-    Paired {
-        id: DeviceId,
-        note: Option<String>,
-    },
-
+    Code(CodeAnswer),
+    /// Of what was started last. `None` if that was before the core started.
+    Status(Option<Standing>),
     Requests(Vec<Waiting>),
     Settled(Settled),
-    /// Nothing more follows.
-    Stopped,
 }
 
-/// What to do about a store in which something cannot be read that nothing here can make again.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Standing {
+    pub task: Task,
+    pub step: Step,
+    /// Until it fails by itself.
+    pub minutes_left: Option<u64>,
+}
+
+/// What to do about the backup password if it cannot be read.
 pub const REPAIR: &str =
-    "Try again, in case the disk had trouble. If that does not help, restore the \
-                          store from a backup.";
+    "Let a phone choose a new one: sudo alohomora backup-password. If you have \
+                          no phone, try again, in case the disk had trouble, or restore the store \
+                          from a backup.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PassphraseState {
+pub enum PasswordState {
     Set,
-    /// There never was one.
+    /// There never was one, nor a phone.
     NotSetUp,
     Unreadable,
-}
-
-impl PassphraseState {
-    /// For the user: why it cannot be used, and the way out.
-    pub fn problem(self) -> Option<String> {
-        match self {
-            Self::Set => None,
-            Self::NotSetUp => {
-                Some("Alohomora is not set up yet. Run: sudo alohomora setup".to_owned())
-            }
-            Self::Unreadable => Some(format!(
-                "Your emergency passphrase is set up, but it cannot be read. {REPAIR}"
-            )),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Devices {
-    pub passphrase: PassphraseState,
+    pub password: PasswordState,
     pub phones: Vec<PhoneInfo>,
     /// What is wrong with the store.
     pub problems: Vec<String>,
@@ -168,7 +143,7 @@ pub enum Settled {
     Cancelled,
     /// Something changed after it was shown.
     Refused,
-    /// It ended before the passphrase was there.
+    /// It ended before the password was there.
     NotWaiting,
 }
 

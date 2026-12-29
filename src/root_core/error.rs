@@ -53,6 +53,8 @@ pub enum StoreError {
     #[error("the approval was refused")]
     Refused,
 
+    #[error("no phone that is paired can approve this")]
+    NoPhone,
     #[error("no such {0}")]
     NotFound(&'static str),
     #[error("a label must not be empty")]
@@ -66,20 +68,20 @@ pub enum StoreError {
     #[error("the store has a master key already")]
     AlreadyInitialised,
     #[error(
-        "the emergency passphrase cannot be read, so the last phone that can approve cannot be removed"
+        "the backup password cannot be read, so the last phone that can approve cannot be removed"
     )]
     LastDevice,
-    #[error("the emergency passphrase cannot be removed, only replaced")]
+    #[error("the backup password cannot be removed, only replaced")]
     OnlyReplaceable,
-    #[error("this device cannot be read, and it may be the emergency passphrase, so it stays")]
+    #[error("this device cannot be read, and it may be the backup password, so it stays")]
     MayBePassphrase,
     /// There never was a device.
-    #[error("there is no emergency passphrase yet")]
+    #[error("there is no backup password yet")]
     NotSetUp,
     /// Its record is damaged or missing, or the disk does not give it.
-    #[error("the emergency passphrase cannot be read")]
+    #[error("the backup password cannot be read")]
     UnreadablePassphrase,
-    #[error("rotation needs a passphrase for the emergency device {0}")]
+    #[error("rotation needs the backup password for the device {0}")]
     PassphraseNeeded(DeviceId),
     #[error("{0} is not an emergency device")]
     NotAnEmergencyDevice(DeviceId),

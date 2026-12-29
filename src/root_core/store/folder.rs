@@ -674,6 +674,16 @@ impl<D: Disk> Folder<'_, D> {
         Ok(readable)
     }
 
+    /// Without the ones that were replaced, as well.
+    pub fn unreadable_devices(&self, keys: &HostKeys) -> Result<Vec<DeviceId>> {
+        let replacements = self.replacements()?;
+        let ids = self.ids::<DeviceId>()?.into_iter();
+        let present = ids.filter(|id| !replacements.iter().any(|(_, old)| old == id));
+        Ok(present
+            .filter(|id| self.device_record(keys, id).is_err())
+            .collect())
+    }
+
     /// The new and the old device of every replacement that is not finished.
     fn replacements(&self) -> Result<BTreeSet<(DeviceId, DeviceId)>> {
         self.names().map(|names| names.replacements)

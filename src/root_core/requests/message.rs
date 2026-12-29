@@ -39,6 +39,8 @@ pub enum Kind {
     Release,
     /// A yes.
     Decision,
+    /// The master key, and a backup password that the user chose on the phone.
+    NewPassword,
 }
 
 impl Kind {
@@ -55,6 +57,7 @@ impl Kind {
             | Action::RotateMaster(_)
             | Action::RekeyHost(_)
             | Action::ConfirmPairing(_) => Self::Release,
+            Action::SetBackupPassword(_) => Self::NewPassword,
         }
     }
 }
@@ -202,8 +205,9 @@ pub struct Prepared {
     pub kind: Kind,
     pub answer_key: AnswerKey,
     pub copies: BTreeMap<DeviceId, Copy>,
-    /// A phone that is added to the host, for which the passphrase alone is no approval.
-    pub is_pairing: bool,
+    /// The backup password alone is no approval: a phone that is added takes a code too, and a new
+    /// password comes from a phone.
+    pub is_for_phones: bool,
     pub request: RequestBytes,
     compressed: Vec<u8>,
 }
@@ -217,7 +221,7 @@ impl Prepared {
         devices: &[(DeviceId, Device)],
     ) -> Result<Self, MessageError> {
         let kind = Kind::of(&action);
-        let is_pairing = matches!(action, Action::PairDevice(_));
+        let is_for_phones = matches!(action, Action::PairDevice(_) | Action::SetBackupPassword(_));
         let answer_key = AnswerKey::generate()?;
         let request = RequestBytes::new(requester, action, lifetime, &answer_key)?;
         let copies = devices.iter().filter_map(|(id, device)| match device {
@@ -227,7 +231,9 @@ impl Prepared {
             } => {
                 let hash = request.hash_for(host_key.pin(), id);
                 let opens = match kind {
-                    Kind::Release => Ok(Opens::SealedMaster(sealed_master.clone())),
+                    Kind::Release | Kind::NewPassword => {
+                        Ok(Opens::SealedMaster(sealed_master.clone()))
+                    }
                     Kind::Decision => {
                         Challenge::new(&phone.fingerprint_key, &hash).map(Opens::Challenge)
                     }
@@ -241,7 +247,7 @@ impl Prepared {
             kind,
             answer_key,
             copies: copies.collect::<Result<_, StoreError>>()?,
-            is_pairing,
+            is_for_phones,
             compressed: request.compressed(),
             request,
         })

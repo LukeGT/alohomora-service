@@ -30,6 +30,7 @@ use alohomora_protocol::{
     Received, Requester, Settled,
 };
 use log::{error, info, warn};
+use rustix::process::getpid;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -49,7 +50,7 @@ pub use self::{
 use super::{
     disk::Disk,
     ids::{DeviceId, RequestHash},
-    keys::MasterKey,
+    keys::{MasterKey, Passphrase},
     network_link::{self, Link, PhoneConnection, Phones},
     store::{Device, Store},
     StoreError,
@@ -78,6 +79,24 @@ pub struct Question {
     pub except: Option<DeviceId>,
 }
 
+impl Question {
+    /// For a command of root's that does not wait for the answer. The core itself waits, so the
+    /// request ends with whoever has the [`Ticket`].
+    pub fn by_root(
+        requester: Requester,
+        action: Action,
+        except: Option<DeviceId>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            requester,
+            action,
+            process: RequesterProcess::open(getpid())?,
+            is_unchanged: Box::new(|| true),
+            except,
+        })
+    }
+}
+
 /// Why nobody was asked.
 #[derive(Debug, thiserror::Error)]
 pub enum NotAsked {
@@ -98,6 +117,8 @@ pub enum Approval {
     /// The master key. Dropping it wipes it.
     Release(MasterKey),
     Decision,
+    /// It is strong enough.
+    NewPassword(MasterKey, Passphrase),
 }
 
 /// How a request ended.
@@ -106,7 +127,7 @@ pub enum Ended {
     Denied,
     Expired,
     Cancelled,
-    /// A phone approved, but what it showed had changed by then.
+    /// A phone approved, but what it showed had changed by then, or its new password is too weak.
     Refused,
 }
 
@@ -125,7 +146,7 @@ pub enum NoWindow {
 /// It ends if too much happens at once. **Dropping it closes the window.**
 pub type Window = mpsc::Receiver<(Link, network_link::Event)>;
 
-/// A request that waits, for the emergency passphrase.
+/// A request that waits, for the backup password.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub number: RequestNumber,
@@ -133,7 +154,7 @@ pub struct Listed {
     pub request: Vec<u8>,
 }
 
-/// What became of an approval by the emergency passphrase.
+/// What became of an approval by the backup password.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settlement {
     Settled(Outcome),
@@ -239,8 +260,7 @@ impl Requests {
         let _ = self.0.send(Call::Removed(device)).await;
     }
 
-    /// What the emergency passphrase can approve now: everything but pairings, for which it counts
-    /// only together with a code (7.2).
+    /// What the backup password can approve now: everything but what only a phone can do (7.2, 7.5).
     pub async fn list(&self) -> Vec<Listed> {
         let (reply, answer) = oneshot::channel();
         let _ = self.0.send(Call::List(reply)).await;
@@ -401,8 +421,12 @@ impl<D: Disk + Send + Sync> Worker<D> {
         if self.window.as_ref().is_some_and(is_open) {
             return Err(NoWindow::Busy);
         }
-        if self.link.is_none() {
-            return Err(NoWindow::NoNetwork);
+        let link = self.link.as_ref().ok_or(NoWindow::NoNetwork)?;
+        // What came to a window before this one has no part in it.
+        for phone in link.phones() {
+            if self.state.device_of(phone.id).is_none() {
+                let _ = link.close_phone(phone.id).await;
+            }
         }
         let (tell, window) = mpsc::channel(QUEUE);
         self.window = Some(OpenWindow { token, tell });
@@ -430,7 +454,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
 
     fn list(&self) -> Vec<Listed> {
         let waiting = self.state.waiting(BootTime::now());
-        let waiting = waiting.filter(|(_, waiting)| !waiting.prepared.is_pairing);
+        let waiting = waiting.filter(|(_, waiting)| !waiting.prepared.is_for_phones);
         waiting
             .map(|(number, waiting)| Listed {
                 number,
@@ -446,7 +470,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         master: MasterKey,
     ) -> Settlement {
         let is_it = |(number, waiting): &(RequestNumber, &Waiting)| {
-            *number == request && !waiting.prepared.is_pairing
+            *number == request && !waiting.prepared.is_for_phones
         };
         let Some((_, waiting)) = self.state.waiting(BootTime::now()).find(is_it) else {
             return Settlement::NotWaiting;
@@ -454,6 +478,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let approval = match waiting.prepared.kind {
             Kind::Release => Approval::Release(master),
             Kind::Decision => Approval::Decision,
+            // Not one of those that are listed.
+            Kind::NewPassword => return Settlement::NotWaiting,
         };
         let (outcome, approval) = waiting.second_check(approval);
         self.step_with(Event::Ended(request, outcome, Some(device)), approval)
@@ -826,6 +852,13 @@ impl<D: Disk + Send + Sync> Worker<D> {
             }
             (Returned::InnerBlob(blob), Opens::SealedMaster(_)) => {
                 Approval::Release(self.store.open_inner_blob(device, &blob)?)
+            }
+            (Returned::NewPassword(blob, password), Opens::SealedMaster(_)) => {
+                let master = self.store.open_inner_blob(device, &blob)?;
+                match Passphrase::chosen(password) {
+                    Some(password) => Approval::NewPassword(master, password),
+                    None => return Ok(verdict(Outcome::Refused, false, None)),
+                }
             }
             _ => return Err(refused()),
         };
