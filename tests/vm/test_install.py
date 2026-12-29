@@ -617,6 +617,7 @@ def a_trial_for_somebody_else():
     rules = SUDOERS.read_bytes()
     free = pathlib.Path("/etc/sudoers.d/tester")
     free.write_text(f"{USER} ALL=(ALL) {NEEDS_NO_PASSWORD}\n")
+    free.chmod(0o440)
     alohomora("sudo", "on", "--user", USER, "--end-nopasswd", "--without-linux-password")
     assert TRIAL.exists() and SUDOERS.read_bytes() != rules
     wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
