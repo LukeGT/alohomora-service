@@ -422,7 +422,11 @@ impl<D: Disk> Store<D> {
         let device = self
             .keys
             .wrap_for_emergency(master, &id, name, password, outdates)?;
-        let (replaces, replaced) = match (old.keys().next(), &damaged[..]) {
+        // One that is outdated already may be deleted before that.
+        let mut current = old
+            .keys()
+            .filter(|id| !old.values().any(|outdates| outdates.contains(id)));
+        let (replaces, replaced) = match (current.next(), &damaged[..]) {
             (Some(old), _) => (Some(*old), Replaced::Old),
             (None, [only]) => (Some(*only), Replaced::Unreadable(*only)),
             (None, _) => (None, Replaced::OneOf(damaged)),

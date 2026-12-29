@@ -879,6 +879,13 @@ fn a_crash_while_the_backup_password_is_replaced_leaves_one() {
 /// With two that cannot be read, nobody can tell which one is the password.
 #[test]
 fn a_new_backup_password_leaves_alone_what_may_be_a_phone() {
+    // The ids are random, and which of them comes first must not matter.
+    for _ in 0..12 {
+        replace_among_what_cannot_be_read();
+    }
+}
+
+fn replace_among_what_cannot_be_read() {
     use crate::root_core::store::Replaced;
     let Sample {
         store,
