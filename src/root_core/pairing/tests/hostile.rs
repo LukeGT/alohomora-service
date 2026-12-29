@@ -30,7 +30,7 @@ use crate::{
             tests::{hostile::Hostile, phone::check, questions::sudo},
             Settlement,
         },
-        store::{Device, Store},
+        store::{Device, OnTrial, Store},
         tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step},
         tests::{
             crash::CRASHES,
@@ -902,4 +902,32 @@ fn a_new_backup_password_leaves_alone_what_may_be_a_phone() {
     disk.take(&device_path(&store.emergency_device().unwrap()));
     assert_eq!(new(NEW_PASSWORD).unwrap(), Replaced::OneOf(vec![]));
     assert!(store.emergency_device().is_ok());
+}
+
+/// What the same phone opened in a setup that was given up has another master key in it.
+#[test]
+fn the_first_phone_is_stored_only_with_the_key_that_was_made_for_it() {
+    use crate::root_core::keys::InnerBlob;
+    let store = create(&SimDisk::default()).unwrap();
+    let blob = |on_trial: &OnTrial| {
+        let Device::Phone { sealed_master, .. } = on_trial.device().1 else {
+            panic!("not a phone");
+        };
+        InnerBlob::from_answer(PHONE.open(sealed_master.as_bytes())).unwrap()
+    };
+    let given_up = store.wrap_first(PHONE.phone.clone()).unwrap();
+    let on_trial = store.wrap_first(PHONE.phone.clone()).unwrap();
+    let (old, own) = (blob(&given_up), blob(&on_trial));
+    let enrol = |on_trial, blob| {
+        store.enrol_tried_phone(on_trial, blob, "Password".into(), passphrase(NEW_PASSWORD))
+    };
+    assert!(matches!(enrol(on_trial, &old), Err(StoreError::Refused)));
+    assert!(store.devices().unwrap().is_empty());
+    assert!(matches!(enrol(given_up, &own), Err(StoreError::Refused)));
+    let on_trial = store.wrap_first(PHONE.phone.clone()).unwrap();
+    let own = blob(&on_trial);
+    enrol(on_trial, &own).unwrap();
+    // There is a master key now, so there is no other first phone.
+    let another = store.wrap_first(OTHER_PHONE.phone.clone());
+    assert!(matches!(another, Err(StoreError::AlreadyInitialised)));
 }
