@@ -159,6 +159,13 @@ pub enum ToolError {
     CoreGone,
     #[error("The Alohomora service said something unexpected. Restart it after an update.")]
     OutOfPlace,
+    /// The service could not run either.
+    #[error(
+        "Alohomora cannot lock its memory here, and without that your secrets could reach the disk. \
+         Nothing was done.\n\
+         A container needs the capability CAP_IPC_LOCK for it."
+    )]
+    NoLockedMemory,
     /// Ctrl+C, while the backup password was asked for.
     #[error("Stopped. Nothing was done.")]
     Interrupted,

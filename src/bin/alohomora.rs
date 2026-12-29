@@ -43,7 +43,7 @@ async fn run(args: Args) -> Result<Said, ToolError> {
         return Err(ToolError::NotRoot);
     }
     // The backup password passes through here.
-    protect_memory()?;
+    protect_memory().map_err(|_| ToolError::NoLockedMemory)?;
     let caller = std::env::var("SUDO_USER").ok();
     let caller = caller.filter(|user| user != "root");
     let note = args.prepare(caller.as_deref())?;
