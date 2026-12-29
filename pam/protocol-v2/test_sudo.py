@@ -44,8 +44,11 @@ def run(*command, **options):
 
 
 def install():
-    # From an earlier run.
-    subprocess.run(["systemctl", "stop", *SOCKETS, "alohomora-core.service"], capture_output=True)
+    # From an earlier run, or from test-units.sh, whose network process would take the phone's place.
+    units = [*SOCKETS, "alohomora-core.service", "alohomora-network.service"]
+    subprocess.run(["systemctl", "stop", *units], capture_output=True)
+    pathlib.Path("/etc/systemd/system/alohomora-network.service").unlink(missing_ok=True)
+    shutil.rmtree("/etc/systemd/system/alohomora-core.service.d", ignore_errors=True)
     LIB.mkdir(parents=True, exist_ok=True)
     for name in ("alohomora-core", "alohomora-sudo"):
         shutil.copy(BIN / name, LIB / name)
