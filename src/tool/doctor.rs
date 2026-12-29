@@ -5,8 +5,8 @@
 use std::{path::Path, process::Command};
 
 use super::{
-    named_phones, show::escape, sudo_rules, sudo_switch, Console, Core, Exit, Said, ToolError,
-    NOT_SET_UP,
+    named_phones, programs, show::escape, sudo_rules, sudo_switch, Console, Core, Exit, Said,
+    ToolError, NOT_SET_UP,
 };
 use crate::control::{Ask, PasswordState, Reply};
 
@@ -57,6 +57,7 @@ pub async fn run(socket: &Path, console: &Console) -> Result<Said, ToolError> {
     let mut report = Report(Vec::new());
     service(&mut report, socket).await?;
     sudo(&mut report, console)?;
+    whose_programs(&mut report)?;
     Ok(report.said())
 }
 
@@ -122,6 +123,24 @@ async fn relay(report: &mut Report, core: &mut Core) -> Result<(), ToolError> {
             "Relay",
             &format!("{relay} does not answer: {why}"),
         );
+    }
+    Ok(())
+}
+
+/// Nothing is wrong without it, so it is no more than a note.
+fn whose_programs(report: &mut Report) -> Result<(), ToolError> {
+    if !programs::is_there() {
+        return Ok(());
+    }
+    match programs::chosen()? {
+        Some(uid) => {
+            let text = format!("those of user {uid} can ask for their secrets");
+            report.says(Mark::Good, "Programs", &text);
+        }
+        None => {
+            let text = "none can ask for its secrets. To let yours: sudo alohomora programs on";
+            report.says(Mark::Note, "Programs", text);
+        }
     }
     Ok(())
 }

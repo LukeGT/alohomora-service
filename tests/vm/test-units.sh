@@ -13,7 +13,7 @@ systemd-detect-virt --quiet --vm || fail "not a virtual machine"
 
 lib=/usr/lib/alohomora
 network_user=alohomora-network
-apt-get install -y "${here}/alohomora.deb" >/dev/null
+apt-get install -y --no-install-recommends "${here}/alohomora.deb" >/dev/null
 echo ALOHOMORA_RELAY=relay.invalid >/etc/alohomora.conf
 alohomora setup >/dev/null
 pid() { systemctl show -P MainPID "alohomora-$1.service"; }

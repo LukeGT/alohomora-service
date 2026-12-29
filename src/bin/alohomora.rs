@@ -44,10 +44,10 @@ async fn run(args: Args) -> Result<Said, ToolError> {
     }
     // The backup password passes through here.
     protect_memory()?;
-    let note = args.prepare()?;
-    print!("{note}");
     let caller = std::env::var("SUDO_USER").ok();
     let caller = caller.filter(|user| user != "root");
+    let note = args.prepare(caller.as_deref())?;
+    print!("{note}");
     let console = Console::new(&stdin(), &stderr(), &stdout(), caller, SUDO.into())?;
     let end = tool::run(args, &PathBuf::from(DIRECTORY).join(SOCKET_NAME), &console).await;
     end.map_err(ToolError::or_not_set_up)

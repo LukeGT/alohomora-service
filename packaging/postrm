@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 
+if [ "$1" = purge ]; then
+    # What `alohomora programs on` made.
+    rm -rf /etc/systemd/system/alohomora-programs.socket.d
+    rm -f /etc/systemd/system/user@*.service.wants/alohomora-programs@*.service
+fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
     if [ -x /usr/bin/deb-systemd-helper ]; then
         # shellcheck disable=SC2043

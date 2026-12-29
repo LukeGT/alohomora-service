@@ -14,7 +14,7 @@ use std::{
 
 use zeroize::Zeroizing;
 
-use super::{failed, systemctl, ToolError};
+use super::{failed, programs, systemctl, ToolError};
 use crate::root_core::{
     disk::PrivateDirectory,
     keys::{LocalKey, LocalKeySealer},
@@ -33,13 +33,16 @@ const WITHOUT_TPM: &str =
      of your secrets, though not the secrets, and can pretend to your phone to be this machine.\n";
 
 /// Makes the store if there is none, and starts the service. Returns what the user should know.
-pub fn prepare() -> Result<String, ToolError> {
+///
+/// The programs of whoever ran the first setup may ask from then on, if there is no other keyring.
+pub fn prepare(caller: Option<&str>) -> Result<String, ToolError> {
     if !Path::new("/run/systemd/system").exists() {
         return Err(failed(
             "Alohomora needs systemd, which does not run here. Nothing was done.",
         ));
     }
     let mut note = String::new();
+    let mut asks = None;
     if !exists() {
         for directory in [STATE, DIRECTORY] {
             match DirBuilder::new().mode(0o700).create(directory) {
@@ -55,10 +58,21 @@ pub fn prepare() -> Result<String, ToolError> {
         if !sealer.has_tpm {
             note = WITHOUT_TPM.to_owned();
         }
+        if let Some(user) = caller.filter(|_| programs::is_there()) {
+            match programs::choose(user) {
+                Ok(uid) => asks = Some(uid),
+                Err(why) => note += &format!("Note: {why}\n"),
+            }
+        }
     }
     systemctl(&["start", "alohomora-core.service"]).map_err(|_| ToolError::NoCore)?;
     // The core starts it too, but does not wait until it is ready. Without it, `setup` says so.
     let _ = systemctl(&["start", "alohomora-network.service"]);
+    if let Some(uid) = asks {
+        if let Err(why) = programs::start(uid) {
+            note += &format!("Note: programs cannot ask for their secrets yet: {why}\n");
+        }
+    }
     Ok(note)
 }
 

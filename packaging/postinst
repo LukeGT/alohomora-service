@@ -21,6 +21,8 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; 
         if systemctl restart alohomora-core.service; then
             # It can wait for the core for a while. Without it, passwords still work.
             systemctl restart --no-block alohomora-network.service
+            # There are none if no program may ask.
+            systemctl try-restart --no-block 'alohomora-programs@*.service'
         else
             echo "alohomora: the service does not start. See: journalctl -u alohomora-core -n 20" >&2
             # Somebody without a Linux password would have no sudo at all now.

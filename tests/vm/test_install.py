@@ -10,6 +10,7 @@ Usage, as root:
   test_install.py copied       what becomes of a copy of the machine
 """
 
+import base64
 import os
 import pathlib
 import pwd
@@ -109,7 +110,13 @@ def setting_up():
     phone_in_place_of_the_network()
     said = as_cloud("sudo alohomora setup --name server")
     link = next(line for line in said.splitlines() if line.startswith("https://alohomora.lukegt.com/pair#"))
-    equal("no TPM" in said, not pathlib.Path("/dev/tpmrm0").exists())
+    has_tpm = pathlib.Path("/dev/tpmrm0").exists()
+    equal("no TPM" in said, not has_tpm)
+    # A credential begins with the kind of its key. This one is made with the host's alone.
+    run("systemd-creds", "encrypt", "--with-key=host", "--name=other", "/etc/hostname", FILES / "other.cred")
+    kind, by_host = (base64.b64decode(file.read_bytes())[:16] for file in
+                     (STATE / "local_key.cred", FILES / "other.cred"))
+    equal(kind == by_host, not has_tpm)
     equal(oct(STATE.stat().st_mode & 0o777), "0o700")
     says("open the link", "status", status=2)
     says("needs a paired phone and a backup password", "sudo", "on", "--user", CLOUD, status=1)

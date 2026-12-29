@@ -385,7 +385,7 @@ fn lock() -> Result<File, ToolError> {
     Ok(file)
 }
 
-fn read_if_there(file: &str) -> io::Result<String> {
+pub fn read_if_there(file: &str) -> io::Result<String> {
     match fs::read_to_string(file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         read => read,
@@ -404,14 +404,14 @@ fn write(file: &Path, text: &str, mode: u32) -> io::Result<()> {
 }
 
 /// It is as before or complete, whatever happens.
-fn replace(file: &str, text: &str, mode: u32) -> io::Result<()> {
+pub fn replace(file: &str, text: &str, mode: u32) -> io::Result<()> {
     let new = temporary(file);
     write(&new, text, mode)?;
     fs::rename(&new, file)?;
     sync_directory(file)
 }
 
-fn remove(file: &str) -> io::Result<()> {
+pub fn remove(file: &str) -> io::Result<()> {
     match fs::remove_file(file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),

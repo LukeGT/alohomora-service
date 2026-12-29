@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Makes the package from binaries that are built already. Every unit in systemd/protocol-v2 goes into it,
-# and is enabled if it has an [Install] section, so a new unit needs no change here.
+# Makes the package from binaries that are built already. Every unit in systemd/protocol-v2 goes into it
+# with the program that it starts, and is enabled if it has an [Install] section, so a new unit needs no
+# change here. A template is not: whoever makes an instance of it enables that.
 #
 # Usage: build-deb.sh BIN_DIR OUT_DIR
 #   BIN_DIR   holds the programs below, for the architecture of this machine
@@ -24,12 +25,14 @@ put() { install -D -m "$1" "$2" "${root}/$3"; }
 
 put 0755 "${bin}/alohomora" usr/bin/alohomora
 # What only the units and PAM start.
-for program in alohomora-core alohomora-network alohomora-sudo; do
-    put 0755 "${bin}/${program}" "usr/lib/alohomora/${program}"
+started="$(grep -ohE '/usr/lib/alohomora/[a-z-]+' "${units}"/*.service "${repository}/pam/protocol-v2/auth" | sort -u)"
+for program in ${started}; do
+    put 0755 "${bin}/$(basename "${program}")" "${program#/}"
 done
 enabled=()
 for unit in "${units}"/*.{service,socket,timer}; do
     put 0644 "${unit}" "usr/lib/systemd/system/$(basename "${unit}")"
+    [[ "${unit}" != *@.* ]] || continue
     ! grep -qx '\[Install\]' "${unit}" || enabled+=("$(basename "${unit}")")
 done
 put 0644 "${units}/alohomora.sysusers" usr/lib/sysusers.d/alohomora.conf
@@ -43,6 +46,7 @@ for script in postinst prerm postrm; do
     chmod 0755 "${root}/DEBIAN/${script}"
 done
 # systemd 255 is the oldest that this is tested with, and glibc 2.39 the oldest that the binaries run with.
+# systemd uses a TPM only with those libraries, and a server's image comes without all of them.
 cat >"${root}/DEBIAN/control" <<END
 Package: alohomora
 Version: ${version}
@@ -51,7 +55,7 @@ Maintainer: Luke Tsekouras <LukeGT@users.noreply.github.com>
 Homepage: https://github.com/LukeGT/alohomora-service
 Installed-Size: $(du -k -s "${root}/usr" | cut -f1)
 Depends: libc6 (>= 2.39), libgcc-s1, libpam-modules, systemd (>= 255), init-system-helpers
-Recommends: sudo
+Recommends: sudo, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-rc0t64, libtss2-tcti-device0t64
 Section: admin
 Priority: optional
 Description: approve sudo with your phone

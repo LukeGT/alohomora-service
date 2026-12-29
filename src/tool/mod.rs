@@ -11,9 +11,11 @@
 //! | [`store`] | Makes the store at the first `setup` |
 //! | [`sudo_switch`] | Lets sudo ask the phones, or stops that |
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
+//! | [`programs`] | Chooses whose programs may ask for secrets |
 //! | [`doctor`] | Says what works |
 
 mod doctor;
+mod programs;
 mod show;
 mod store;
 mod sudo_rules;
@@ -58,6 +60,7 @@ enum Command {
     Revoke(Revoke),
     Approve(Approve),
     Sudo(sudo_switch::SudoCommand),
+    Programs(programs::ProgramsCommand),
     Doctor(Doctor),
 }
 
@@ -254,9 +257,9 @@ fn systemctl(arguments: &[&str]) -> Result<(), ToolError> {
 
 impl Args {
     /// What `setup` needs before there can be a core. Returns what the user should know.
-    pub fn prepare(&self) -> Result<String, ToolError> {
+    pub fn prepare(&self, caller: Option<&str>) -> Result<String, ToolError> {
         match self.command {
-            Command::SetUp(_) => store::prepare(),
+            Command::SetUp(_) => store::prepare(caller),
             _ => Ok(String::new()),
         }
     }
@@ -270,12 +273,15 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
             let text = sudo_switch::run(command, socket, console).await?;
             return Ok(text.into());
         }
+        Command::Programs(command) => return programs::run(command, console).map(Into::into),
         Command::Doctor(Doctor {}) => return doctor::run(socket, console).await,
         command => command,
     };
     let mut core = Core::connect(socket).await?;
     match command {
-        Command::Sudo(_) | Command::Doctor(_) => unreachable!("they are done"),
+        Command::Sudo(_) | Command::Programs(_) | Command::Doctor(_) => {
+            unreachable!("they are done")
+        }
         Command::SetUp(SetUp { name }) => {
             let host_name = name.unwrap_or_else(own_name);
             let ask = Ask::SetUp { host_name };

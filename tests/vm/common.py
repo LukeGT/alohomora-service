@@ -49,7 +49,11 @@ def run(*command, **options):
 
 def install_package(package=PACKAGE):
     environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-    return run("apt-get", "install", "-y", "--reinstall", "--allow-downgrades", package, env=environment)
+    # There is no network to get what it recommends from. For a TPM, `run.py` can be given that.
+    if libraries := list(FILES.glob("libtss2-*.deb")):
+        run("dpkg", "--install", *libraries)
+    options = ["-y", "--reinstall", "--allow-downgrades", "--no-install-recommends"]
+    return run("apt-get", "install", *options, package, env=environment)
 
 
 def phone_in_place_of_the_network():
