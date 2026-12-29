@@ -252,6 +252,11 @@ The main changes are:
 - the setup, local device and `sudo` programs
 
 Version tags up to `v0.7.0` are upstream's.
+The next version also contains two pieces of other people's data:
+
+- the EFF's [large wordlist](https://www.eff.org/dice) by Joseph Bonneau, under [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/), without its dice numbers
+- certificate chains for tests, from Google's [android/keyattestation](https://github.com/android/keyattestation), under Apache-2.0
+
 Please report problems with this fork [here](https://github.com/LukeGT/alohomora-service/issues), not to upstream.
 
 ## Licence
