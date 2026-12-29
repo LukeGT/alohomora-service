@@ -138,8 +138,9 @@ impl TestPhone {
                 fingerprint_key: FingerprintKey::from_spki(&unhex(&vector.public_spki)).unwrap(),
                 relay_token: [1; 16],
                 push_id: [2; 16],
-                attestation: Attestation::Reported {
+                attestation: Attestation::Verified {
                     level: SecurityLevel::StrongBox,
+                    patch_level: 202_611,
                 },
             },
         }
@@ -168,6 +169,21 @@ impl TestPhone {
                 ..self.phone.clone()
             },
             firebase_id: self.firebase_id.clone(),
+        }
+    }
+
+    /// A third phone, or more.
+    pub fn with_new_keys(&self) -> Self {
+        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let spki = key.to_public_key().to_public_key_der().unwrap();
+        let other = self.with_another_transport_key();
+        Self {
+            key,
+            phone: Phone {
+                fingerprint_key: FingerprintKey::from_spki(spki.as_bytes()).unwrap(),
+                ..other.phone
+            },
+            ..other
         }
     }
 
@@ -216,6 +232,8 @@ fn shared_transport_key() -> Vec<u8> {
 pub static PHONE: LazyLock<TestPhone> = LazyLock::new(|| TestPhone::new("rsa2048"));
 pub static OTHER_PHONE: LazyLock<TestPhone> = LazyLock::new(|| TestPhone::new("rsa3072"));
 pub const PASSPHRASE: &str = "test passphrase";
+/// One that a phone may choose.
+pub const NEW_PASSWORD: &str = "Lamp river cloud basket  window pencil";
 
 pub fn metadata(label: &str) -> ItemMetadata {
     ItemMetadata {

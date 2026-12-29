@@ -1,3 +1,6 @@
+use alohomora_protocol::{
+    backup_password_bits, canonical_backup_password, MIN_BACKUP_PASSWORD_BITS,
+};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
@@ -11,12 +14,22 @@ use super::{
 
 const SALT_LEN: usize = 16;
 
-/// The emergency device's passphrase, byte for byte as it was typed. Wiped when dropped.
+/// The backup password, in the one form in which it counts (5.6). Wiped when dropped.
 pub struct Passphrase(Zeroizing<String>);
 
 impl Passphrase {
-    pub fn new(passphrase: Zeroizing<String>) -> Self {
-        Self(passphrase)
+    /// One that somebody typed to approve something. **This is the only way in**, so that it is
+    /// treated alike wherever it is typed: `canonical_backup_password` of the protocol's repository
+    /// makes the form in which it counts.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn new(typed: Zeroizing<String>) -> Self {
+        Self(canonical_backup_password(&typed))
+    }
+
+    /// One that a phone chose. `None` if it is too weak, whatever the phone thought of it.
+    pub fn chosen(typed: Zeroizing<String>) -> Option<Self> {
+        let is_strong = backup_password_bits(&typed) >= MIN_BACKUP_PASSWORD_BITS;
+        is_strong.then(|| Self::new(typed))
     }
 }
 

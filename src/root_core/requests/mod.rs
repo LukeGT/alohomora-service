@@ -9,10 +9,13 @@
 //!
 //! One task ([`Requests::new`]) owns the state, and does one thing after the other. **What arrives
 //! from the network process is hostile**, and only what is sealed in an answer can approve ([`judge`]).
+//!
+//! While a pairing window is open, connections of unknown phones go to whoever opened it
+//! ([`Requests::open_window`]). Pairing itself is in [`super::pairing`].
 
-mod approval;
-mod clock;
-mod message;
+pub(super) mod approval;
+pub(super) mod clock;
+pub(super) mod message;
 mod process;
 mod state;
 #[cfg(test)]
@@ -27,6 +30,7 @@ use alohomora_protocol::{
     Received, Requester, Settled,
 };
 use log::{error, info, warn};
+use rustix::process::getpid;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -35,18 +39,18 @@ use tokio::{
 use self::{
     approval::Returned,
     clock::{sleep_until, unix_time, until_next_day, BootTime},
-    message::{payload, Opens, Prepared},
-    state::{Effect, Event, RequestNumber, RequestsState},
+    message::{payload, Kind, Opens, Prepared},
+    state::{Effect, Event, RequestsState},
 };
 pub use self::{
     message::{text, MessageError},
     process::RequesterProcess,
-    state::{Settings, Status, TooMany},
+    state::{RequestNumber, Settings, Status, TooMany},
 };
 use super::{
     disk::Disk,
     ids::{DeviceId, RequestHash},
-    keys::MasterKey,
+    keys::{MasterKey, Passphrase},
     network_link::{self, Link, PhoneConnection, Phones},
     store::{Device, Store},
     StoreError,
@@ -71,6 +75,26 @@ pub struct Question {
     /// Runs once more before an approval counts, and says whether everything that the phone showed
     /// is still so (6.6). It must not take long.
     pub is_unchanged: Box<dyn Fn() -> bool + Send>,
+    /// A device that is not asked, because it is about to be replaced (7.5).
+    pub except: Option<DeviceId>,
+}
+
+impl Question {
+    /// For a command of root's that does not wait for the answer. The core itself waits, so the
+    /// request ends with whoever has the [`Ticket`].
+    pub fn by_root(
+        requester: Requester,
+        action: Action,
+        except: Option<DeviceId>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            requester,
+            action,
+            process: RequesterProcess::open(getpid())?,
+            is_unchanged: Box::new(|| true),
+            except,
+        })
+    }
 }
 
 /// Why nobody was asked.
@@ -93,6 +117,8 @@ pub enum Approval {
     /// The master key. Dropping it wipes it.
     Release(MasterKey),
     Decision,
+    /// It is strong enough.
+    NewPassword(MasterKey, Passphrase),
 }
 
 /// How a request ended.
@@ -101,14 +127,45 @@ pub enum Ended {
     Denied,
     Expired,
     Cancelled,
-    /// A phone approved, but what it showed had changed by then.
+    /// A phone approved, but what it showed had changed by then, or its new password is too weak.
     Refused,
+}
+
+/// Why no pairing window was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NoWindow {
+    #[error("another pairing is in progress")]
+    Busy,
+    #[error("the network part of Alohomora is not running. Try again in a few seconds")]
+    NoNetwork,
+    #[error("the core is stopping")]
+    Stopping,
+}
+
+/// What happens on the connections of phones that are not paired, with the link to answer on.
+/// It ends if too much happens at once. **Dropping it closes the window.**
+pub type Window = mpsc::Receiver<(Link, network_link::Event)>;
+
+/// A request that waits, for the backup password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub number: RequestNumber,
+    /// The serialised `ApprovalRequest`.
+    pub request: Vec<u8>,
+}
+
+/// What became of an approval by the backup password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    Settled(Outcome),
+    /// It ended in the meantime, or was never listed.
+    NotWaiting,
 }
 
 /// A request that waits. **Dropping it cancels the request.**
 pub struct Ticket {
     status: watch::Receiver<Status>,
-    ended: oneshot::Receiver<Ended>,
+    ended: oneshot::Receiver<(Ended, Option<DeviceId>)>,
     _present: oneshot::Sender<Infallible>,
 }
 
@@ -118,9 +175,16 @@ impl Ticket {
         self.status.clone()
     }
 
-    pub async fn ended(self) -> Ended {
+    pub async fn ended(mut self) -> Ended {
+        self.ended_by().await.0
+    }
+
+    /// The same, with the device that answered. It can be dropped while it waits, but not be called
+    /// again after it has returned.
+    pub async fn ended_by(&mut self) -> (Ended, Option<DeviceId>) {
         // Without an answer, the core is stopping.
-        self.ended.await.unwrap_or(Ended::Cancelled)
+        let ended = (&mut self.ended).await;
+        ended.unwrap_or((Ended::Cancelled, None))
     }
 }
 
@@ -129,6 +193,16 @@ enum Call {
     Unblock(u32),
     Stop,
     Network(Link, network_link::Event),
+    OpenWindow(RelayToken, oneshot::Sender<Result<Window, NoWindow>>),
+    Paired(Link, PhoneConnection),
+    Removed(DeviceId),
+    List(oneshot::Sender<Vec<Listed>>),
+    ApproveHere {
+        request: RequestNumber,
+        device: DeviceId,
+        master: MasterKey,
+        reply: oneshot::Sender<Settlement>,
+    },
 }
 
 /// Asks the task that has the requests. Clones ask the same one.
@@ -148,6 +222,7 @@ impl Requests {
             lifetime: settings.lifetime,
             state: RequestsState::new(settings),
             link: None,
+            window: None,
             leaving: JoinSet::new(),
         };
         (Self(calls), worker.run(waiting))
@@ -164,6 +239,51 @@ impl Requests {
     /// Ends a user's block, and cancels the user's requests (6.7). For root only.
     pub async fn unblock(&self, uid: u32) {
         let _ = self.0.send(Call::Unblock(uid)).await;
+    }
+
+    /// Lets phones that are not paired connect if they show this token, until the window is dropped.
+    /// There is only one at a time.
+    pub async fn open_window(&self, token: RelayToken) -> Result<Window, NoWindow> {
+        let (reply, answer) = oneshot::channel();
+        let call = Call::OpenWindow(token, reply);
+        self.0.send(call).await.map_err(|_| NoWindow::Stopping)?;
+        answer.await.map_err(|_| NoWindow::Stopping)?
+    }
+
+    /// This phone was stored just now. From here on its connection is that of a paired phone.
+    pub async fn paired(&self, link: Link, phone: PhoneConnection) {
+        let _ = self.0.send(Call::Paired(link, phone)).await;
+    }
+
+    /// This device was removed from the store. Its connections end.
+    pub async fn removed(&self, device: DeviceId) {
+        let _ = self.0.send(Call::Removed(device)).await;
+    }
+
+    /// What the backup password can approve now: everything but what only a phone can do (7.2, 7.5).
+    pub async fn list(&self) -> Vec<Listed> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.0.send(Call::List(reply)).await;
+        answer.await.unwrap_or_default()
+    }
+
+    /// Approves one request of [`Self::list`]. That the caller has the master key is the proof, and
+    /// `device` is the emergency device that it came from.
+    pub async fn approve_here(
+        &self,
+        request: RequestNumber,
+        device: DeviceId,
+        master: MasterKey,
+    ) -> Settlement {
+        let (reply, answer) = oneshot::channel();
+        let call = Call::ApproveHere {
+            request,
+            device,
+            master,
+            reply,
+        };
+        let _ = self.0.send(call).await;
+        answer.await.unwrap_or(Settlement::NotWaiting)
     }
 
     /// Cancels every request and tells the phones that are connected (6.8). The work ends once they
@@ -185,7 +305,26 @@ struct Waiting {
     process: RequesterProcess,
     is_unchanged: Box<dyn Fn() -> bool + Send>,
     status: watch::Sender<Status>,
-    ended: oneshot::Sender<Ended>,
+    ended: oneshot::Sender<(Ended, Option<DeviceId>)>,
+}
+
+impl Waiting {
+    /// The second check of 6.6. The approval is dropped, and so wiped, unless it holds.
+    fn second_check(&self, approval: Approval) -> (Outcome, Option<Approval>) {
+        if !self.process.is_running() {
+            (Outcome::Cancelled, None)
+        } else if !(self.is_unchanged)() {
+            (Outcome::Refused, None)
+        } else {
+            (Outcome::Approved, Some(approval))
+        }
+    }
+}
+
+/// The pairing window that is open. It lives as long as the receiver of `tell`.
+struct OpenWindow {
+    token: RelayToken,
+    tell: mpsc::Sender<(Link, network_link::Event)>,
 }
 
 struct Worker<D: Disk> {
@@ -194,6 +333,7 @@ struct Worker<D: Disk> {
     state: RequestsState<Waiting>,
     /// The present network process, if there is one.
     link: Option<Link>,
+    window: Option<OpenWindow>,
     /// One for each request: ends when its requester has gone.
     leaving: JoinSet<RequestNumber>,
 }
@@ -216,14 +356,38 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     None => std::future::pending().await,
                 }
             };
+            let window = self.window.as_ref().map(|window| window.tell.clone());
+            let window_closed = async {
+                match window {
+                    Some(tell) => tell.closed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                () = window_closed => self.close_window().await,
                 Some(call) = calls.recv() => match call {
                     Call::Ask(question, reply) => {
                         // If nobody takes it any more, that cancels the request.
                         let _ = reply.send(self.ask(*question).await);
                     }
                     Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
+                    Call::OpenWindow(token, reply) => {
+                        // If nobody takes it any more, that closes it.
+                        let _ = reply.send(self.open_window(token).await);
+                    }
+                    Call::Paired(link, phone) => {
+                        // If it has gone already, nobody would say so again.
+                        if link.phones().contains(&phone) {
+                            self.hear(link, network_link::Event::PhoneConnected(phone)).await;
+                        }
+                    }
+                    Call::Removed(device) => self.step(Event::Removed(device)).await,
+                    Call::List(reply) => drop(reply.send(self.list())),
+                    Call::ApproveHere { request, device, master, reply } => {
+                        let _ = reply.send(self.approve_here(request, device, master).await);
+                    }
                     Call::Stop => {
+                        self.window = None;
                         self.step(Event::Stop).await;
                         self.until_phones_are_gone(calls).await;
                         return Ok(());
@@ -246,10 +410,81 @@ impl<D: Disk + Send + Sync> Worker<D> {
         while self.state.has_connections() {
             match calls.recv().await {
                 Some(Call::Network(link, event)) => self.hear(link, event).await,
-                Some(Call::Ask(..) | Call::Unblock(_) | Call::Stop) => {}
+                Some(_) => {}
                 None => return,
             }
         }
+    }
+
+    async fn open_window(&mut self, token: RelayToken) -> Result<Window, NoWindow> {
+        let is_open = |window: &OpenWindow| !window.tell.is_closed();
+        if self.window.as_ref().is_some_and(is_open) {
+            return Err(NoWindow::Busy);
+        }
+        let link = self.link.as_ref().ok_or(NoWindow::NoNetwork)?;
+        // What came to a window before this one has no part in it.
+        for phone in link.phones() {
+            if self.state.device_of(phone.id).is_none() {
+                let _ = link.close_phone(phone.id).await;
+            }
+        }
+        let (tell, window) = mpsc::channel(QUEUE);
+        self.window = Some(OpenWindow { token, tell });
+        self.step(Event::WindowChanged).await;
+        Ok(window)
+    }
+
+    async fn close_window(&mut self) {
+        self.window = None;
+        self.step(Event::WindowChanged).await;
+    }
+
+    /// For the pairing that is open, if there is one. It never waits: whoever pairs may be waiting
+    /// for an answer from this task.
+    async fn tell_window(&mut self, link: Link, event: network_link::Event) -> bool {
+        let Some(window) = &self.window else {
+            return false;
+        };
+        let is_told = window.tell.try_send((link, event)).is_ok();
+        if !is_told {
+            self.close_window().await;
+        }
+        is_told
+    }
+
+    fn list(&self) -> Vec<Listed> {
+        let waiting = self.state.waiting(BootTime::now());
+        let waiting = waiting.filter(|(_, waiting)| !waiting.prepared.is_for_phones);
+        waiting
+            .map(|(number, waiting)| Listed {
+                number,
+                request: waiting.prepared.request.as_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    async fn approve_here(
+        &mut self,
+        request: RequestNumber,
+        device: DeviceId,
+        master: MasterKey,
+    ) -> Settlement {
+        let is_it = |(number, waiting): &(RequestNumber, &Waiting)| {
+            *number == request && !waiting.prepared.is_for_phones
+        };
+        let Some((_, waiting)) = self.state.waiting(BootTime::now()).find(is_it) else {
+            return Settlement::NotWaiting;
+        };
+        let approval = match waiting.prepared.kind {
+            Kind::Release => Approval::Release(master),
+            Kind::Decision => Approval::Decision,
+            // Not one of those that are listed.
+            Kind::NewPassword => return Settlement::NotWaiting,
+        };
+        let (outcome, approval) = waiting.second_check(approval);
+        self.step_with(Event::Ended(request, outcome, Some(device)), approval)
+            .await;
+        Settlement::Settled(outcome)
     }
 
     async fn ask(&mut self, question: Question) -> Result<Ticket, NotAsked> {
@@ -258,10 +493,12 @@ impl<D: Disk + Send + Sync> Worker<D> {
             action,
             process,
             is_unchanged,
+            except,
         } = question;
         let uid = requester.uid;
         self.state.may_ask(uid, BootTime::now())?;
-        let devices = self.store.devices()?;
+        let mut devices = self.store.devices()?;
+        devices.retain(|(id, _)| Some(*id) != except);
         let host_key = self.store.host_key();
         let prepared = Prepared::new(requester, action, self.lifetime, host_key, &devices)?;
         let watched = process.try_clone()?;
@@ -302,10 +539,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
 
     /// `approval` is for the request that the event ends.
     async fn step_with(&mut self, event: Event<Waiting>, mut approval: Option<Approval>) {
-        let mut effects = VecDeque::from(self.state.step(event, BootTime::now()));
+        let is_pairing = self.window.is_some();
+        let step = |state: &mut RequestsState<Waiting>, event| {
+            state.step(event, is_pairing, BootTime::now())
+        };
+        let mut effects = VecDeque::from(step(&mut self.state, event));
         while let Some(effect) = effects.pop_front() {
             if let Some(event) = self.perform(effect, &mut approval).await {
-                effects.extend(self.state.step(event, BootTime::now()));
+                effects.extend(step(&mut self.state, event));
             }
         }
         for (_, waiting, status) in self.state.statuses(BootTime::now()) {
@@ -387,7 +628,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 let name = name.unwrap_or_default();
                 info!("{request} ended: {} {name:?}", outcome.as_str_name());
                 // The requester first. Nobody need be waiting any more.
-                let _ = waiting.ended.send(match (outcome, approval.take()) {
+                let ended = match (outcome, approval.take()) {
                     (Outcome::Approved, Some(approval)) => Ended::Approved(approval),
                     (Outcome::Denied, _) => Ended::Denied,
                     (Outcome::Expired, _) => Ended::Expired,
@@ -395,7 +636,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     (Outcome::Cancelled | Outcome::Approved | Outcome::Unspecified, _) => {
                         Ended::Cancelled
                     }
-                });
+                };
+                let _ = waiting.ended.send((ended, by));
                 for (connection, device) in told {
                     let hash = &waiting.prepared.copies.get(&device)?.hash;
                     let settled = payload(Body::Settled(Settled {
@@ -428,7 +670,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
             warn!("Only {MAX_PHONES} of {} phones can connect", phones.len());
             phones.truncate(MAX_PHONES);
         }
-        Ok(Admission::new(phones, None).expect("there are no more than are allowed"))
+        let pairing = self.window.as_ref().map(|window| window.token.clone());
+        Ok(Admission::new(phones, pairing).expect("there are no more than are allowed"))
     }
 
     fn address_of(&self, device: &DeviceId) -> Result<(PushId, FirebaseId), StoreError> {
@@ -454,19 +697,30 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 self.step(Event::LinkUp).await;
             }
             Heard::LinkDown => {
+                self.tell_window(link, Heard::LinkDown).await;
                 self.link = None;
                 self.step(Event::LinkDown).await;
             }
             Heard::PhoneConnected(phone) => match self.device_with(phone.pin) {
                 Ok(Some(device)) => self.step(Event::Connected(phone.id, device)).await,
-                Ok(None) => self.close(phone, "its key is not paired").await,
+                Ok(None) => {
+                    if !self.tell_window(link, Heard::PhoneConnected(phone)).await {
+                        self.close(phone, "its key is not paired").await;
+                    }
+                }
                 Err(error) => self.close(phone, &error.to_string()).await,
             },
-            Heard::PhoneGone(phone) => self.step(Event::Gone(phone.id)).await,
+            Heard::PhoneGone(phone) => {
+                self.tell_window(link, Heard::PhoneGone(phone)).await;
+                self.step(Event::Gone(phone.id)).await;
+            }
             Heard::PhoneMessage(phone, message) => {
                 // The core may have closed it while this was on its way.
                 if let Some(device) = self.state.device_of(phone.id) {
                     self.take(phone, device, &message).await;
+                } else {
+                    let event = Heard::PhoneMessage(phone, message);
+                    self.tell_window(link, event).await;
                 }
             }
             Heard::WakeResult(wake, WakeOutcome::DayUsedUp) => {
@@ -599,16 +853,17 @@ impl<D: Disk + Send + Sync> Worker<D> {
             (Returned::InnerBlob(blob), Opens::SealedMaster(_)) => {
                 Approval::Release(self.store.open_inner_blob(device, &blob)?)
             }
+            (Returned::NewPassword(blob, password), Opens::SealedMaster(_)) => {
+                let master = self.store.open_inner_blob(device, &blob)?;
+                match Passphrase::chosen(password) {
+                    Some(password) => Approval::NewPassword(master, password),
+                    None => return Ok(verdict(Outcome::Refused, false, None)),
+                }
+            }
             _ => return Err(refused()),
         };
-        // The second check of 6.6. The approval is dropped, and so wiped, unless it holds.
-        Ok(if !waiting.process.is_running() {
-            verdict(Outcome::Cancelled, false, None)
-        } else if !(waiting.is_unchanged)() {
-            verdict(Outcome::Refused, false, None)
-        } else {
-            verdict(Outcome::Approved, false, Some(approval))
-        })
+        let (outcome, approval) = waiting.second_check(approval);
+        Ok(verdict(outcome, false, approval))
     }
 }
 

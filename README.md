@@ -37,6 +37,7 @@ The repository builds these programs:
 | `alohomora-local-device` | Registers a password-protected local device for emergencies. |
 | `alohomora-unlock` | Approves a waiting request with that local device. |
 | `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
+| `alohomora`, `alohomora-core`, `alohomora-network` | The next version. **Not in use yet**, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
 
 ## Known limitations
 
@@ -251,6 +252,8 @@ The main changes are:
 - the setup, local device and `sudo` programs
 
 Version tags up to `v0.7.0` are upstream's.
+The next version also contains certificate chains for tests, from Google's [android/keyattestation](https://github.com/android/keyattestation), under Apache-2.0.
+
 Please report problems with this fork [here](https://github.com/LukeGT/alohomora-service/issues), not to upstream.
 
 ## Licence

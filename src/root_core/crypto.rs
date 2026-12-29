@@ -4,7 +4,10 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Key, Nonce, Tag,
 };
-use hkdf::Hkdf;
+use hkdf::{
+    hmac::{Hmac, Mac},
+    Hkdf,
+};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -41,6 +44,12 @@ pub mod label {
     pub const REQUEST: &str = "alohomora request";
     pub const APPROVAL: &str = "alohomora approval";
     pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
+    pub const PAIR_PROOF_KEY: &str = "alohomora pairing proof key";
+    pub const PAIR_ATTESTATION: &str = "alohomora pairing attestation";
+    pub const PAIR_RELAY_TOKEN: &str = "alohomora pairing relay token";
+    pub const PAIR_COMMIT: &str = "alohomora pair commit";
+    pub const PAIR_PROOF: &str = "alohomora pair proof";
+    pub const PAIR_CODE: &str = "alohomora pair code";
 }
 
 /// A key made for one purpose, in locked memory and wiped when dropped.
@@ -79,6 +88,22 @@ impl DerivedKey {
     fn cipher(&self) -> Aes256Gcm {
         self.0
             .expose(|key| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
+    }
+
+    /// For a derived value that is no key, such as a token.
+    pub fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        self.0.expose(read)
+    }
+
+    /// Whether `mac` is HMAC-SHA256 of the parts, one after the other. In constant time.
+    pub fn is_mac(&self, parts: &[&[u8]], mac: &[u8]) -> bool {
+        let state = self.0.expose(|key| {
+            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length")
+        });
+        let state = parts
+            .iter()
+            .fold(state, |state, part| state.chain_update(part));
+        state.verify_slice(mac).is_ok()
     }
 
     /// `AEAD(key, plaintext, aad)`, where `aad` is the parts one after the other.

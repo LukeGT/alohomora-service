@@ -1,5 +1,7 @@
 //! The encryption of each kind of record (8).
 
+use std::collections::BTreeSet;
+
 use zeroize::Zeroizing;
 
 use super::{
@@ -180,6 +182,7 @@ impl HostKeys {
         id: &DeviceId,
         name: String,
         passphrase: &Passphrase,
+        outdates: BTreeSet<DeviceId>,
     ) -> Result<Device> {
         let inner = InnerBlob::wrap(master, &self.local_key, self.pin(), id)?;
         let record = EmergencyRecord::seal(
@@ -190,6 +193,10 @@ impl HostKeys {
             self.pin(),
             id,
         )?;
-        Ok(Device::Emergency { name, record })
+        Ok(Device::Emergency {
+            name,
+            record,
+            outdates,
+        })
     }
 }

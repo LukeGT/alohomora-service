@@ -12,6 +12,7 @@ use std::{
 };
 
 use alohomora_protocol::{Outcome, Shown};
+use serde::{Deserialize, Serialize};
 
 use super::clock::BootTime;
 use crate::{
@@ -77,7 +78,7 @@ impl Default for Settings {
 }
 
 /// One request. The core counts them, and never uses a number twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestNumber(u64);
 
 impl std::fmt::Display for RequestNumber {
@@ -87,7 +88,7 @@ impl std::fmt::Display for RequestNumber {
 }
 
 /// What the requester is told while it waits (9.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// Nothing has come of it yet.
     Asking,
@@ -126,6 +127,10 @@ pub enum Event<P> {
     /// A denial that also blocks the user.
     DeniedAndBlocked(RequestNumber, DeviceId),
     Unblock(u32),
+    /// The pairing window opened or closed (7.1), as [`RequestsState::step`] is told.
+    WindowChanged,
+    /// This device is not paired any more.
+    Removed(DeviceId),
     LinkUp,
     LinkDown,
     /// The core is stopping: every request ends, and nobody can connect any more.
@@ -300,14 +305,16 @@ impl<P> RequestsState<P> {
         Some(&self.requests.get(&request)?.prepared)
     }
 
-    pub fn step(&mut self, event: Event<P>, now: BootTime) -> Vec<Effect<P>> {
+    /// While a pairing window is open (`is_pairing`), the host has to be reachable as if a request
+    /// waited.
+    pub fn step(&mut self, event: Event<P>, is_pairing: bool, now: BootTime) -> Vec<Effect<P>> {
         let mut effects = Vec::new();
         self.forget(now);
-        self.apply(event, now, &mut effects);
+        self.apply(event, is_pairing, now, &mut effects);
         self.expire(now, &mut effects);
         self.wake(now, &mut effects);
         self.say_farewell(now, &mut effects);
-        self.change_reach(now, &mut effects);
+        self.change_reach(is_pairing, now, &mut effects);
         effects
     }
 
@@ -328,7 +335,13 @@ impl<P> RequestsState<P> {
         self.no_wakes_until = self.no_wakes_until.filter(|until| *until > now);
     }
 
-    fn apply(&mut self, event: Event<P>, now: BootTime, effects: &mut Vec<Effect<P>>) {
+    fn apply(
+        &mut self,
+        event: Event<P>,
+        is_pairing: bool,
+        now: BootTime,
+        effects: &mut Vec<Effect<P>>,
+    ) {
         match event {
             Event::Asked {
                 uid,
@@ -358,6 +371,29 @@ impl<P> RequestsState<P> {
                     now,
                     effects,
                 );
+            }
+            Event::WindowChanged => {
+                if is_pairing {
+                    self.reach = Reach::WhilePending;
+                }
+                if self.reach != Reach::Nobody {
+                    effects.push(Effect::Listen);
+                }
+            }
+            Event::Removed(device) => {
+                let connections = self.connections.iter();
+                let own = connections.filter(|(_, state)| state.device == device);
+                for connection in own.map(|(id, _)| *id).collect::<Vec<_>>() {
+                    self.connections.remove(&connection);
+                    effects.push(Effect::Close(connection));
+                }
+                self.farewells.remove(&device);
+                for request in self.requests.values_mut() {
+                    request.copies.remove(&device);
+                }
+                if self.reach != Reach::Nobody {
+                    effects.push(Effect::Listen);
+                }
             }
             Event::LinkUp => {
                 if self.reach != Reach::Nobody {
@@ -652,9 +688,9 @@ impl<P> RequestsState<P> {
         }
     }
 
-    fn change_reach(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
+    fn change_reach(&mut self, is_pairing: bool, now: BootTime, effects: &mut Vec<Effect<P>>) {
         self.reach = match self.reach {
-            Reach::WhilePending if self.requests.is_empty() => {
+            Reach::WhilePending if self.requests.is_empty() && !is_pairing => {
                 Reach::Until(now + self.settings.times.linger)
             }
             Reach::Until(until) if until <= now => {

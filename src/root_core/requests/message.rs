@@ -39,6 +39,8 @@ pub enum Kind {
     Release,
     /// A yes.
     Decision,
+    /// The master key, and a backup password that the user chose on the phone.
+    NewPassword,
 }
 
 impl Kind {
@@ -55,6 +57,7 @@ impl Kind {
             | Action::RotateMaster(_)
             | Action::RekeyHost(_)
             | Action::ConfirmPairing(_) => Self::Release,
+            Action::SetBackupPassword(_) => Self::NewPassword,
         }
     }
 }
@@ -117,6 +120,10 @@ impl RequestBytes {
 
     pub fn hash_for(&self, host: &HostPin, device: &DeviceId) -> RequestHash {
         request_hash(host, device, &self.0)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 
     /// Alone and with no dictionary, so that its length tells nothing of other requests (6.11).
@@ -198,6 +205,10 @@ pub struct Prepared {
     pub kind: Kind,
     pub answer_key: AnswerKey,
     pub copies: BTreeMap<DeviceId, Copy>,
+    /// The backup password alone is no approval: a phone that is added takes a code too, and a new
+    /// password comes from a phone.
+    pub is_for_phones: bool,
+    pub request: RequestBytes,
     compressed: Vec<u8>,
 }
 
@@ -210,6 +221,7 @@ impl Prepared {
         devices: &[(DeviceId, Device)],
     ) -> Result<Self, MessageError> {
         let kind = Kind::of(&action);
+        let is_for_phones = matches!(action, Action::PairDevice(_) | Action::SetBackupPassword(_));
         let answer_key = AnswerKey::generate()?;
         let request = RequestBytes::new(requester, action, lifetime, &answer_key)?;
         let copies = devices.iter().filter_map(|(id, device)| match device {
@@ -219,7 +231,9 @@ impl Prepared {
             } => {
                 let hash = request.hash_for(host_key.pin(), id);
                 let opens = match kind {
-                    Kind::Release => Ok(Opens::SealedMaster(sealed_master.clone())),
+                    Kind::Release | Kind::NewPassword => {
+                        Ok(Opens::SealedMaster(sealed_master.clone()))
+                    }
                     Kind::Decision => {
                         Challenge::new(&phone.fingerprint_key, &hash).map(Opens::Challenge)
                     }
@@ -233,25 +247,31 @@ impl Prepared {
             kind,
             answer_key,
             copies: copies.collect::<Result<_, StoreError>>()?,
+            is_for_phones,
             compressed: request.compressed(),
+            request,
         })
     }
 
     /// The same every time, but for the time that is left.
     pub fn pending_for(&self, device: &DeviceId, remaining: Duration) -> Option<Payload> {
+        payload(Body::Pending(self.pending(device, remaining)?))
+    }
+
+    pub fn pending(&self, device: &DeviceId, remaining: Duration) -> Option<Pending> {
         let copy = self.copies.get(device)?;
         let opens = match &copy.opens {
             Opens::SealedMaster(sealed) => WireOpens::SealedMaster(sealed.as_bytes().to_vec()),
             Opens::Challenge(challenge) => WireOpens::Challenge(challenge.sealed.clone()),
         };
-        payload(Body::Pending(Pending {
+        Some(Pending {
             compressed_request: self.compressed.clone(),
             remaining_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
             opens: Some(opens),
             // One request never alerts twice (9.3).
             remind: false,
             host_signature: copy.signature.to_vec(),
-        }))
+        })
     }
 }
 

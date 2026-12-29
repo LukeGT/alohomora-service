@@ -1,6 +1,9 @@
 //! Writing a complete new folder and putting it in place, and rotating the master key (5.5).
 
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use super::{
     super::{
@@ -73,8 +76,13 @@ impl<D: Disk> Store<D> {
                             .get(&id)
                             .ok_or(StoreError::PassphraseNeeded(id))?
                             .passphrase();
-                        self.keys
-                            .wrap_for_emergency(&new_master, &id, name, passphrase)?
+                        self.keys.wrap_for_emergency(
+                            &new_master,
+                            &id,
+                            name,
+                            passphrase,
+                            BTreeSet::new(),
+                        )?
                     }
                 };
                 Ok((id, device))
@@ -193,9 +201,13 @@ impl<D: Disk> Store<D> {
         let master = self.open_emergency(id, &passphrase(expected))?;
         let new_master = MasterKey::generate()?;
         let name = "Emergency".to_owned();
-        let device = self
-            .keys
-            .wrap_for_emergency(&new_master, id, name, &passphrase(wrapped))?;
+        let device = self.keys.wrap_for_emergency(
+            &new_master,
+            id,
+            name,
+            &passphrase(wrapped),
+            BTreeSet::new(),
+        )?;
         self.replace_folder(
             &mut *self.write()?,
             Some(&master),

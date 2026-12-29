@@ -9,6 +9,7 @@
 //! ```
 
 mod handshakes;
+mod pairing;
 mod phone;
 mod relays;
 mod scenarios;
@@ -30,9 +31,14 @@ use self::{
 };
 use super::RelayTransport;
 use crate::{
+    control::SOCKET_NAME,
     network,
     root_core::{
+        commands,
         network_link::{serve, NetworkUser},
+        pairing::{
+            attestation::tests::Maker, tests::settings as pairing_settings, Pairing, WINDOW,
+        },
         requests::{Question, Requests, Settings, Status, Ticket},
         store::Store,
         tests::{sim_disk::SimDisk, support::Sample},
@@ -45,8 +51,12 @@ struct World {
     requests: Requests,
     store: Arc<Store<SimDisk>>,
     way: Way,
+    /// Where the `alohomora` command finds the core.
+    commands: std::path::PathBuf,
+    /// Whose keys count as genuine.
+    maker: Maker,
     worker: JoinHandle<io::Result<()>>,
-    _host: JoinSet<()>,
+    host: JoinSet<()>,
     _directory: Directory,
 }
 
@@ -78,6 +88,17 @@ impl World {
         settings: Settings,
         wakes_today: Option<usize>,
     ) -> Self {
+        Self::with_window(kind, store, settings, wakes_today, WINDOW).await
+    }
+
+    /// `window` is how long a pairing may take.
+    async fn with_window(
+        kind: Kind,
+        store: Store<SimDisk>,
+        settings: Settings,
+        wakes_today: Option<usize>,
+        window: Duration,
+    ) -> Self {
         let relay = Relay::start(kind, wakes_today).await;
         let store = Arc::new(store);
         let name = format!("alohomora-end-to-end-{}", uuid::Uuid::new_v4());
@@ -107,6 +128,15 @@ impl World {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
+        let maker = Maker::new();
+        let commands = commands::listen(&directory.0).unwrap();
+        let pairing = Arc::new(Pairing {
+            store: store.clone(),
+            requests: requests.clone(),
+            settings: pairing_settings(RELAY, &maker, window),
+        });
+        let user = geteuid().as_raw();
+        host.spawn(async move { match commands::serve(&commands, user, pairing).await {} });
         let way = Way {
             host: store.host_key().public_key().unwrap(),
             relay: address,
@@ -116,8 +146,10 @@ impl World {
             requests,
             store,
             way,
+            commands: directory.0.join(SOCKET_NAME),
+            maker,
             worker,
-            _host: host,
+            host,
             _directory: directory,
         }
     }

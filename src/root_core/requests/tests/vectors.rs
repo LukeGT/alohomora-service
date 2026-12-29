@@ -25,10 +25,11 @@ use crate::root_core::{
 };
 
 #[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "UPPERCASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum KindName {
     Release,
     Decision,
+    NewPassword,
 }
 
 impl From<KindName> for Kind {
@@ -36,6 +37,7 @@ impl From<KindName> for Kind {
         match name {
             KindName::Release => Self::Release,
             KindName::Decision => Self::Decision,
+            KindName::NewPassword => Self::NewPassword,
         }
     }
 }
@@ -62,7 +64,7 @@ struct Approval {
     request_hash: Hex,
     opens: Hex,
     host_signature: Hex,
-    returned: Hex,
+    answer: Hex,
     answer_private_key: Hex,
     sealed_approval: Hex,
 }
@@ -92,12 +94,20 @@ fn approvals() -> Vec<Approval> {
     serde_json::from_str(text).unwrap()
 }
 
+/// The plaintext of the answer, put together again from what was found in it.
 fn opened(key: &Hex, hash: &Hex, kind: KindName, sealed: &[u8]) -> Result<Vec<u8>, StoreError> {
     let hash = RequestHash::from_bytes(hash.array());
     let returned = AnswerKey::from_test_bytes(&key.0).open(&hash, kind.into(), sealed)?;
     Ok(match returned {
-        Returned::InnerBlob(blob) => blob.expose_to_test(<[u8]>::to_vec),
-        Returned::Nonce(nonce) => nonce.to_vec(),
+        Returned::InnerBlob(blob) => blob.expose_to_test(|blob| [&[1], blob].concat()),
+        Returned::Nonce(nonce) => [&[2], &nonce[..]].concat(),
+        Returned::NewPassword(blob, password) => {
+            let length = u16::try_from(password.len()).unwrap().to_be_bytes();
+            let mut plaintext = blob.expose_to_test(|blob| [&[3], blob, &length].concat());
+            plaintext.extend(password.as_bytes());
+            plaintext.resize(319, 0);
+            plaintext
+        }
     })
 }
 
@@ -132,7 +142,7 @@ fn approvals_open_only_with_their_own_request() {
         let (key, hash) = (&approval.answer_private_key, &approval.request_hash);
         let sealed = &approval.sealed_approval.0;
         let returned = opened(key, hash, approval.kind, sealed).unwrap();
-        assert_eq!(returned, approval.returned.0, "{}", approval.name);
+        assert_eq!(returned, approval.answer.0, "{}", approval.name);
 
         let others = approvals.iter().filter(|other| other.name != approval.name);
         for other in others {
