@@ -56,13 +56,11 @@ impl Waiting {
 
     /// Once it is the shell, and not still this program.
     fn read(&self) -> Reading {
-        loop {
-            let reading = Reading::of(self.pid());
-            let name = fs::read(format!("/proc/{}/comm", self.pid())).unwrap();
-            if name == b"bash\n" {
-                return reading.unwrap();
-            }
+        let name = || fs::read(format!("/proc/{}/comm", self.pid())).unwrap();
+        while name() != b"bash\n" {
+            std::thread::yield_now();
         }
+        Reading::of(self.pid()).unwrap()
     }
 
     fn request(&self) -> Sudo {

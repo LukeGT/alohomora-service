@@ -665,6 +665,7 @@ async fn an_old_answer_counts_for_nothing(kind: Kind) {
     let before = first_version(&world, &mut sudo).await;
     world.kill_core().await;
     world.start_core();
+    sudo.shows("reached your phone").await;
     let mut session = connect(&world).await;
     let after = session.fetch().await;
     let moved = Answer {
