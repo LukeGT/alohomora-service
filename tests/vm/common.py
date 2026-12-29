@@ -210,7 +210,7 @@ def processes(name):
 
 
 def nothing_is_left():
-    names = ("alohomora-sudo", "sudo")
+    names = ("alohomora-sudo", "alohomora-guard", "sudo")
     left = lambda: [(name, pid) for name in names for pid in processes(name)]
     wait_until(lambda: not left(), f"nothing left, but there is {left()}", 2)
 

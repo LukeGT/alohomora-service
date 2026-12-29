@@ -5,14 +5,19 @@
 //! process a session of its own, so the signal reaches neither. But it shows as pending on sudo, and that
 //! is what this looks for. Once this process has ended, sudo gets its signal.
 //!
+//! **It cannot hang for good.** sudo would wait for it, with Ctrl+C held back, and even the Linux password
+//! would be out of reach. So a second process, its [guard](guarded), ends it if it shows no sign of life for
+//! [`SILENCE`], or if sudo is over and it does not notice. PAM then asks for the password.
+//!
 //! **If the core is restarted**, this asks again with what it was given to keep. The request goes on as if
 //! nothing had happened.
 
 use std::{
+    cell::Cell,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
@@ -22,7 +27,12 @@ use std::{
 
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
-    process::{getppid, pidfd_getfd, pidfd_open, Pid, PidfdFlags, PidfdGetfdFlags},
+    pipe::{pipe_with, PipeFlags},
+    process::{
+        getpid, getppid, pidfd_getfd, pidfd_open, pidfd_send_signal, setpgid, Pid, PidfdFlags,
+        PidfdGetfdFlags, Signal,
+    },
+    thread::set_name,
 };
 
 use zeroize::{Zeroize, Zeroizing};
@@ -44,6 +54,100 @@ const TICK: Duration = Duration::from_millis(20);
 const PAUSE: Duration = Duration::from_millis(200);
 /// How long reading the sudo process may take, for example if a file is on a network that hangs.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the helper may show no sign of life. A phone may take its time meanwhile: this is not about that.
+const SILENCE: Duration = Duration::from_secs(20);
+/// What it has for telling the core, once sudo is over.
+const LEAVING: Duration = Duration::from_secs(1);
+const BEAT: Duration = Duration::from_millis(500);
+
+/// The helper's end of the pipe to its [guard](guarded).
+#[derive(Default)]
+pub struct Life {
+    guard: Option<OwnedFd>,
+    last: Cell<Option<Instant>>,
+}
+
+impl Life {
+    /// Whatever may take long has to call this again and again.
+    fn beats(&self) {
+        let is_due = self.last.get().is_none_or(|last| last.elapsed() >= BEAT);
+        if let (Some(guard), true) = (&self.guard, is_due) {
+            // If the pipe is full, there is enough to read. If the guard is gone, so be it.
+            let _ = rustix::io::write(guard, &[0]);
+            self.last.set(Some(Instant::now()));
+        }
+    }
+}
+
+/// Starts the guard of this process, which has to be the only thread so far. The guard is a child and not
+/// the parent, because the core only listens to sudo's own child.
+pub fn guarded(terminal: Option<PathBuf>) -> Life {
+    let life = |guard| Life {
+        guard,
+        last: Cell::default(),
+    };
+    let (Some(sudo), Ok(this)) = (
+        SudoProcess::parent(),
+        pidfd_open(getpid(), PidfdFlags::empty()),
+    ) else {
+        return life(None);
+    };
+    let Ok((beats, guard)) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK) else {
+        return life(None);
+    };
+    // SAFETY: there is no other thread, whose locks the child could find taken for ever.
+    match unsafe { libc::fork() } {
+        0 => {
+            drop(guard);
+            watch(&sudo, terminal, &this, &beats);
+            std::process::exit(0);
+        }
+        // Without one it works as well, as long as it does not hang.
+        _ => life(Some(guard)),
+    }
+}
+
+/// Until the helper has ended, by itself or not.
+fn watch(sudo: &SudoProcess, terminal: Option<PathBuf>, helper: &OwnedFd, beats: &OwnedFd) {
+    // Whoever stops or ends the helper by its name or group should not get this too.
+    let _ = set_name(c"alohomora-guard");
+    let _ = setpgid(None, None);
+    // What PAM passes on standard input is not for this process.
+    if let Ok(nothing) = File::open("/dev/null") {
+        // SAFETY: both are open, and nothing here uses standard input.
+        unsafe { libc::dup2(nothing.as_raw_fd(), 0) };
+    }
+    let step = TICK * 5;
+    // Counted and not measured: if the whole machine stands still, the helper is not to blame.
+    let mut silence = Duration::ZERO;
+    let mut over: Option<Instant> = None;
+    loop {
+        if is_readable(helper.as_fd()) {
+            return;
+        }
+        let mut bytes = [0; 64];
+        match rustix::io::read(beats, &mut bytes) {
+            // It is about to end.
+            Ok(0) => {}
+            Ok(_) => silence = Duration::ZERO,
+            Err(_) => {}
+        }
+        if over.is_none() && sudo.is_over() {
+            over = Some(Instant::now());
+        }
+        if silence > SILENCE || over.is_some_and(|since| since.elapsed() > LEAVING) {
+            if over.is_none() {
+                User::of(sudo, terminal).ends(&Stop::Stuck);
+            }
+            // sudo's process may be another by now, but this is still the helper.
+            let _ = pidfd_send_signal(helper, Signal::KILL);
+            return;
+        }
+        std::thread::sleep(step);
+        silence += step;
+    }
+}
 
 /// How long it waits for the core, not for the phone.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +176,8 @@ enum Stop {
     NotRunning,
     NotAnswering,
     NotBack,
+    /// This process hangs, as its guard found.
+    Stuck,
     /// It is of another version.
     NotUnderstood,
     Ended(End),
@@ -79,7 +185,7 @@ enum Stop {
 
 /// Asks for the sudo process that started this one. `terminal` is where its user is, if anywhere.
 /// Returns whether it was approved.
-pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience) -> bool {
+pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience, life: &Life) -> bool {
     let Some(sudo) = SudoProcess::parent() else {
         return false;
     };
@@ -89,6 +195,7 @@ pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience) -> bo
         socket,
         patience,
         sudo: &sudo,
+        life,
         token: None,
         checks: None,
     }
@@ -107,7 +214,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether what PAM passes on standard input is the backup password. The user typed it for sudo, and
 /// it was not the Linux password.
-pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
+pub fn check_password(socket: &Path, terminal: Option<PathBuf>, life: &Life) -> bool {
     let Some(sudo) = SudoProcess::parent() else {
         return false;
     };
@@ -135,7 +242,7 @@ pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
     if typed.is_empty() || typed.len() > MAX_PASSWORD_BYTES {
         return false;
     }
-    match ask_about(socket, typed, &sudo) {
+    match ask_about(socket, typed, &sudo, life) {
         Some(End::Approved) => !sudo.is_over(),
         Some(end @ (End::TooMany | End::Failed)) => {
             let why = match end {
@@ -152,7 +259,7 @@ pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
 }
 
 /// `None` if the core does not answer, or sudo is over before that.
-fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess) -> Option<End> {
+fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess, life: &Life) -> Option<End> {
     let mut stream = UnixStream::connect(socket).ok()?;
     let question = FromHelper::Password {
         sudo: sudo.number(),
@@ -162,6 +269,7 @@ fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess) -> Option<End> {
     stream.write_all(typed).ok()?;
     let deadline = Instant::now() + CHECK_TIMEOUT;
     while !is_readable(stream.as_fd()) {
+        life.beats();
         if sudo.is_over() || Instant::now() > deadline {
             return None;
         }
@@ -241,6 +349,7 @@ struct Asking<'a> {
     socket: PathBuf,
     patience: Patience,
     sudo: &'a SudoProcess,
+    life: &'a Life,
     token: Option<Token>,
     /// Where the present core asks for the second check.
     checks: Option<UnixStream>,
@@ -342,6 +451,7 @@ impl Asking<'_> {
 
     /// Why to stop, apart from what the core says.
     fn interruption(&self, user: &mut User) -> Option<Stop> {
+        self.life.beats();
         if self.sudo.is_over() {
             Some(Stop::SudoIsOver)
         } else if user.wants_password() {
@@ -466,7 +576,7 @@ impl Stop {
             Self::NotRunning | Self::NotAnswering | Self::NotBack | Self::NotUnderstood => {
                 "your Linux password"
             }
-            Self::SudoIsOver | Self::Password | Self::Ended(_) => {
+            Self::SudoIsOver | Self::Password | Self::Stuck | Self::Ended(_) => {
                 "your password or backup password"
             }
         }
@@ -479,6 +589,7 @@ impl Stop {
             Self::NotRunning => "not running",
             Self::NotAnswering => "not answering",
             Self::NotBack => "stopped while you waited",
+            Self::Stuck => "stopped responding",
             Self::NotUnderstood => "upgraded while you waited",
             Self::Ended(End::Denied) => wording::DENIED,
             Self::Ended(End::Expired) => wording::EXPIRED,

@@ -1,0 +1,18 @@
+# Takes everything out of sudo's files if somebody took Alohomora's lines out by hand. **It never puts them back**:
+# after a package, dpkg does that. Also when the machine starts, for what changed while nothing watched.
+[Unit]
+Description=Alohomora: check sudo's files
+ConditionPathExists=/etc/sudoers.d/zz-alohomora
+After=local-fs.target alohomora-undo.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/alohomora sudo check
+# It waits until dpkg is done.
+TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -284,7 +284,14 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
         Command::Doctor(Doctor {}) => return doctor::run(socket, console).await,
         command => command,
     };
-    let mut core = Core::connect(socket).await?;
+    let mut core = match Core::connect(socket).await {
+        Err(error @ ToolError::NoCore) if matches!(command, Command::Status(_)) => {
+            let mut said = error.or_not_set_up().to_string();
+            said += &about_sudo();
+            return Err(failed(said));
+        }
+        core => core?,
+    };
     match command {
         Command::Sudo(_) | Command::Programs(_) | Command::Doctor(_) => {
             unreachable!("they are done")
@@ -434,6 +441,7 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
 /// The first line says it all. What follows is only there if something needs to be known.
 async fn status(core: &mut Core) -> Result<Said, ToolError> {
     let mut said = how_far(core).await?;
+    said.text += &about_sudo();
     // Not a reason to say nothing of the rest.
     match programs::warning() {
         Ok(None) => {}
@@ -443,6 +451,15 @@ async fn status(core: &mut Core) -> Result<Said, ToolError> {
         }
     }
     Ok(said)
+}
+
+/// Something to add if sudo stopped asking by itself.
+fn about_sudo() -> String {
+    match sudo_switch::why_off() {
+        Ok(None) => String::new(),
+        Ok(Some(why)) => format!("\nWarning: {}", why.trim_end()),
+        Err(why) => format!("\nWarning: cannot see whether sudo asks your phone: {why}"),
+    }
 }
 
 async fn how_far(core: &mut Core) -> Result<Said, ToolError> {

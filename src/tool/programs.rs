@@ -94,6 +94,9 @@ struct On {
     /// whose programs (default: who ran this with sudo)
     #[argh(option)]
     user: Option<String>,
+    /// go on although a desktop would start another keyring, because this user does not use one here
+    #[argh(switch)]
+    without_desktop: bool,
 }
 
 /// Let no program ask.
@@ -106,13 +109,16 @@ pub fn run(command: ProgramsCommand, console: &Console) -> Result<String, ToolEr
         return Err(failed("This version cannot give programs their secrets."));
     }
     match command.switch {
-        Switch::On(On { user }) => {
+        Switch::On(On {
+            user,
+            without_desktop,
+        }) => {
             let user = user.as_ref().or(console.caller.as_ref());
             let user = user.ok_or_else(|| {
                 failed("Say whose programs may ask: alohomora programs on --user <name>")
             })?;
             let before = started_by_the_bus()?;
-            let uid = choose(user)?;
+            let uid = choose(user, without_desktop)?;
             start(uid)?;
             let user = escape(user.as_bytes());
             let mut text = format!("Programs of {user} can now ask for their secrets.");
@@ -155,7 +161,7 @@ fn uid_in(drop_in: &str) -> Option<u32> {
 /// For the first setup, which nobody asked to replace a keyring.
 pub fn choose_if_there_is_no_other(user: &str) -> Result<u32, ToolError> {
     match started_by_the_bus()? {
-        None => choose(user),
+        None => choose(user, false),
         Some(file) => Err(failed(format!(
             "programs still get their secrets from another keyring ({file}). To use Alohomora instead: \
              sudo alohomora programs on"
@@ -164,18 +170,25 @@ pub fn choose_if_there_is_no_other(user: &str) -> Result<u32, ToolError> {
 }
 
 /// Starts nothing yet, because the core may have no store.
-fn choose(user: &str) -> Result<u32, ToolError> {
+fn choose(user: &str, without_desktop: bool) -> Result<u32, ToolError> {
     let account = Account::of(user)?;
     let uid = account.uid;
     let name = escape(user.as_bytes());
     if uid == 0 {
         return Err(failed("Programs of root cannot ask. Choose another user."));
     }
-    if let Some((entry, name_of_it)) = account.started_at_login()? {
+    let starts = match without_desktop {
+        true => None,
+        false => account.started_at_login()?,
+    };
+    if let Some((entry, name_of_it)) = starts {
         return Err(failed(format!(
-            "At each login, a desktop starts another keyring for {name} ({entry}), and programs would use \
-             that one. Nothing was changed. To disable it, run this as {name}, without sudo, and log in \
-             again:\n  mkdir -p ~/.config/autostart && printf '[Desktop Entry]\\nType=Application\\n\
+            "If {name} logs in to a desktop on this machine, that starts another keyring ({entry}), and \
+             programs would use that one. Nothing was changed.\n\n\
+             If {name} uses no desktop here, as on most servers, this does not matter. Run:\n  \
+             sudo alohomora programs on --user {name} --without-desktop\n\n\
+             Otherwise disable that keyring. Run this as {name}, without sudo, and log in again:\n  \
+             mkdir -p ~/.config/autostart && printf '[Desktop Entry]\\nType=Application\\n\
              Name=Keyring\\nHidden=true\\n' > ~/.config/autostart/{name_of_it}\n\
              Then run: sudo alohomora programs on --user {name}"
         )));

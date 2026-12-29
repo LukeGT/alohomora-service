@@ -157,6 +157,11 @@ fn whose_programs(report: &mut Report) -> Result<(), ToolError> {
 
 fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
     use sudo_switch::State;
+    // Nobody said `off`, so somebody should know.
+    if let Some(why) = sudo_switch::why_off()? {
+        report.says(Mark::Wrong, "sudo", why.trim_end());
+        return Ok(());
+    }
     match sudo_switch::state()? {
         State::Off => {
             let text = "does not ask your phone. To let it, run: sudo alohomora sudo on";

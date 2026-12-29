@@ -35,6 +35,8 @@ sudo alohomora sudo on               # approve this one on your phone, and it st
 - **On most hosted servers, the first user needs no password for sudo.** Then `sudo on` asks you to add `--end-nopasswd`, or your phone would never be asked.
 - **Check who built it before you install it**, because installing runs its scripts as root. If you have no `gh`, you trust the download from GitHub.
 - **If another package replaces sudo's files**, Alohomora puts its lines back. If it does not understand the new files, sudo goes back to how it was.
+- **If you take the lines out by hand**, that switches sudo approval off, and nothing puts them back. `alohomora status` says so.
+- **If Alohomora hangs while sudo waits**, Ctrl+C works, and after 20 seconds sudo asks for your password.
 - **To update**, download and install it again. A sudo that waits for your phone carries on.
 - Settings are in `/etc/alohomora.conf`. Removing the package leaves your secrets in `/var/lib/alohomora`.
 

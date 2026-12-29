@@ -497,6 +497,80 @@ def ends_with_sudo():
     assert not os.path.exists("/root/ran")
 
 
+def a_helper_that_hangs():
+    """Stopped, it answers neither sudo nor the daemon. The passwords have to work all the same."""
+    the_phone("hold")
+    said = "Alohomora: stopped responding. Use your password or backup password."
+    problems = []
+
+    def asked(command="sudo id -u", terminal=True):
+        sudo = Sudo(command, terminal)
+        request = sudo.request()
+        os.kill(processes("alohomora-sudo")[0], signal.SIGSTOP)
+        return sudo, request
+
+    def wait_for_the_password(password):
+        sudo, request = asked()
+        sudo.shows(said, 40)
+        sudo.asks()
+        print("    the request on the phone:", sudo.outcome(request))
+        sudo.types(password + "\n")
+        equal(sudo.ends(), 0)
+
+    def interrupt():
+        sudo, _ = asked()
+        start = time.monotonic()
+        assert interrupted(sudo) != 0
+        print(f"    Ctrl+C: {time.monotonic() - start:.1f} s")
+
+    def without_a_terminal_it_fails():
+        sudo, _ = asked("sudo -n id -u", terminal=False)
+        assert sudo.ends(40) != 0
+        assert "Alohomora: stopped responding\n" in sudo.shown, sudo.shown
+
+    def while_it_checks_a_password():
+        run("systemctl", "kill", "--kill-whom=main", "--signal=STOP", "alohomora-core.service")
+        sudo = types_password("wrong")
+        os.kill(wait_until(lambda: processes("alohomora-sudo"), "the check")[0], signal.SIGSTOP)
+        sudo.shows("try again", 40)
+        sudo.shows("Press Enter for password: ")
+        sudo.types("\n")
+        sudo.asks()
+        sudo.types(PASSWORD + "\n")
+        equal(sudo.ends(), 0)
+    for test, *arguments in [(wait_for_the_password, PASSWORD), (wait_for_the_password, BACKUP), (interrupt,),
+                             (without_a_terminal_it_fails,), (while_it_checks_a_password,)]:
+        try:
+            test(*arguments)
+        except AssertionError as error:
+            print(f"    {test.__name__}: {error}"[:400])
+            problems.append(test.__name__)
+            subprocess.run(["pkill", "-KILL", "-x", "alohomora-sudo"])
+            subprocess.run(["pkill", "-KILL", "-x", "sudo"])
+    subprocess.run(["systemctl", "kill", "--signal=CONT", "alohomora-core.service"])
+    assert not problems, problems
+    nothing_is_left()
+
+
+def a_daemon_that_hangs():
+    """The Linux password needs nothing of it."""
+    the_phone("hold")
+    sudo = Sudo("sudo id -u")
+    sudo.shows("reached your phone")
+    run("systemctl", "kill", "--kill-whom=main", "--signal=STOP", "alohomora-core.service")
+    sudo.shows("Press Enter for password: ")
+    for waiting in (sudo, Sudo("sudo id -u")):
+        waiting.types("\n")
+        waiting.asks()
+        waiting.types(PASSWORD + "\n")
+        equal(waiting.ends(), 0)
+    sudo = Sudo("sudo id -u")
+    sudo.shows("Press Enter for password: ")
+    assert interrupted(sudo) != 0
+    run("systemctl", "kill", "--signal=CONT", "alohomora-core.service")
+    nothing_is_left()
+
+
 def suspended():
     the_phone("hold")
     sudo = Sudo("sudo id -u")
@@ -605,7 +679,7 @@ TESTS = [
     either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
     the_command_as_typed, the_command_beside_sudo,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
-    ends_with_sudo, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
+    ends_with_sudo, a_helper_that_hangs, a_daemon_that_hangs, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
 ]
 
 

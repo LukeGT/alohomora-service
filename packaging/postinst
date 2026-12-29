@@ -22,7 +22,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; 
     done
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl restart alohomora-repair.path
+        systemctl restart alohomora-check.path
         # Before a setup there is no store, and these do nothing. A sudo that waits for a phone goes on
         # after the restart. The core starts its sockets too.
         if systemctl restart alohomora-core.service; then
@@ -30,6 +30,8 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; 
             systemctl restart --no-block alohomora-network.service
             # There are none if no program may ask.
             systemctl try-restart --no-block 'alohomora-programs@*.service'
+            # Its lines in sudo's files may be another version's.
+            alohomora sudo repair --upgrade >&2 || true
         else
             echo "alohomora: the service does not start. See: journalctl -u alohomora-core -n 20" >&2
             # Somebody without a Linux password would have no sudo at all now.

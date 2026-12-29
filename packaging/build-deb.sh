@@ -41,7 +41,7 @@ put 0644 "${repository}/packaging/copyright" usr/share/doc/alohomora/copyright
 
 mkdir "${root}/DEBIAN"
 echo /etc/alohomora.conf >"${root}/DEBIAN/conffiles"
-# When a package brings them again: see alohomora-repair.path, which does the same but needs systemd.
+# When a package brings them again. For a change by hand there is alohomora-check.path.
 printf 'interest-noawait %s\n' /etc/pam.d/sudo /etc/pam.d/sudo-i >"${root}/DEBIAN/triggers"
 for script in postinst prerm postrm; do
     sed "s/@UNITS@/${enabled[*]}/" "${repository}/packaging/${script}" >"${root}/DEBIAN/${script}"

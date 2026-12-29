@@ -8,6 +8,7 @@ Usage, as root:
   test_install.py classic      the same with the older sudo, where sudo-rs is what the distribution uses
   test_install.py power-cuts   cuts the power at every step of `alohomora sudo on` and `off`
   test_install.py harm         what other users, packages and full disks can do to it
+  test_install.py by-hand      somebody takes the lines out of sudo's files, and starts the machine again
   test_install.py copied       what becomes of a copy of the machine
 """
 
@@ -343,8 +344,12 @@ def another_keyring(uid, answers):
     run(*session, "busctl", "--user", "call", "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ReloadConfig")
     # A desktop would start it at the next login. What to do about that is said word for word.
     for user in (USER, CLOUD):
-        said = says("a desktop starts another keyring", "programs", "on", "--user", user, status=1)
+        said = says("that starts another keyring", "programs", "on", "--user", user, status=1)
         assert "/etc/xdg/autostart/gnome-keyring-secrets.desktop" in said, said
+        equal(left_of_the_go_between(), [])
+        # A server has none, and its administrator need not care.
+        says("can now ask", *next(line for line in said.splitlines() if "--without-desktop" in line).split()[2:])
+        says("Now no program can ask", "programs", "off")
         equal(left_of_the_go_between(), [])
         command = next(line for line in said.splitlines() if line.startswith("  mkdir"))
         run(*as_user(user), "env", f"HOME=/home/{user}", "sh", "-c", command)
@@ -631,72 +636,149 @@ def a_trial_for_somebody_else():
     free.unlink()
 
 
+def in_place(text):
+    for file in PAM:
+        file.write_text(text(file))
+
+
+def by_name(text):
+    for file in PAM:
+        new = file.with_suffix(".new")
+        new.write_text(text(file))
+        new.rename(file)
+
+
+def original(file):
+    return (ORIGINAL / file.name).read_text()
+
+
+def says_why_it_is_off(why):
+    """Also if the service does not run, and until somebody settles it."""
+    text = f"sudo does not ask your phone any more: {why}"
+    problems = []
+    for command, services in (("status", True), ("doctor", True), ("status", False)):
+        if not services:
+            run("systemctl", "stop", *SOCKETS, "alohomora-core.service")
+        end = subprocess.run(["alohomora", command], text=True, capture_output=True)
+        said = end.stdout + end.stderr
+        if text not in said or "sudo alohomora sudo on" not in said:
+            problems.append(f"{command}: {said}")
+    run("systemctl", "start", *SOCKETS, "alohomora-core.service", "alohomora-network.service")
+    if problems:
+        print("     ", problems)
+    else:
+        print("      |", next(line for line in said.splitlines() if text in line))
+    return not problems
+
+
 def pam_files_that_are_replaced():
-    """A user who needed no password and has none may never be without a way in."""
+    """Whoever takes the lines out means it. A user who needed no password and has none is never without a way
+    in."""
     linux_password(None, CLOUD)
-    ours = [file.read_text() for file in PAM]
-
-    def in_place(text):
-        for file in PAM:
-            file.write_text(text(file))
-
-    def by_name(text):
-        for file in PAM:
-            new = file.with_suffix(".dpkg-new")
-            new.write_text(text(file))
-            new.rename(file)
-    original = lambda file: (ORIGINAL / file.name).read_text()
     switched_on("--without-linux-password")
     ours = {file: file.read_text() for file in PAM}
     without_the_phone = lambda file: "".join(
         line for line in ours[file].splitlines(True) if "pam_exec.so quiet /usr/lib/alohomora" not in line)
     without_the_end = lambda file: ours[file].replace("# END Alohomora\n", "")
     another_first = lambda file: "auth required pam_deny.so\n" + original(file)
+    both = "/etc/pam.d/sudo and /etc/pam.d/sudo-i"
+    removed = f"Alohomora's lines were removed by hand from {both}."
+    changed = f"Alohomora's lines were changed by hand in {both}."
+    gone = lambda _: [file.unlink() for file in PAM]
     cases = {
-        "written over": (in_place, original, True), "replaced": (by_name, original, True),
-        "our line taken out": (by_name, without_the_phone, True), "our last line taken out": (by_name, without_the_end, True),
-        "another way of asking": (by_name, another_first, False),
-        "gone": (lambda _: [file.unlink() for file in PAM], None, False),
+        "written over": (in_place, original, removed), "replaced": (by_name, original, removed),
+        "one of our lines taken out": (by_name, without_the_phone, changed),
+        "our last line taken out": (by_name, without_the_end, changed),
+        "another way of asking": (by_name, another_first, "somebody changed /etc/pam.d/sudo, and it has the line \"auth required"),
+        "gone": (gone, None, "/etc/pam.d/sudo is missing."),
     }
     problems = []
-    for name, (how, text, stays) in cases.items():
+    for name, (how, text, why) in cases.items():
         how(text)
         time.sleep(6)
-        found = (gets_root(), is_on())
+        found = (gets_root(), is_on(), SUDOERS.exists())
         print(f"    {name}: root {found[0]}, asks the phone {found[1]}")
-        if found != (True, stays):
+        if found != (True, False, False) or not says_why_it_is_off(why):
             problems.append(name)
         subprocess.run(["alohomora", "sudo", "off"], capture_output=True)
+        assert "any more" not in subprocess.run(["alohomora", "status"], text=True, capture_output=True).stdout
         for file in PAM:
             file.write_text(original(file))
         time.sleep(3)
+        run("systemctl", "restart", "alohomora-core.service")
         switched_on("--without-linux-password")
     assert not problems, problems
 
 
+def pam_files_that_are_being_written():
+    """What is there for less than a second says nothing."""
+    linux_password(None, CLOUD)
+    switched_on("--without-linux-password")
+    ours = {file: file.read_text() for file in PAM}
+    half = lambda file: ours[file][:len(ours[file]) // 2]
+    cases = {"half": lambda: in_place(half), "missing": lambda: [file.unlink() for file in PAM], "empty": lambda: in_place(lambda _: "")}
+    problems = []
+    for name, begin_writing in cases.items():
+        begin_writing()
+        time.sleep(0.5)
+        in_place(ours.get)
+        time.sleep(4)
+        found = (gets_root(), is_on())
+        print(f"    {name} for a moment: root {found[0]}, asks the phone {found[1]}")
+        if found != (True, True):
+            problems.append(name)
+            subprocess.run(["alohomora", "sudo", "off"], capture_output=True)
+            in_place(original)
+            switched_on("--without-linux-password")
+    alohomora("sudo", "off")
+    assert not problems, problems
+
+
 def a_package_replaces_pam_files():
-    """As an upgrade of the sudo package whose question is answered with its version. dpkg alone has to do."""
+    """As an upgrade of the sudo package whose question is answered with its version. The lines come back, also
+    if dpkg alone has to do it."""
     linux_password(None, CLOUD)
     if not is_on():
         switched_on("--without-linux-password")
-    subprocess.run(["systemctl", "stop", "alohomora-repair.path"], capture_output=True)
-    root = FILES / "other"
+    for version, watches in ((1, False), (2, True)):
+        subprocess.run(["systemctl", "start" if watches else "stop", "alohomora-check.path"], capture_output=True)
+        text = lambda file: original(file) + f"# of version {version}\n"
+        run("dpkg", "--force-confnew", "--force-overwrite", "--install", another_package(version, text))
+        assert f"of version {version}" in PAM[0].read_text()
+        # What watches the files must not come before dpkg, and leave it alone afterwards.
+        time.sleep(4)
+        equal((gets_root(), is_on()), (True, True))
+    # Those of an older version of ours are no change by hand, and an upgrade renews them.
+    older = {file: file.read_text().replace("# One prompt", "# A prompt") for file in PAM}
+    in_place(older.get)
+    time.sleep(4)
+    equal((SUDOERS.exists(), PAM[0].read_text()), (True, older[PAM[0]]))
+    install_package()
+    equal((gets_root(), is_on()), (True, True))
+    # A version that cannot have the lines.
+    text = lambda file: "auth required pam_deny.so\n" + original(file)
+    run("dpkg", "--force-confnew", "--force-overwrite", "--install", another_package(3, text))
+    equal((gets_root(), is_on()), (True, False))
+    assert says_why_it_is_off("a package replaced /etc/pam.d/sudo, and it has the line")
+    in_place(original)
+
+
+def another_package(version, text):
+    root = FILES / f"other-{version}"
     for file in PAM:
         copy = root / str(file)[1:]
         copy.parent.mkdir(parents=True, exist_ok=True)
-        copy.write_bytes((ORIGINAL / file.name).read_bytes() + b"# of a new version\n")
+        copy.write_text(text(file))
     (root / "DEBIAN").mkdir()
     (root / "DEBIAN/control").write_text(
-        "Package: other-sudo\nVersion: 1\nArchitecture: all\nMaintainer: nobody <n@example.org>\nDescription: test\n")
+        f"Package: other-sudo\nVersion: {version}\nArchitecture: all\nMaintainer: nobody <n@example.org>\nDescription: test\n")
     (root / "DEBIAN/conffiles").write_text("".join(f"{file}\n" for file in PAM))
-    run("dpkg-deb", "--root-owner-group", "-b", root, FILES / "alohomora-other.deb")
-    run("dpkg", "--force-confnew", "--force-overwrite", "--install", FILES / "alohomora-other.deb")
-    assert "of a new version" in PAM[0].read_text()
-    equal((gets_root(), is_on()), (True, True))
-    alohomora("sudo", "off")
-    for file in PAM:
-        file.write_bytes((ORIGINAL / file.name).read_bytes())
-    subprocess.run(["systemctl", "start", "alohomora-repair.path"], capture_output=True)
+    # It takes its time, with the files replaced already.
+    (root / "DEBIAN/postinst").write_text("#!/bin/sh\nsleep 4\n")
+    (root / "DEBIAN/postinst").chmod(0o755)
+    package = FILES / f"alohomora-other-{version}.deb"
+    run("dpkg-deb", "--root-owner-group", "-b", root, package)
+    return package
 
 
 def no_room_for_a_file():
@@ -748,7 +830,8 @@ def a_rule_after_ours():
 
 HARM = [
     locks_of_others, a_command_that_never_ends, a_trial_for_somebody_else, no_room_for_a_file,
-    an_undoing_that_fails_at_first, a_rule_after_ours, pam_files_that_are_replaced, a_package_replaces_pam_files,
+    an_undoing_that_fails_at_first, a_rule_after_ours, pam_files_that_are_being_written,
+    pam_files_that_are_replaced, a_package_replaces_pam_files,
 ]
 
 
@@ -880,6 +963,28 @@ def copied():
     print("ok      copied")
 
 
+def by_hand():
+    """Whoever took the lines out, to become root again, may not find them there after the next start."""
+    if not PROGRESS.exists():
+        keep_the_original()
+        install_package()
+        setting_up_quietly()
+        linux_password(None, CLOUD)
+        switched_on("--without-linux-password")
+        # Nothing sees it before the machine is off.
+        run("systemctl", "stop", "alohomora-check.path")
+        in_place(original)
+        remember("by-hand", 0)
+        sys.exit(POWER_CUT)
+    wait_until(lambda: not SUDOERS.exists(), "sudo as it was")
+    sudo_is_as_before()
+    assert says_why_it_is_off("Alohomora's lines were removed by hand from /etc/pam.d/sudo and /etc/pam.d/sudo-i.")
+    wait_until(lambda: events("ready"), "the phone")
+    switched_on("--without-linux-password")
+    says("Nothing is in progress", "status", status=3)
+    print("ok      by hand")
+
+
 def types_password_without_the_daemon():
     sudo = Sudo("sudo id -u", user=CLOUD)
     sudo.shows("Use your Linux password.", 90)
@@ -904,6 +1009,8 @@ def main():
         power_cuts()
     elif sys.argv[1:] == ["harm"]:
         harm()
+    elif sys.argv[1:] == ["by-hand"]:
+        by_hand()
     elif sys.argv[1:] == ["copied"]:
         copied()
     elif sys.argv[1:] in (["all"], ["classic"]):

@@ -7,9 +7,13 @@
 //! before. `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
 //!
 //! **The rules in [`SUDOERS`] need the lines in the PAM files.** Without them, whoever has no Linux
-//! password could not use sudo at all. A package or an administrator can replace those files, so
-//! `alohomora-repair.path` and a trigger of dpkg then run `repair`. It puts the lines back, or takes
-//! everything out if it does not understand the file.
+//! password could not use sudo at all. **Who replaced those files decides what becomes of that**:
+//!
+//! - A package: dpkg's trigger runs `repair`, which puts the lines back.
+//! - Somebody by hand, maybe because Alohomora kept them from becoming root: `check` takes that as `off`,
+//!   and never puts anything back. `alohomora-check.path` runs it, and it runs when the machine starts.
+//!
+//! Neither goes on with a file that it does not understand. [`WHY_OFF`] then says what happened.
 //!
 //! | File | What `on` does to it |
 //! | --- | --- |
@@ -21,7 +25,10 @@
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -46,6 +53,8 @@ const PAM: [&str; 2] = ["/etc/pam.d/sudo", "/etc/pam.d/sudo-i"];
 const SUDOERS: &str = "/etc/sudoers.d/zz-alohomora";
 /// It is there while the files are on trial, or half taken out.
 const TRIAL: &str = "/var/lib/alohomora/sudo-trial";
+/// Why sudo stopped asking without anybody saying `off`, as a text for the user.
+const WHY_OFF: &str = "/var/lib/alohomora/sudo-why-off";
 /// Not in the state directory, which is not there before a setup. **Nobody but root may open the lock**, or
 /// anybody could hold it and keep a trial from ending.
 const LOCK_DIRECTORY: &str = "/run/alohomora-tool";
@@ -71,6 +80,7 @@ enum Switch {
     Off(Off),
     Undo(Undo),
     Repair(Repair),
+    Check(Check),
 }
 
 /// Let sudo ask your phone. Run it twice: the first starts a trial that ends by itself, and the second,
@@ -99,10 +109,20 @@ struct Off {}
 #[argh(subcommand, name = "undo")]
 struct Undo {}
 
-/// Put Alohomora's lines back if a package or somebody replaced them. systemd runs this by itself.
+/// Put Alohomora's lines back after a package replaced them. dpkg runs this by itself.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "repair")]
-struct Repair {}
+struct Repair {
+    /// only bring those that are there to this version
+    #[argh(switch)]
+    upgrade: bool,
+}
+
+/// Put sudo back as it was before if somebody took Alohomora's lines out by hand. systemd runs this by
+/// itself.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "check")]
+struct Check {}
 
 /// What a phone confirmed. [`TRIAL`] holds it, or is empty if there was nothing.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +170,8 @@ pub async fn run(
         Switch::On(on) => switch_on(on, socket, console).await,
         Switch::Off(Off {}) => off(),
         Switch::Undo(Undo {}) => undo(),
-        Switch::Repair(Repair {}) => repair(),
+        Switch::Repair(Repair { upgrade }) => repair(upgrade),
+        Switch::Check(Check {}) => check(),
     }
 }
 
@@ -170,6 +191,13 @@ pub fn state() -> io::Result<State> {
         true if complete.iter().all(|is_so| *is_so) => State::On,
         true => State::Partly,
     })
+}
+
+/// Why sudo does not ask any more, and what to do, if nobody said `off`.
+pub fn why_off() -> io::Result<Option<String>> {
+    let why = read_if_there(WHY_OFF)?;
+    let is_out = matches!(state()?, State::Off | State::Partly);
+    Ok((is_out && !why.is_empty()).then_some(why))
 }
 
 async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, ToolError> {
@@ -241,6 +269,7 @@ async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, T
         };
         return Err(failed(format!("sudo was not changed: {error}. {undone}")));
     }
+    remove(WHY_OFF)?;
     drop(lock);
     let notes = notes(user, &free)?;
     Ok(format!(
@@ -339,6 +368,7 @@ const OFF: &str = "sudo is as it was before, and does not ask your phone.";
 
 fn off() -> Result<String, ToolError> {
     let _lock = lock()?;
+    remove(WHY_OFF)?;
     if state()? == State::Off {
         return Ok("sudo did not ask your phone. Nothing was changed.".to_owned());
     }
@@ -415,56 +445,174 @@ fn clean_up() -> Result<(), ToolError> {
     Ok(())
 }
 
-/// How long the PAM files have to stay as they are. A package replaces one after the other.
+/// How long the PAM files have to stay as they are before something is wrong with them: somebody may be
+/// writing them.
 const QUIET: Duration = Duration::from_secs(1);
-/// Something that changes them without end gets no more attention than this at a time.
-const REPAIRS: usize = 20;
+/// Something that changes them without end gets no more attention than this.
+const LOOKS: usize = 20;
+const NOTHING_MISSING: &str = "Nothing was missing.";
 
-fn repair() -> Result<String, ToolError> {
-    let mut done = Vec::new();
-    for _ in 0..REPAIRS {
-        let Some(what) = repair_once()? else { break };
-        done.push(what);
+/// For a package that has replaced the files, and with `upgrade` for one of ours.
+fn repair(upgrade: bool) -> Result<String, ToolError> {
+    let mut before = None;
+    for look in 1.. {
+        let lock = lock()?;
+        let texts = pam_texts()?;
+        // Without our rules, nobody needs the lines. And if somebody changed them, that is for `check`.
+        if !fs::exists(SUDOERS)? || (upgrade && !texts.iter().all(is_intact)) {
+            break;
+        }
+        let Some(problem) = problem_in(&texts, "a package replaced") else {
+            return put_lines_into(&texts);
+        };
+        if before.as_ref() == Some(&texts) || look > LOOKS {
+            return give_up(&problem);
+        }
+        before = Some(texts);
+        drop(lock);
         std::thread::sleep(QUIET);
     }
-    done.dedup();
-    Ok(match done.is_empty() {
-        true => "Nothing was missing.".to_owned(),
-        false => done.join("\n"),
+    Ok(NOTHING_MISSING.to_owned())
+}
+
+fn put_lines_into(texts: &[PamText; 2]) -> Result<String, ToolError> {
+    let mut names = Vec::new();
+    for (file, text) in texts {
+        let text = text.as_deref().unwrap_or_default();
+        let new = with_block(text).map_err(failed)?;
+        if new != text {
+            rewrite(file, &new, mode_of(file)?)?;
+            names.push(*file);
+        }
+    }
+    if names.is_empty() {
+        return Ok(NOTHING_MISSING.to_owned());
+    }
+    Ok(format!(
+        "Put Alohomora's lines back into {}. To take them out: sudo alohomora sudo off",
+        names.join(" and ")
+    ))
+}
+
+/// For whoever changed the files by hand. **It never puts anything back**: the lines may be out because
+/// they kept somebody from becoming root.
+fn check() -> Result<String, ToolError> {
+    let mut before = None;
+    for look in 1.. {
+        // A package gets its lines back from `repair`, before dpkg ends.
+        while is_dpkg_running()? {
+            before = None;
+            std::thread::sleep(QUIET);
+        }
+        let lock = lock()?;
+        let texts = pam_texts()?;
+        if !fs::exists(SUDOERS)? || texts.iter().all(is_intact) {
+            break;
+        }
+        if (before.as_ref() == Some(&texts) || look > LOOKS) && !is_dpkg_running()? {
+            return give_up(&what_was_done(&texts));
+        }
+        before = Some(texts);
+        drop(lock);
+        std::thread::sleep(QUIET);
+    }
+    Ok(NOTHING_MISSING.to_owned())
+}
+
+/// Puts sudo back as it was before, and leaves word of it.
+fn give_up(problem: &str) -> Result<String, ToolError> {
+    let text = format!("sudo does not ask your phone any more: {problem}");
+    // What it says matters less than that somebody can use sudo again.
+    let _ = replace(WHY_OFF, &format!("{text}\n"), 0o600);
+    take_out()?;
+    Ok(text)
+}
+
+/// One of [`PAM`], and what it holds if it is there.
+type PamText = (&'static str, Option<String>);
+
+fn pam_texts() -> io::Result<[PamText; 2]> {
+    let read = |file| match fs::read(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((file, None)),
+        // Half of a letter is no reason to stop here.
+        read => read.map(|text| (file, Some(String::from_utf8_lossy(&text).into_owned()))),
+    };
+    let [first, second] = PAM;
+    Ok([read(first)?, read(second)?])
+}
+
+/// Whether the lines are there and in their place. They may be of another version.
+fn is_intact((_, text): &PamText) -> bool {
+    let text = text.as_deref().unwrap_or_default();
+    let asks = |block: &str, how: &str| {
+        let mut lines = block.lines();
+        lines.any(|line| line.starts_with("auth ") && line.ends_with(how))
+    };
+    block_of(text).is_some_and(|block| {
+        asks(&block, "/alohomora-sudo")
+            && asks(&block, "/alohomora-sudo --password")
+            && with(text, &block).as_deref() == Ok(text)
     })
 }
 
-/// `None` if nothing is wrong.
-fn repair_once() -> Result<Option<String>, ToolError> {
-    let _lock = lock()?;
-    // Without our rules, nobody needs the lines.
-    if !fs::exists(SUDOERS)? {
-        return Ok(None);
+const ON_AGAIN: &str = "To turn it on again: sudo alohomora sudo on";
+const ON_AFTERWARDS: &str = "Put that right first. To turn it on again: sudo alohomora sudo on";
+
+/// Why the lines cannot be put into one of the files. `event` is what happened to it.
+fn problem_in(texts: &[PamText], event: &str) -> Option<String> {
+    texts.iter().find_map(|(file, text)| {
+        let Some(text) = text else {
+            return Some(format!("{file} is missing. {ON_AFTERWARDS}"));
+        };
+        let why = with_block(text).err()?;
+        Some(format!("{event} {file}, and {why}. {ON_AFTERWARDS}"))
+    })
+}
+
+fn what_was_done(texts: &[PamText]) -> String {
+    let named = |texts: Vec<&PamText>| {
+        let names: Vec<_> = texts.iter().map(|(file, _)| *file).collect();
+        names.join(" and ")
+    };
+    let broken = || texts.iter().filter(|text| !is_intact(text));
+    let ours = |(_, text): &&PamText| {
+        let mut lines = text.as_deref().unwrap_or_default().lines();
+        lines.any(|line| line.to_lowercase().contains("alohomora"))
+    };
+    if let Some((file, _)) = texts.iter().find(|(_, text)| text.is_none()) {
+        return format!("{file} is missing. {ON_AFTERWARDS}");
     }
-    let mut files = Vec::new();
-    for file in PAM {
-        let text = read_if_there(file)?;
-        match with_block(&text) {
-            Ok(new) if new == text => {}
-            Ok(new) => files.push((file, new)),
-            Err(why) => {
-                take_out()?;
-                return Ok(Some(format!(
-                    "sudo does not ask your phone any more, because {file} was changed: {why}"
-                )));
-            }
+    let changed: Vec<_> = broken().filter(ours).collect();
+    if !changed.is_empty() {
+        let files = named(changed);
+        return format!("Alohomora's lines were changed by hand in {files}. {ON_AGAIN}");
+    }
+    problem_in(texts, "somebody changed").unwrap_or_else(|| {
+        let files = named(broken().collect());
+        format!("Alohomora's lines were removed by hand from {files}. {ON_AGAIN}")
+    })
+}
+
+/// Also apt, which holds the first of them from the start to the end.
+fn is_dpkg_running() -> io::Result<bool> {
+    for file in ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"] {
+        let file = match File::open(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            file => file?,
+        };
+        // SAFETY: it is a plain structure, for which zeros are valid.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: the file is open, and the structure lives until the call returns.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if lock.l_type != libc::F_UNLCK as libc::c_short {
+            return Ok(true);
         }
     }
-    for (file, new) in &files {
-        rewrite(file, new, mode_of(file)?)?;
-    }
-    let names: Vec<_> = files.iter().map(|(file, _)| *file).collect();
-    Ok((!names.is_empty()).then(|| {
-        format!(
-            "Put Alohomora's lines back into {}. To take them out: sudo alohomora sudo off",
-            names.join(" and ")
-        )
-    }))
+    Ok(false)
 }
 
 // ---- The texts ----
@@ -737,6 +885,48 @@ mod tests {
         ] {
             assert!(with_block(other).is_err(), "{other}");
         }
+    }
+
+    /// What `check` makes of a file, and what it says.
+    #[test]
+    fn what_somebody_did_by_hand_is_known() {
+        let ours = with_block(DISTRIBUTION).unwrap();
+        let of = |text: &str| {
+            [
+                (PAM[0], Some(text.to_owned())),
+                (PAM[1], Some(ours.clone())),
+            ]
+        };
+        let older = ours.replace("# One prompt, for either", "# For either");
+        assert_ne!(older, ours);
+        let own = format!("{ours}session optional pam_own.so\n");
+        for fine in [&ours, &older, &own] {
+            assert!(is_intact(&of(fine)[0]), "{fine}");
+        }
+        let half = &ours[..ours.len() / 2];
+        let one_out = ours.replace("auth       [success=done", "#auth       [success=done");
+        let elsewhere = format!("{BLOCK}{DISTRIBUTION}");
+        let other = format!("auth required pam_own.so\n{DISTRIBUTION}");
+        for (text, says) in [
+            (
+                DISTRIBUTION,
+                "were removed by hand from /etc/pam.d/sudo. To",
+            ),
+            (half, "were changed by hand in /etc/pam.d/sudo. To"),
+            (&one_out, "were changed by hand in /etc/pam.d/sudo. To"),
+            (&elsewhere, "were changed by hand in /etc/pam.d/sudo. To"),
+            (
+                &other,
+                "somebody changed /etc/pam.d/sudo, and it has the line",
+            ),
+            ("", "somebody changed /etc/pam.d/sudo, and it does not have"),
+        ] {
+            assert!(!is_intact(&of(text)[0]), "{text}");
+            let said = what_was_done(&of(text));
+            assert!(said.contains(says), "{said}");
+        }
+        let gone = [(PAM[0], None), (PAM[1], Some(ours))];
+        assert!(what_was_done(&gone).starts_with("/etc/pam.d/sudo is missing."));
     }
 
     #[test]

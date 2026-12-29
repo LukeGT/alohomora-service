@@ -1,0 +1,11 @@
+# Somebody changes sudo's PAM files: without Alohomora's lines in them, a user whose NOPASSWD it answered would
+# have no way into sudo (src/tool/sudo_switch.rs).
+[Unit]
+Description=Alohomora: watch sudo's PAM files
+
+[Path]
+PathChanged=/etc/pam.d/sudo
+PathChanged=/etc/pam.d/sudo-i
+
+[Install]
+WantedBy=multi-user.target
