@@ -220,15 +220,25 @@ impl Tasks {
                         () = tell.closed() => return Err("Another command took its place.".to_owned()),
                     }
                 };
-                let (master, password) = match ended {
-                    Ended::Approved(Approval::NewPassword(master, password)) => (master, password),
+                let (master, password, unstored) = match ended {
+                    Ended::Approved(Approval::NewPassword(master, password, unstored)) => {
+                        (master, password, unstored)
+                    }
                     // Nothing else can be wrong with it.
                     Ended::Refused => return Err(wording::TOO_WEAK.to_owned()),
                     ended => return Err(wording::ended(&ended).to_owned()),
                 };
                 let name = BACKUP_PASSWORD.to_owned();
-                let replaced =
-                    apart(move || store.replace_emergency(&master, name, &password)).await;
+                let replaced = apart(move || {
+                    let replaced = store.replace_emergency(&master, name, &password);
+                    // The phone hears it from here on. The new one counts even if the old one's file
+                    // is still there.
+                    if matches!(replaced, Ok(_) | Err(StoreError::NotReplaced { .. })) {
+                        unstored.stored();
+                    }
+                    replaced
+                })
+                .await;
                 let note = match replaced {
                 Ok(Replaced::Old) => None,
                 Ok(Replaced::Unreadable(id)) => Some(format!(

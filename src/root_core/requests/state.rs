@@ -4,6 +4,10 @@
 //! **A request** is `Waiting → Approved | Denied | Expired | Cancelled | Refused` (6.8). It is here
 //! for as long as it waits. Every end is final, and takes it out.
 //!
+//! **An approval that has something stored** ends its request only when that is on the disk, or has
+//! failed: `Waiting → Storing → Approved | Cancelled`. Nothing else ends or changes it meanwhile, and
+//! no phone is asked any more. Until then the phones hear nothing.
+//!
 //! "Sent" and "reached your phone" are no states. They are worked out from what is here ([`Status`]).
 //!
 //! **A restart of the core** is no end of a request that can come back ([`super::claim`]). The core that
@@ -149,6 +153,10 @@ pub enum Event<P> {
     },
     /// A device answered, or the requester is gone.
     Ended(RequestNumber, Outcome, Option<DeviceId>),
+    /// It was approved, and what follows from that is being stored.
+    Storing(RequestNumber),
+    /// The end of [`Event::Storing`].
+    Stored(RequestNumber, Outcome, DeviceId),
     /// A denial that also blocks the user.
     DeniedAndBlocked(RequestNumber, DeviceId),
     /// The requester went away while there was no core. These phones may still show its request.
@@ -265,6 +273,8 @@ pub struct RequestsState<P> {
     last_request: u64,
     last_wake: u32,
     requests: BTreeMap<RequestNumber, Request<P>>,
+    /// Those that do not wait any more, and have not ended.
+    storing: BTreeMap<RequestNumber, Request<P>>,
     /// The phones that have been greeted with their requests.
     connections: BTreeMap<ConnectionId, ConnectionState>,
     /// The phones that should notice that requests have ended, and when they are told.
@@ -298,6 +308,7 @@ impl<P> RequestsState<P> {
             last_request: 0,
             last_wake: 0,
             requests: BTreeMap::new(),
+            storing: BTreeMap::new(),
             connections: BTreeMap::new(),
             farewells: BTreeMap::new(),
             users: BTreeMap::new(),
@@ -347,6 +358,11 @@ impl<P> RequestsState<P> {
 
     pub fn prepared(&self, request: RequestNumber) -> Option<&P> {
         Some(&self.requests.get(&request)?.prepared)
+    }
+
+    /// What the caller prepared for a request that is [`Event::Storing`].
+    pub fn storing_mut(&mut self, request: RequestNumber) -> Option<&mut P> {
+        Some(&mut self.storing.get_mut(&request)?.prepared)
     }
 
     /// While a pairing window is open (`is_pairing`), the host has to be reachable as if a request
@@ -404,6 +420,16 @@ impl<P> RequestsState<P> {
                 }
                 self.end(request, outcome, by, now, effects);
             }
+            Event::Storing(number) => {
+                if let Some(request) = self.requests.remove(&number) {
+                    self.storing.insert(number, request);
+                }
+            }
+            Event::Stored(number, outcome, by) => {
+                if let Some(request) = self.storing.remove(&number) {
+                    self.conclude(number, request, outcome, Some(by), now, effects);
+                }
+            }
             Event::DeniedAndBlocked(request, by) => {
                 if let Some(uid) = self.uid_of(request) {
                     self.deny(uid, true, now);
@@ -447,7 +473,8 @@ impl<P> RequestsState<P> {
                     effects.push(Effect::Close(connection));
                 }
                 self.farewells.remove(&device);
-                for request in self.requests.values_mut() {
+                let storing = self.storing.values_mut();
+                for request in self.requests.values_mut().chain(storing) {
                     request.copies.remove(&device);
                 }
                 if self.reach != Reach::Nobody {
@@ -609,9 +636,21 @@ impl<P> RequestsState<P> {
         now: BootTime,
         effects: &mut Vec<Effect<P>>,
     ) {
-        let Some(request) = self.requests.remove(&number) else {
-            return;
-        };
+        if let Some(request) = self.requests.remove(&number) {
+            self.conclude(number, request, outcome, by, now, effects);
+        }
+    }
+
+    /// Tells everybody of the end of a request that has just been taken out.
+    fn conclude(
+        &mut self,
+        number: RequestNumber,
+        request: Request<P>,
+        outcome: Outcome,
+        by: Option<DeviceId>,
+        now: BootTime,
+        effects: &mut Vec<Effect<P>>,
+    ) {
         let connections = self.connections.iter();
         let told: Vec<_> = connections
             .map(|(connection, state)| (*connection, state.device))
@@ -793,6 +832,8 @@ impl<P> RequestsState<P> {
 
     fn change_reach(&mut self, is_pairing: bool, now: BootTime, effects: &mut Vec<Effect<P>>) {
         self.reach = match self.reach {
+            // The phones have not heard yet how that ended. Not even a stop comes before it.
+            reach if !self.storing.is_empty() => reach,
             Reach::WhilePending if self.requests.is_empty() && !is_pairing => {
                 Reach::Until(now + self.settings.times.linger)
             }
@@ -875,7 +916,7 @@ impl<P> RequestsState<P> {
         });
         let farewells = self.farewells.values().copied();
         let reach = match self.reach {
-            Reach::Until(until) => Some(until),
+            Reach::Until(until) => Some(until).filter(|_| self.storing.is_empty()),
             Reach::Nobody | Reach::WhilePending => None,
         };
         let is_owed_a_list = self.connections.values().any(|state| !state.is_listed);

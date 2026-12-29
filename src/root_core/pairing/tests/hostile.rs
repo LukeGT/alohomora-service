@@ -4,8 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    answer, approval_request::Action, host_message::Body, Answer, Deny, PairCommit, PairDevice,
-    PairReveal, PairTrial, SetBackupPassword,
+    answer, approval_request::Action, host_message::Body, Answer, Deny, Outcome, PairCommit,
+    PairDevice, PairReveal, PairTrial, SetBackupPassword,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -31,11 +31,11 @@ use crate::{
             Question, Settlement,
         },
         store::{Device, OnTrial, Store},
-        tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step},
+        tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step, Tasks},
         tests::{
             crash::CRASHES,
             never_stored::{contains, forms},
-            sim_disk::SimDisk,
+            sim_disk::{Crash, Fault, SimDisk},
             support::*,
         },
         StoreError,
@@ -1104,5 +1104,145 @@ fn a_password_with_something_invisible_is_refused_and_not_changed() {
     for hidden in ['\u{200b}', '\u{ad}', '\u{feff}', '\u{202e}', '\u{7}'] {
         let text = NEW_PASSWORD.replacen('v', &format!("v{hidden}"), 1);
         assert!(Passphrase::chosen(typed(&text)).is_none(), "{hidden:?}");
+    }
+}
+
+const FAULTS: [Fault; 4] = [
+    Fault::Full,
+    Fault::ReadOnly,
+    Fault::BrokenSync,
+    Fault::OneSync,
+];
+
+/// The disk fails at each step. What the phone hears is so even after a power cut.
+#[tokio::test]
+async fn a_phone_hears_that_the_password_is_changed_only_if_it_is() {
+    for fault in FAULTS {
+        for steps in 0.. {
+            let mut host = Host::new(&Maker::new()).await;
+            let tasks = Tasks::default();
+            let Pairing {
+                store, requests, ..
+            } = &*host.pairing;
+            let requester = sudo().requester;
+            let started = tasks.new_password(store.clone(), requests, requester);
+            started.await.unwrap();
+            host.network.connect(APPROVER, &PHONE).await;
+            let pending = host.network.pending().await;
+            let shows = check(&PHONE, &host.network.host, pending).unwrap();
+            host.disk.fail_after(steps, fault);
+            let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
+            host.network.say(APPROVER, answer).await;
+            let outcome = loop {
+                if let Body::Settled(settled) = host.network.message().await {
+                    break settled.outcome();
+                }
+            };
+
+            let opens = |store: &Store<SimDisk>, text| {
+                let opened = store.open_with_password(&passphrase(text));
+                opened.is_ok()
+            };
+            let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
+            let step = loop {
+                match tasks.progress().await.unwrap().1.step {
+                    Step::Password { .. } => tokio::time::sleep(Duration::from_millis(5)).await,
+                    step => break step,
+                }
+            };
+            let what = format!("{fault:?}, step {steps}, {step:?}");
+            match outcome {
+                Outcome::Approved => {
+                    assert!(matches!(step, Step::PasswordSet { .. }), "{what}");
+                    assert!(opens(&later, NEW_PASSWORD), "{what}");
+                    assert!(!opens(&later, PASSPHRASE), "{what}");
+                }
+                Outcome::Cancelled => {
+                    assert!(matches!(step, Step::Failed(_)), "{what}");
+                    assert!(opens(&later, PASSPHRASE), "{what}");
+                    // Unless not even the name can be taken away again.
+                    if fault != Fault::BrokenSync {
+                        assert!(opens(&host.pairing.store, PASSPHRASE), "{what}");
+                        assert!(!opens(&host.pairing.store, NEW_PASSWORD), "{what}");
+                    }
+                }
+                other => panic!("{other:?}: {what}"),
+            }
+            if steps == 0 {
+                assert_eq!(outcome, Outcome::Cancelled, "{what}");
+            }
+            if !host.disk.has_crashed() {
+                assert_eq!(outcome, Outcome::Approved, "{what}");
+                break;
+            }
+        }
+    }
+}
+
+/// The same for the first phone and for another one.
+#[tokio::test]
+async fn a_phone_hears_that_it_is_paired_only_if_it_is() {
+    for (is_first, fault) in [true, false]
+        .iter()
+        .flat_map(|own| FAULTS.map(|f| (*own, f)))
+    {
+        for steps in 0.. {
+            let (maker, other) = (Maker::new(), new_phone());
+            let mut host = if is_first {
+                let disk = SimDisk::default();
+                Host::with(create(&disk).unwrap(), disk, &maker).await
+            } else {
+                Host::new(&maker).await
+            };
+            let approver = if is_first {
+                Approver::First
+            } else {
+                Approver::BackupPassword
+            };
+            let mut running = host.pair_by(approver, None).await;
+            let new = NewPhone::new(&other, &maker, &running.link);
+            let (sent, reveal) = host.claim(&new, NEW).await;
+            running.found().await;
+            running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+            let trial = host.trial().await;
+            host.disk.fail_after(steps, fault);
+            let shows = new.trial(&host.network.host, &trial);
+            let answer = if is_first {
+                shows.approve_with(&other, NEW_PASSWORD)
+            } else {
+                shows.approve(&other)
+            };
+            host.network.say(NEW, answer).await;
+            let end = running.end().await;
+
+            let what = format!("first: {is_first}, {fault:?}, step {steps}");
+            let has_failed = host.disk.has_crashed();
+            if end.is_ok() {
+                assert!(matches!(
+                    host.network.message().await,
+                    Body::PairComplete(_)
+                ));
+                let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
+                assert!(other.unlock(&later).is_ok(), "{what}");
+            } else if fault != Fault::BrokenSync {
+                // It comes back, to find out. `AllPendingSent` would say that it is paired.
+                let again = ConnectionId(30);
+                host.network.connect(again, &other).await;
+                loop {
+                    match host.network.next().await {
+                        ToNetwork::Command(Command::ClosePhone { connection }) => {
+                            assert_eq!(connection, again);
+                            break;
+                        }
+                        ToNetwork::Command(Command::Send { .. }) => panic!("it heard: {what}"),
+                        _ => {}
+                    }
+                }
+            }
+            if !has_failed {
+                end.unwrap();
+                break;
+            }
+        }
     }
 }

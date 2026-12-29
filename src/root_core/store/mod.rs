@@ -438,9 +438,11 @@ impl<D: Disk> Store<D> {
             (None, _) => (None, Replaced::OneOf(damaged)),
         };
         self.store_device(master, id, &device, replaces.as_ref())?;
-        // Any other is refused already, and the next start tries again.
-        let _state = self.write()?;
-        self.finish_replacements();
+        // Any other is refused already, and the next start tries again. It is no error, because the new
+        // one is stored.
+        if let Ok(_state) = self.write() {
+            self.finish_replacements();
+        }
         Ok(replaced)
     }
 

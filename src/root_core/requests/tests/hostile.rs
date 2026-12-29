@@ -3,7 +3,7 @@
 use std::{process::Child, sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, Shown,
+    host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, SetBackupPassword, Shown,
 };
 use rustix::process::geteuid;
 use tokio::{
@@ -381,6 +381,7 @@ async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_coun
         link: None,
         window: None,
         leaving: JoinSet::new(),
+        storing: JoinSet::new(),
     };
     let mut child = sleeping_process();
     let question = Question {
@@ -538,5 +539,68 @@ async fn no_secret_of_a_request_reaches_the_network_process() {
     assert_eq!(secrets.len(), 4);
     for form in secrets.iter().flat_map(|secret| forms(secret)) {
         assert!(!contains(&hostile.received, &form));
+    }
+}
+
+/// Storing takes a while, or fails. Everything else goes on meanwhile.
+#[tokio::test]
+async fn a_new_password_is_approved_only_once_it_is_stored() {
+    for is_stored in [true, false] {
+        let mut hostile = Hostile::new().await;
+        hostile.connect(PHONES_CONNECTION, &PHONE).await;
+        let question = Question {
+            action: Action::SetBackupPassword(SetBackupPassword {}),
+            ..sudo()
+        };
+        let (mut ticket, shows) = hostile.asked(question).await;
+        let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
+        hostile.say(PHONES_CONNECTION, answer.clone()).await;
+        let (ended, by) = ticket.ended_by().await;
+        let Ended::Approved(Approval::NewPassword(_, _, unstored)) = ended else {
+            panic!("not approved");
+        };
+        assert_eq!(by, Some(PHONE.id()));
+        // It counts once, and it is too late to take it back.
+        drop(ticket);
+        hostile.requests.unblock(1000).await;
+        hostile.say(PHONES_CONNECTION, answer).await;
+        hostile.say(PHONES_CONNECTION, shows.deny(true)).await;
+
+        let _other = hostile.requests.ask(sudo()).await.unwrap();
+        let Body::Pending(pending) = after_the_list(&mut hostile).await else {
+            panic!("the phone heard of the password first");
+        };
+        let other = check(&PHONE, &hostile.host, pending).unwrap();
+        hostile.say(PHONES_CONNECTION, other.approve(&PHONE)).await;
+        let expected = if is_stored {
+            unstored.stored();
+            Outcome::Approved
+        } else {
+            drop(unstored);
+            Outcome::Cancelled
+        };
+        // Which of the two ends first is chance.
+        for _ in 0..2 {
+            let Body::Settled(settled) = hostile.message().await else {
+                panic!("something else");
+            };
+            let is_password = settled.request_hash == shows.hash.as_bytes();
+            let wanted = if is_password {
+                expected
+            } else {
+                Outcome::Approved
+            };
+            assert_eq!(settled.outcome(), wanted);
+            assert_eq!(settled.answered_by, "Phone");
+        }
+    }
+}
+
+async fn after_the_list(hostile: &mut Hostile) -> Body {
+    loop {
+        let message = hostile.message().await;
+        if !matches!(message, Body::AllPendingSent(_)) {
+            return message;
+        }
     }
 }

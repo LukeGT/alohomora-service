@@ -771,6 +771,8 @@ impl<D: Disk> Folder<'_, D> {
         self.write_device_file(keys, new, device, &replacement_name(new, old))
     }
 
+    /// Without an error, it is certain to be there after a power cut. After one, a device that is new
+    /// does not count, unless the disk takes no change any more, not even that.
     fn write_device_file(
         &self,
         keys: &HostKeys,
@@ -779,7 +781,16 @@ impl<D: Disk> Folder<'_, D> {
         name: &str,
     ) -> Result<()> {
         let record = keys.seal_device(id, device)?;
-        disk::write_atomically(self.disk, &self.directory(Kind::Devices), name, &record)
+        let directory = self.directory(Kind::Devices);
+        let exists = self.disk.exists(&directory, name);
+        let is_new = !exists.map_err(about(&directory, name))?;
+        let written = disk::write_atomically(self.disk, &directory, name, &record);
+        if written.is_err() && is_new {
+            // Its name may be there, and only not confirmed. The first error is the one to report.
+            let _ = disk::remove_if_there(self.disk, &directory, name)
+                .and_then(|_| self.sync_devices());
+        }
+        written
     }
 
     /// Deletes the old device's file, and then gives the new one its plain name. The other way round,
