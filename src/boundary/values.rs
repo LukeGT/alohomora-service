@@ -10,7 +10,7 @@ pub const HOST_PUBLIC_KEY_BYTES: usize = 91;
 /// process refuses the next phone, and the core ends the connection to a network process that does
 /// not.
 pub const MAX_PHONES: usize = 32;
-pub(super) const MAX_FIREBASE_ID_BYTES: usize = 256;
+pub(super) const FIREBASE_ID_BYTES: usize = 22;
 pub(super) const MAX_HOST_NAME_BYTES: usize = 253;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -104,9 +104,15 @@ impl FirebaseId {
 impl TryFrom<String> for FirebaseId {
     type Error = NotAllowed;
 
+    /// Exactly the form that Firebase gives them: 17 bytes that start with the bits 0111, in
+    /// base64url. The relay ends the host's connection over any other, so one phone could keep all
+    /// the others from being woken.
     fn try_from(id: String) -> Result<Self, NotAllowed> {
-        let allowed = (1..=MAX_FIREBASE_ID_BYTES).contains(&id.len())
-            && id.bytes().all(|byte| byte.is_ascii_graphic());
+        let allowed = id.len() == FIREBASE_ID_BYTES
+            && id.starts_with(['c', 'd', 'e', 'f'])
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
         allowed.then_some(Self(id)).ok_or(NotAllowed("Firebase ID"))
     }
 }
@@ -257,6 +263,10 @@ pub enum WakeOutcome {
     /// Firebase does not know the phone by this ID any more.
     Unregistered,
     RateLimited,
-    /// The relay could not be reached, or could not send it.
+    /// The wakes that the relay allows for this day are used up. The core asks for no more until 00:05 UTC.
+    DayUsedUp,
+    /// The relay could not send it, or it is not known what became of it.
     Failed,
+    /// The relay never got it.
+    NotSent,
 }

@@ -251,6 +251,7 @@ fn a_store_on_a_real_disk() {
         format!("{STORE}/collections"),
         format!("{STORE}/devices"),
         format!("{STORE}/items"),
+        format!("{STORE}/push_addresses"),
         HOST_KEY.to_owned(),
         MASTER_CHECK.to_owned(),
         MASTER_CHECK_COPY.to_owned(),

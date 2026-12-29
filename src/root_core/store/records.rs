@@ -100,7 +100,6 @@ pub enum Attestation {
 pub struct Phone {
     pub name: String,
     pub model: String,
-    pub firebase_id: String,
     pub transport_key: TransportKey,
     pub fingerprint_key: FingerprintKey,
     pub relay_token: [u8; 16],
@@ -127,7 +126,6 @@ enum StoredDevice {
     Phone {
         name: String,
         model: String,
-        firebase_id: String,
         #[serde(with = "base64_bytes")]
         transport_key: Vec<u8>,
         #[serde(with = "base64_bytes")]
@@ -145,6 +143,13 @@ enum StoredDevice {
         #[serde(with = "base64_bytes")]
         record: Vec<u8>,
     },
+}
+
+/// By which ID Firebase finds a phone. The phone says it on every connection (9.3).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushAddress {
+    pub firebase_id: String,
 }
 
 /// An item's file. The metadata is under the local key and the secret under the master key, and
@@ -209,7 +214,6 @@ impl Device {
             } => StoredDevice::Phone {
                 name: phone.name.clone(),
                 model: phone.model.clone(),
-                firebase_id: phone.firebase_id.clone(),
                 transport_key: phone.transport_key.spki().to_vec(),
                 fingerprint_key: phone.fingerprint_key.spki().to_vec(),
                 relay_token: phone.relay_token,
@@ -234,7 +238,6 @@ impl Device {
             StoredDevice::Phone {
                 name,
                 model,
-                firebase_id,
                 transport_key,
                 fingerprint_key,
                 relay_token,
@@ -252,7 +255,6 @@ impl Device {
                     phone: Phone {
                         name,
                         model,
-                        firebase_id,
                         transport_key: TransportKey::from_spki(&transport_key)?,
                         fingerprint_key,
                         relay_token,

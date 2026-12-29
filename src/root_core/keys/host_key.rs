@@ -98,7 +98,12 @@ impl HostKey {
     }
 
     #[cfg(test)]
-    pub(in super::super) fn secret_bytes(&self) -> Vec<u8> {
+    pub(in super::super) fn from_test_pkcs8(pkcs8: &[u8]) -> Self {
+        Self::new(SecretKey::from_pkcs8_der(pkcs8).unwrap()).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn secret_bytes(&self) -> Vec<u8> {
         self.key.to_bytes().to_vec()
     }
 

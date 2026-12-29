@@ -6,14 +6,23 @@ use rsa::{
 };
 use sha1::Sha1;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use super::{
-    super::{crypto, ids::DeviceId, locked::Locked, Result, StoreError},
+    super::{
+        crypto,
+        ids::{DeviceId, RequestHash},
+        locked::Locked,
+        Result, StoreError,
+    },
     InnerBlob,
 };
 
-/// The first byte of what the phone opens: the master key's layer, not a challenge (4.2).
-const RELEASE: u8 = 0x01;
+/// The first byte of what the phone opens and returns: the master key's layer, or a challenge (4.2).
+pub const RELEASE: u8 = 0x01;
+pub const DECISION: u8 = 0x02;
+
+const NONCE_LEN: usize = 32;
 
 /// U, the phone's RSA key that needs a fingerprint for every use. The host only encrypts to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +68,38 @@ impl FingerprintKey {
                 plaintext,
             )
             .map_err(|_| StoreError::Encrypt)
+    }
+}
+
+/// The secret half of a challenge. Whoever returns it has opened the challenge with a fingerprint, so
+/// it must not be stored or logged (4.2).
+pub struct Nonce(Locked<NONCE_LEN>);
+
+impl Nonce {
+    /// In constant time.
+    pub fn is(&self, returned: &[u8]) -> bool {
+        self.0.expose(|nonce| nonce.ct_eq(returned).into())
+    }
+}
+
+/// `challenge = RSA-OAEP(U, 0x02 || nonce || request_hash)`, for one request and one phone (4.2).
+pub struct Challenge {
+    pub sealed: Vec<u8>,
+    pub nonce: Nonce,
+}
+
+impl Challenge {
+    pub fn new(key: &FingerprintKey, request: &RequestHash) -> Result<Self> {
+        let nonce = Nonce(Locked::random()?);
+        let plaintext = Locked::<{ 1 + NONCE_LEN + 32 }>::filled(|plaintext| {
+            plaintext[0] = DECISION;
+            let (into_nonce, into_hash) = plaintext[1..].split_at_mut(NONCE_LEN);
+            nonce.0.expose(|nonce| into_nonce.copy_from_slice(nonce));
+            into_hash.copy_from_slice(request.as_bytes());
+            Ok(())
+        })?;
+        let sealed = plaintext.expose(|plaintext| key.encrypt(plaintext))?;
+        Ok(Self { sealed, nonce })
     }
 }
 

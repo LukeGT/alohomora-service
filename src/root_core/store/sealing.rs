@@ -41,6 +41,10 @@ fn device_aad(id: &DeviceId) -> [&[u8]; 2] {
     [label::DEVICE_RECORD.as_bytes(), id.as_bytes()]
 }
 
+fn push_address_aad(id: &DeviceId) -> [&[u8]; 2] {
+    [label::PUSH_ADDRESS.as_bytes(), id.as_bytes()]
+}
+
 fn with_secret_aad<R>(id: &ItemId, record: &ItemRecord, use_aad: impl FnOnce(&[&[u8]]) -> R) -> R {
     use_aad(&[
         label::SECRET.as_bytes(),
@@ -129,6 +133,19 @@ impl HostKeys {
 
     fn check_aad(&self) -> [&[u8]; 2] {
         [label::MASTER_CHECK_RECORD.as_bytes(), self.pin().as_bytes()]
+    }
+
+    pub fn seal_push_address(&self, id: &DeviceId, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.local_key
+            .derive(label::METADATA_KEY)?
+            .seal(bytes, &push_address_aad(id))
+    }
+
+    pub fn open_push_address(&self, id: &DeviceId, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.local_key
+            .derive(label::METADATA_KEY)?
+            .open(sealed, &push_address_aad(id))
+            .ok_or(StoreError::Damaged("a push address"))
     }
 
     pub fn seal_device(&self, id: &DeviceId, device: &Device) -> Result<Vec<u8>> {

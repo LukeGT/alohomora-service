@@ -7,7 +7,7 @@
 //! | `SignTls` | The signature of one TLS 1.3 server handshake: it can pose as the host in TLS |
 //! | `SignRelayProof` | The proof to the one configured relay |
 //! | `PhoneConnected`, `PhoneMessage`, `PhoneGone` | An event for [`Phones`], which has to check all of it (6.5) |
-//! | `WakeResult` | An event for [`Phones`]. It is only ever shown to the requester |
+//! | `WakeResult` | An event for [`Phones`]. It decides what the requester is told, and whether another push message follows. Whatever it says, there is at most one each second for a request |
 //! | No `WakeResult` in time | The end of the connection, and [`Event::WakeUnanswered`] |
 //! | Anything else, or a frame that is not exact | The end of the connection |
 //! | More than it may | It waits ([`allowance`]) |
@@ -175,7 +175,8 @@ impl Link {
         self.queue(ToNetwork::Command(command)).await
     }
 
-    /// The phones that are connected now. This is the only list: do not keep another.
+    /// The phones that are connected now. [`super::requests`] follows the events instead, because it has
+    /// to know which phones it has greeted, and counts the refused answers of each connection.
     pub fn phones(&self) -> Vec<PhoneConnection> {
         self.state().phones()
     }

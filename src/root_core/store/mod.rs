@@ -48,8 +48,11 @@ use super::{
     keys::{Argon2Cost, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey, Passphrase},
     Result, StoreError,
 };
-use folder::{Folder, Items};
+use folder::{Folder, Items, PushAddressId, RecordId};
+use records::PushAddress;
 use sealing::{HostKeys, ItemRecord};
+
+use crate::boundary::FirebaseId;
 
 pub use folder::{CheckConflict, CheckCopy, Kind, Problem};
 pub use records::{Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone};
@@ -386,6 +389,45 @@ impl<D: Disk> Store<D> {
         })
     }
 
+    /// Notes by which ID Firebase finds a phone now (9.3). Nothing is written if it is the same.
+    /// This never touches the device's own record, and does nothing for a device that is not there.
+    pub fn set_push_address(&self, id: &DeviceId, firebase_id: &FirebaseId) -> Result<()> {
+        let _state = self.write()?;
+        let folder = self.folder();
+        let Device::Phone { .. } = folder.device(&self.keys, id)? else {
+            return Err(StoreError::NotFound("phone"));
+        };
+        if self
+            .read_address(id)
+            .is_ok_and(|address| address == *firebase_id)
+        {
+            return Ok(());
+        }
+        let address = records::encode(&PushAddress {
+            firebase_id: firebase_id.as_str().to_owned(),
+        });
+        folder.write(
+            &PushAddressId(*id),
+            &self.keys.seal_push_address(id, &address)?,
+        )
+    }
+
+    /// `NotFound` if the phone has not connected yet.
+    pub fn push_address(&self, id: &DeviceId) -> Result<FirebaseId> {
+        let _state = self.read()?;
+        self.read_address(id)
+    }
+
+    fn read_address(&self, id: &DeviceId) -> Result<FirebaseId> {
+        let file = PushAddressId(*id);
+        let bytes = self
+            .keys
+            .open_push_address(id, &self.folder().read(&file)?)?;
+        let address: PushAddress = records::decode(&bytes, PushAddressId::DAMAGED)?;
+        FirebaseId::try_from(address.firebase_id)
+            .map_err(|_| StoreError::Damaged(PushAddressId::DAMAGED))
+    }
+
     /// Removes a device at once, without the master key, also if its record is damaged. The master
     /// key stays the same (7.6).
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
@@ -400,7 +442,7 @@ impl<D: Disk> Store<D> {
         }
         // Without this one, the device that it replaced could approve again.
         folder.settle_new(id)?;
-        folder.remove([*id])?;
+        folder.remove_device(id)?;
         exists.then_some(()).ok_or(StoreError::NotFound("device"))
     }
 

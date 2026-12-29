@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use argh::FromArgs;
 use pass_secret_service::{
-    network::{self, NoTransport},
+    network::{self, RelayTransport},
     service_manager,
 };
 
@@ -24,11 +24,10 @@ struct Args {
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Args = argh::from_env();
-    log::warn!("This build has no transport: it reaches no phone");
     let Err(error) = network::run(
         &args.core_socket,
         args.core_user,
-        NoTransport,
+        RelayTransport::https(),
         service_manager::ready_and_alive(),
     )
     .await;

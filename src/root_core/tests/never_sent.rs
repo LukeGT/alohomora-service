@@ -59,7 +59,7 @@ impl Phones for Requests {
                 let admission = Admission::new(vec![admitted], Some(RelayToken::new([8; 16])));
                 link.listen(admission.unwrap()).await.unwrap();
                 let push_id = PushId::new(phone.push_id);
-                let firebase_id = phone.firebase_id.clone().try_into().unwrap();
+                let firebase_id = PHONE.firebase_id.clone();
                 link.wake(WakeId(1), push_id, firebase_id, 3600, Urgency::High)
                     .await
                     .unwrap();
@@ -173,20 +173,27 @@ async fn no_key_material_is_ever_sent() {
 #[test]
 fn the_network_process_uses_nothing_of_the_core() {
     let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = ["network", "boundary"].iter().flat_map(|module| {
-        std::fs::read_dir(sources.join(module))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-    });
+    let mut directories = ["network", "boundary"]
+        .map(|name| sources.join(name))
+        .to_vec();
+    let mut files = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            // The tests run against a real core.
+            if path.is_dir() && !path.ends_with("tests") {
+                directories.push(path);
+            } else if path.is_file() && !path.ends_with("network/tests.rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() > 10);
     let shared = [
         sources.join("bin/alohomora_network.rs"),
         sources.join("service_manager.rs"),
     ];
-    for file in files.chain(shared) {
-        // Its tests run against a real core.
-        if file.ends_with("network/tests.rs") {
-            continue;
-        }
+    for file in files.into_iter().chain(shared) {
         for line in std::fs::read_to_string(&file).unwrap().lines() {
             let code = !line.trim_start().starts_with("//");
             assert!(!(code && line.contains("root_core")), "{file:?}: {line}");

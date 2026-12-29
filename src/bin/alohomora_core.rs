@@ -1,14 +1,23 @@
 //! The root core of Protocol v2. It holds every key and never touches the network; see
 //! `pass_secret_service::root_core` and `systemd/protocol-v2/`.
 //!
-//! So far it only opens the store and serves the network process. It creates no request, so it asks
-//! for no connection to a phone and answers none.
+//! So far nothing can ask it for an approval: the Secret Service and sudo are not connected yet. So it
+//! asks no phone, and lets none connect.
+//!
+//! | Variable | What it sets |
+//! | --- | --- |
+//! | `ALOHOMORA_RELAY` | The relay's host name |
+//! | `ALOHOMORA_REQUESTS_PER_MINUTE` | New requests of one user in a minute (5) |
+//! | `ALOHOMORA_REQUEST_LIFETIME_SECONDS` | How long a request waits (3600, which is also the most) |
 
 use std::{
     env,
     error::Error,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
+    time::Duration,
 };
 
 use pass_secret_service::{
@@ -16,14 +25,20 @@ use pass_secret_service::{
     root_core::{
         disk::PrivateDirectory,
         keys::LocalKey,
-        network_link::{self, Event, Link, NetworkUser, Phones},
+        network_link::{self, NetworkUser},
         process::protect_memory,
+        requests::{Requests, Settings},
         store::Store,
     },
     service_manager,
 };
-use tokio::net::UnixListener;
+use tokio::{
+    net::UnixListener,
+    signal::unix::{signal, Signal, SignalKind},
+};
 use zeroize::Zeroizing;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     // Before anything else, also before there are threads: no key may exist without it.
@@ -46,7 +61,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     listener.set_nonblocking(true)?;
     let relay = RelayName::try_from(env::var("ALOHOMORA_RELAY")?)?;
     let state = directory("STATE_DIRECTORY")?.join("current");
-    let store = Store::open(PrivateDirectory::open(&state)?, local_key()?)?;
+    let store = Arc::new(Store::open(PrivateDirectory::open(&state)?, local_key()?)?);
+    let settings = settings()?;
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -55,11 +71,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         .block_on(async {
             let listener = UnixListener::from_std(listener)?;
             let user = NetworkUser::owning(&listener)?;
+            // Before anything else runs, so that it never ends without the goodbye.
+            let told = signal(SignalKind::terminate())?;
+            let (requests, worker) = Requests::new(store.clone(), settings);
             tokio::select! {
-                never = network_link::serve(&listener, user, &store, &relay, &NoPhones) => match never {},
+                never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
+                end = worker => Ok(end?),
+                () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},
             }
         })
+}
+
+/// When systemd stops the service, every request ends, and the phones are told so (6.8).
+async fn stop_when_told(mut told: Signal, requests: &Requests) {
+    told.recv().await;
+    requests.stop().await;
+    // The work ends by itself before that, unless a phone does not take the message.
+    tokio::time::sleep(STOP_TIMEOUT).await;
 }
 
 /// One that systemd made for this service.
@@ -77,14 +106,32 @@ fn local_key() -> Result<LocalKey, Box<dyn Error>> {
     )?))?)
 }
 
-/// Stands in until the core makes requests. It lets nobody in.
-struct NoPhones;
+/// A whole number from the environment, if it is set.
+fn number(variable: &str, allowed: RangeInclusive<u32>) -> Result<Option<u32>, Box<dyn Error>> {
+    let Some(text) = env::var_os(variable) else {
+        return Ok(None);
+    };
+    let number = text.to_str().and_then(|text| text.parse().ok());
+    let number = number.filter(|number| allowed.contains(number));
+    let wrong = || {
+        format!(
+            "{variable} must be from {} to {}",
+            allowed.start(),
+            allowed.end()
+        )
+    };
+    Ok(Some(number.ok_or_else(wrong)?))
+}
 
-impl Phones for NoPhones {
-    async fn handle(&self, link: &Link, event: Event) {
-        if let Event::PhoneConnected(phone) = event {
-            log::warn!("A phone connected, though none may");
-            let _ = link.close_phone(phone.id).await;
-        }
-    }
+fn settings() -> Result<Settings, Box<dyn Error>> {
+    let default = Settings::default();
+    let per_minute = number("ALOHOMORA_REQUESTS_PER_MINUTE", 1..=1000)?;
+    let lifetime = number("ALOHOMORA_REQUEST_LIFETIME_SECONDS", 1..=3600)?;
+    Ok(Settings {
+        requests_per_minute: per_minute.map_or(default.requests_per_minute, |most| most as usize),
+        lifetime: lifetime.map_or(default.lifetime, |seconds| {
+            Duration::from_secs(seconds.into())
+        }),
+        ..default
+    })
 }

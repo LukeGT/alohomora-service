@@ -6,11 +6,11 @@ use rustix::process::geteuid;
 use tokio::{io::AsyncWriteExt, net::UnixListener, task::JoinHandle};
 
 use super::{
-    fake::{FakeTransport, Playing},
+    fake::{FakeTransport, NoTransport, Playing},
     *,
 };
 use crate::{
-    boundary::{PhonePin, PushId, TranscriptHash, Urgency, WakeId, MAX_PHONES},
+    boundary::{PhonePin, PushId, TranscriptHash, Urgency, WakeId, WakeOutcome, MAX_PHONES},
     root_core::{
         keys::HostKey,
         network_link::{serve, Event, Link, NetworkUser, Phones},
@@ -208,7 +208,7 @@ async fn without_a_transport_every_wake_fails() {
     impl Phones for Waker {
         async fn handle(&self, link: &Link, event: Event) {
             if event == Event::LinkUp {
-                let firebase_id = "id".to_owned().try_into().unwrap();
+                let firebase_id = "cExampleInstallation01".to_owned().try_into().unwrap();
                 link.wake(
                     WakeId(9),
                     PushId::new([0; 16]),

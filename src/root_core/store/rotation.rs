@@ -240,6 +240,7 @@ impl<D: Disk> Store<D> {
 
         for (id, device) in devices {
             new.create(id, &self.keys.seal_device(id, device)?)?;
+            old.copy_address(new, id)?;
         }
         new.create_check(&self.keys, &new_master.make_check(self.keys.pin())?)?;
         new.sync()

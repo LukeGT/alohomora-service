@@ -61,7 +61,7 @@ CI tests on Ubuntu 24.04, on x86-64 and arm64.
 ## Build and test
 
 ```sh
-git clone https://github.com/LukeGT/alohomora-service.git
+git clone --recurse-submodules https://github.com/LukeGT/alohomora-service.git
 cd alohomora-service
 cargo build --release
 ```
@@ -78,6 +78,7 @@ shellcheck pam/*.sh pam/sudo-alohomora-auth
 ```
 
 The Secret Service tests need `dbus-daemon`, `gpg`, `gpgconf` and `secret-tool` on the `PATH`, and are skipped without them.
+The tests of Protocol v2 against the real relay are ignored by default: see `src/network/relay/tests/mod.rs`.
 
 ## Install
 

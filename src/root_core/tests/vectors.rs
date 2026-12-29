@@ -6,7 +6,7 @@ use crate::root_core::{
     ids::{CollectionId, DeviceId, HostPin, ItemId},
     keys::{Argon2Cost, EmergencyRecord, FingerprintKey, HostKey, InnerBlob, MasterKey},
     store::{
-        records::{self, CollectionInfo, Device, ItemMetadata, StoredItem},
+        records::{self, CollectionInfo, Device, ItemMetadata, PushAddress, StoredItem},
         sealing::{self, HostKeys, ItemRecord},
     },
     StoreError,
@@ -425,6 +425,21 @@ fn every_emergency_record_has_its_own_salt() {
     let (one, other) = (salt(), salt());
     assert_ne!(one, other);
     assert_ne!(one, [0; 16]);
+}
+
+#[test]
+fn a_push_address() {
+    let keys = host_keys();
+    let id = DeviceId::from_bytes(array(&VECTORS.phones["rsa2048"].device_id));
+    let sealed = record("push-address");
+    let opened = keys.open_push_address(&id, &sealed).unwrap();
+    assert_eq!(*opened, plaintext("push-address"));
+    let address: PushAddress = records::decode(&opened, "a push address").unwrap();
+    assert_eq!(address.firebase_id, "cExampleInstallation01");
+    assert_eq!(*records::encode(&address), plaintext("push-address"));
+    for_each_change(&sealed, |changed| {
+        assert!(keys.open_push_address(&id, changed).is_err());
+    });
 }
 
 /// Correctly encrypted, so that only the check in question can refuse it.

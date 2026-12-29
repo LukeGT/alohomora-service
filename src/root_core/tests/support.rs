@@ -3,6 +3,7 @@ use std::{
     sync::LazyLock,
 };
 
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey};
 use serde::Deserialize;
 use sha1::Sha1;
@@ -10,6 +11,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::sim_disk::SimDisk;
+use crate::boundary::FirebaseId;
 use crate::root_core::{
     ids::{CollectionId, DeviceId, ItemId},
     keys::{
@@ -116,7 +118,10 @@ impl LocalKeySealer for TestSealer {
 /// The phone's side: it alone has the private key.
 pub struct TestPhone {
     key: RsaPrivateKey,
+    /// Of the key for TLS.
+    pub transport_pkcs8: Vec<u8>,
     pub phone: Phone,
+    pub firebase_id: FirebaseId,
 }
 
 impl TestPhone {
@@ -124,10 +129,11 @@ impl TestPhone {
         let vector = &VECTORS.phones[vector];
         Self {
             key: RsaPrivateKey::from_pkcs8_der(&unhex(&vector.private_pkcs8)).unwrap(),
+            transport_pkcs8: shared_transport_key(),
+            firebase_id: "cExampleInstallation01".to_owned().try_into().unwrap(),
             phone: Phone {
                 name: "Phone".into(),
                 model: "Model".into(),
-                firebase_id: "firebase".into(),
                 transport_key: TransportKey::from_spki(&unhex(&VECTORS.transport_spki)).unwrap(),
                 fingerprint_key: FingerprintKey::from_spki(&unhex(&vector.public_spki)).unwrap(),
                 relay_token: [1; 16],
@@ -147,11 +153,32 @@ impl TestPhone {
         NewDevice::Phone(self.phone.clone())
     }
 
+    /// `PHONE` and `OTHER_PHONE` have the same one, as the vectors have only one.
+    pub fn with_another_transport_key(&self) -> Self {
+        let key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let spki = key.public_key().to_public_key_der().unwrap();
+        let transport_key = TransportKey::from_spki(spki.as_bytes()).unwrap();
+        Self {
+            key: self.key.clone(),
+            transport_pkcs8: key.to_pkcs8_der().unwrap().as_bytes().to_vec(),
+            phone: Phone {
+                transport_key,
+                relay_token: rand::random(),
+                push_id: rand::random(),
+                ..self.phone.clone()
+            },
+            firebase_id: self.firebase_id.clone(),
+        }
+    }
+
+    pub fn open_any(&self, sealed: &[u8]) -> Vec<u8> {
+        self.key
+            .decrypt(Oaep::new_with_mgf_hash::<Sha256, Sha1>(), sealed)
+            .unwrap()
+    }
+
     pub fn open(&self, sealed_master: &[u8]) -> Zeroizing<Vec<u8>> {
-        let opened = self
-            .key
-            .decrypt(Oaep::new_with_mgf_hash::<Sha256, Sha1>(), sealed_master)
-            .unwrap();
+        let opened = self.open_any(sealed_master);
         assert_eq!((opened.len(), opened[0]), (61, 0x01));
         Zeroizing::new(opened[1..].to_vec())
     }
@@ -168,6 +195,22 @@ impl TestPhone {
         let blob = InnerBlob::from_answer(self.raw_blob(store))?;
         store.open_inner_blob(&self.id(), &blob)
     }
+}
+
+/// The private half of `transport_spki`. Only the vectors of the protocol have it.
+fn shared_transport_key() -> Vec<u8> {
+    #[derive(Deserialize)]
+    struct Keys {
+        transport: Transport,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Transport {
+        private_pkcs8: String,
+    }
+    let keys = include_str!("../../../protocol/vectors/keys.json");
+    let keys: Keys = serde_json::from_str(keys).unwrap();
+    unhex(&keys.transport.private_pkcs8)
 }
 
 pub static PHONE: LazyLock<TestPhone> = LazyLock::new(|| TestPhone::new("rsa2048"));
@@ -228,6 +271,10 @@ pub fn collection_path(id: &CollectionId) -> String {
     format!("{STORE}/collections/{id}")
 }
 
+pub fn push_address_path(id: &DeviceId) -> String {
+    format!("{STORE}/push_addresses/{id}")
+}
+
 pub fn device_path(id: &DeviceId) -> String {
     format!("{STORE}/devices/{id}")
 }
@@ -265,6 +312,8 @@ impl Sample {
             .open_emergency(&emergency, &passphrase(PASSPHRASE))
             .unwrap();
         store.add_device(&master, PHONE.new_device(), None).unwrap();
+        let address = &PHONE.firebase_id;
+        store.set_push_address(&PHONE.id(), address).unwrap();
         let collections =
             [("Default", &["default"][..]), ("Other", &[])].map(|(label, aliases)| {
                 store

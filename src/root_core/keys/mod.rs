@@ -20,7 +20,9 @@ use super::{
 };
 pub use emergency::{Argon2Cost, EmergencyRecord, Passphrase};
 pub use host_key::HostKey;
-pub use phone_keys::{FingerprintKey, SealedMaster, TransportKey};
+pub use phone_keys::{
+    Challenge, FingerprintKey, Nonce, SealedMaster, TransportKey, DECISION, RELEASE,
+};
 
 /// L. Protects everything that has to be readable while secrets are locked.
 pub struct LocalKey(Locked<KEY_LEN>);
@@ -146,6 +148,11 @@ impl InnerBlob {
     fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         self.0.expose(read)
     }
+
+    #[cfg(test)]
+    pub fn expose_to_test<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        self.expose(read)
+    }
 }
 
 fn wrap_aad<'a>(host: &'a HostPin, device: &'a DeviceId) -> [&'a [u8]; 3] {
@@ -168,7 +175,9 @@ mod tests {
             );)+
         };
     }
-    assert_opaque!(LocalKey, MasterKey, InnerBlob, HostKey, Passphrase, DerivedKey);
+    assert_opaque!(
+        LocalKey, MasterKey, InnerBlob, HostKey, Passphrase, DerivedKey, Nonce, Challenge
+    );
     // The way back from bytes to a sealed record is closed outside the store.
     static_assertions::assert_not_impl_any!(SealedMaster: serde::Serialize, serde::de::DeserializeOwned, From<Vec<u8>>);
 }
