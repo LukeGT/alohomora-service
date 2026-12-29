@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+if [ "$1" = triggered ]; then
+    # Another package has brought sudo's PAM files, maybe without our lines.
+    alohomora sudo repair || echo "alohomora: could not repair sudo's files. Run: sudo alohomora doctor" >&2
+    exit 0
+fi
+
 # $2 is the version before this one, or empty the first time.
 if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; then
     systemd-sysusers alohomora.conf
@@ -16,6 +22,7 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; 
     done
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
+        systemctl restart alohomora-repair.path
         # Before a setup there is no store, and these do nothing. A sudo that waits for a phone goes on
         # after the restart. The core starts its sockets too.
         if systemctl restart alohomora-core.service; then

@@ -433,6 +433,19 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
 
 /// The first line says it all. What follows is only there if something needs to be known.
 async fn status(core: &mut Core) -> Result<Said, ToolError> {
+    let mut said = how_far(core).await?;
+    // Not a reason to say nothing of the rest.
+    match programs::warning() {
+        Ok(None) => {}
+        Ok(Some(text)) => said.text += &format!("\nWarning: {text}"),
+        Err(why) => {
+            said.text += &format!("\nWarning: cannot see which keyring programs use: {why}")
+        }
+    }
+    Ok(said)
+}
+
+async fn how_far(core: &mut Core) -> Result<Said, ToolError> {
     let Reply::Status(standing) = core.ask(&Ask::Status).await? else {
         return Err(ToolError::OutOfPlace);
     };

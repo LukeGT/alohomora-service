@@ -7,16 +7,24 @@
 //! **No other keyring may take the name while the go-between is away**, or programs would find an empty
 //! one and make new keys in it. So for this user nothing is started for [`NAMES`] or as one of [`UNITS`]:
 //! whoever asks gets an error. No file of another package is changed, and other users keep their keyring.
-//! One that has the name already keeps it, and the user is told.
+//! One that has the name already keeps it, and the user is told. So is one that a desktop starts at each
+//! login ([`KEYRINGS`]): it would be there first, and only the user should change that.
+//!
+//! **The user can make anything of their own files and bus**, also something that never answers. So
+//! whatever is asked there has [`PATIENCE`], and `off` goes on without it.
 
 use std::{
     fs, io,
     io::Write,
-    path::Path,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
 use argh::FromArgs;
+use rustix::process::{kill_process_group, Pid, Signal};
 
 use super::{
     failed, output_of,
@@ -50,6 +58,19 @@ const UNITS: [&str; 2] = [
     "gnome-keyring-daemon.service",
     "gnome-keyring-daemon.socket",
 ];
+
+/// Programs that take [`NAME`] when a desktop starts them.
+const KEYRINGS: [&str; 6] = [
+    "gnome-keyring-daemon",
+    "ksecretd",
+    "kwalletd",
+    "kwalletd5",
+    "kwalletd6",
+    "pam_kwallet_init",
+];
+/// Where a desktop finds what to start, for every user. The user's own file of the same name wins.
+const STARTED_BY_A_DESKTOP: &str = "/etc/xdg";
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Let one user's programs get their secrets from Alohomora, or stop that.
 #[derive(FromArgs)]
@@ -107,10 +128,11 @@ pub fn run(command: ProgramsCommand, console: &Console) -> Result<String, ToolEr
             let Some(uid) = chosen()? else {
                 return Ok("No program could ask. Nothing was changed.".to_owned());
             };
-            leave(uid)?;
+            let left = leave(uid)?;
             remove(DROP_IN)?;
+            let _ = fs::remove_dir(DROP_IN_DIRECTORY);
             apply()?;
-            Ok("Now no program can ask.".to_owned())
+            Ok(format!("Now no program can ask.{left}"))
         }
     }
 }
@@ -149,6 +171,15 @@ fn choose(user: &str) -> Result<u32, ToolError> {
     if uid == 0 {
         return Err(failed("Programs of root cannot ask. Choose another user."));
     }
+    if let Some((entry, name_of_it)) = account.started_at_login()? {
+        return Err(failed(format!(
+            "At each login, a desktop starts another keyring for {name} ({entry}), and programs would use \
+             that one. Nothing was changed. To disable it, run this as {name}, without sudo, and log in \
+             again:\n  mkdir -p ~/.config/autostart && printf '[Desktop Entry]\\nType=Application\\n\
+             Name=Keyring\\nHidden=true\\n' > ~/.config/autostart/{name_of_it}\n\
+             Then run: sudo alohomora programs on --user {name}"
+        )));
+    }
     let old = chosen()?;
     if old != Some(uid) {
         if let Some(keyring) = account.running_keyring()? {
@@ -181,7 +212,8 @@ fn choose(user: &str) -> Result<u32, ToolError> {
 }
 
 /// What [`choose`] did outside of [`DROP_IN`].
-fn leave(uid: u32) -> Result<(), ToolError> {
+/// Returns what is left, as a text for the user: nothing of theirs may keep the package from being removed.
+fn leave(uid: u32) -> Result<String, ToolError> {
     systemctl(&["disable", "--now", &go_between(uid)])?;
     for unit in UNITS {
         let file = not_for_the_user(unit);
@@ -192,10 +224,17 @@ fn leave(uid: u32) -> Result<(), ToolError> {
     // Without the account there is no home directory to clean either.
     match Account::of(&uid.to_string()) {
         Ok(account) => {
-            account.tells_the_manager(&["daemon-reload"])?;
-            account.give_the_name_back()
+            let reloaded = account.tells_the_manager(&["daemon-reload"]);
+            let given_back = account.give_the_name_back();
+            Ok(match reloaded.and(given_back) {
+                Ok(()) => String::new(),
+                Err(why) => format!(
+                    "\nNote: something of ours may be left in {}: {why}",
+                    escape(account.directory().as_bytes())
+                ),
+            })
         }
-        Err(_) => Ok(()),
+        Err(_) => Ok(String::new()),
     }
 }
 
@@ -211,6 +250,37 @@ pub fn is_running(uid: u32) -> Option<bool> {
 
 fn bus_of(uid: u32) -> String {
     format!("/run/user/{uid}/bus")
+}
+
+/// Another program that has the name on this user's bus. Programs then use that one.
+pub fn another_owner(uid: u32) -> Result<Option<String>, ToolError> {
+    let Ok(account) = Account::of(&uid.to_string()) else {
+        return Ok(None);
+    };
+    let Some(owner) = account.owner()? else {
+        return Ok(None);
+    };
+    let ours = output_of("systemctl", &["show", "-P", "MainPID", &go_between(uid)])?;
+    let ours = String::from_utf8_lossy(ours.trim_ascii()).into_owned();
+    Ok((owner != ours).then(|| name_of(&owner)))
+}
+
+/// What to say of it, if there is one.
+pub fn warning() -> Result<Option<String>, ToolError> {
+    let Some(uid) = chosen()? else {
+        return Ok(None);
+    };
+    Ok(another_owner(uid)?.map(|owner| {
+        format!(
+            "another program has the name {NAME} for user {uid} ({owner}), so programs use that keyring \
+             and not Alohomora. End it, and run: sudo alohomora programs on --user $(id -nu {uid})"
+        )
+    }))
+}
+
+fn name_of(pid: &str) -> String {
+    let name = fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+    format!("{}, process {pid}", escape(name.trim_ascii()))
 }
 
 /// The user's manager starts it at the next login, if the user is not there now.
@@ -273,11 +343,21 @@ impl Account {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()?;
+        // It is less than a pipe holds.
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input.as_bytes())?;
         }
-        let output = child.wait_with_output()?;
+        let group = Pid::from_child(&child);
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || tell.send(child.wait_with_output()));
+        let Ok(output) = told.recv_timeout(PATIENCE) else {
+            // What it left behind too.
+            let _ = kill_process_group(group, Signal::KILL);
+            return Err(failed(format!("{} does not end", command[0])));
+        };
+        let output = output?;
         if !output.status.success() {
             let why = escape(output.stderr.trim_ascii());
             return Err(failed(format!("{}: {why}", command[0])));
@@ -309,19 +389,47 @@ impl Account {
         self.runs("", &command).map(drop)
     }
 
-    /// Which program has the name now.
-    fn running_keyring(&self) -> Result<Option<String>, ToolError> {
+    /// The process that has the name now.
+    fn owner(&self) -> Result<Option<String>, ToolError> {
         let has_owner = self.asks_the_bus("NameHasOwner", &["s", NAME])?;
         if has_owner.as_deref() != Some("b true") {
             return Ok(None);
         }
         let pid = self.asks_the_bus("GetConnectionUnixProcessID", &["s", NAME])?;
-        let pid = pid.unwrap_or_default().replace("u ", "");
-        let name = fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
-        Ok(Some(format!(
-            "{}, process {pid}",
-            escape(name.trim_ascii())
-        )))
+        Ok(pid.map(|pid| pid.replace("u ", "")))
+    }
+
+    fn running_keyring(&self) -> Result<Option<String>, ToolError> {
+        Ok(self.owner()?.map(|pid| name_of(&pid)))
+    }
+
+    /// The file with which a desktop starts another keyring, and its name alone.
+    fn started_at_login(&self) -> Result<Option<(String, String)>, ToolError> {
+        let mut all = Vec::new();
+        let mut places = vec![format!("{STARTED_BY_A_DESKTOP}/autostart")];
+        for place in directory(STARTED_BY_A_DESKTOP.as_ref())? {
+            places.push(format!("{}/autostart", place.to_string_lossy()));
+        }
+        for place in places {
+            for file in directory(place.as_ref())? {
+                if let (true, Some(name)) = (file.is_file(), file.file_name()) {
+                    let text = String::from_utf8_lossy(&fs::read(&file)?).into_owned();
+                    all.push((place.clone(), name.to_string_lossy().into_owned(), text));
+                }
+            }
+        }
+        // A file has no line that begins with a zero, or it is no desktop entry.
+        let script = r#"cd "$1/.config/autostart" 2> /dev/null || exit 0
+            for file in *.desktop; do
+                [ ! -f "$file" ] || { printf '\0%s\n' "$file"; head -c 65536 "$file"; }
+            done"#;
+        let own = self.runs("", &["sh", "-c", script, "sh", &self.home])?;
+        let own: Vec<_> = own
+            .split('\0')
+            .filter_map(|file| file.split_once('\n'))
+            .collect();
+        let place = format!("{}/.config/autostart", self.home);
+        Ok(first_keyring(&place, &all, &own))
     }
 
     /// The bus takes the first file for a name, and the user's directory is before all others.
@@ -330,7 +438,7 @@ impl Account {
             let text = format!("{OURS}\n[D-BUS Service]\nName={name}\nExec=/bin/false\n");
             // Another file of that name is the user's own.
             let script = r#"mkdir -p "$1" && cd "$1" || exit
-                if [ -e "$2" ] && ! grep -qxF "$3" "$2"; then
+                if [ -e "$2" ] && { [ ! -f "$2" ] || ! grep -qxF "$3" "$2"; }; then
                     echo "$1/$2 is in the way. Move it away first." >&2; exit 1
                 fi
                 cat > "$2""#;
@@ -345,10 +453,13 @@ impl Account {
 
     fn give_the_name_back(&self) -> Result<(), ToolError> {
         for name in NAMES {
-            let script = r#"! grep -qsxF "$2" "$1" || rm "$1""#;
+            let script = r#"[ ! -f "$1" ] || ! grep -qsxF "$2" "$1" || rm "$1""#;
             let file = format!("{}/{name}.service", self.directory());
             self.runs("", &["sh", "-c", script, "sh", &file, OURS])?;
         }
+        // Those that are empty now. Something of the user's keeps the others.
+        let script = r#"cd "$1" && [ ! -d "$2" ] || rmdir -p --ignore-fail-on-non-empty "$2""#;
+        self.runs("", &["sh", "-c", script, "sh", &self.home, OF_THE_USER])?;
         self.asks_the_bus("ReloadConfig", &[]).map(drop)
     }
 
@@ -357,15 +468,60 @@ impl Account {
     }
 }
 
+/// What is in it, or nothing if it is not there.
+fn directory(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let absent = [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory];
+    let entries = match fs::read_dir(path) {
+        Err(error) if absent.contains(&error.kind()) => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    entries.map(|entry| Ok(entry?.path())).collect()
+}
+
+/// `all` has directory, name and text of what is for every user, and `own` name and text of the user's.
+fn first_keyring(
+    place: &str,
+    all: &[(String, String, String)],
+    own: &[(&str, &str)],
+) -> Option<(String, String)> {
+    let replaced = |name: &str| own.iter().any(|(own, _)| *own == name);
+    let all = all.iter().filter(|(_, name, _)| !replaced(name));
+    let all = all.map(|(place, name, text)| (place.as_str(), name.as_str(), text.as_str()));
+    let own = own.iter().map(|(name, text)| (place, *name, *text));
+    let (place, name, _) = all.chain(own).find(|(_, _, text)| starts_a_keyring(text))?;
+    let escaped = |text: &str| escape(text.as_bytes());
+    Some((
+        format!("{}/{}", escaped(place), escaped(name)),
+        escaped(name),
+    ))
+}
+
+fn starts_a_keyring(entry: &str) -> bool {
+    let value = |key: &str| {
+        let mut lines = entry.lines().filter_map(|line| line.split_once('='));
+        lines.find_map(|(own, value)| (own.trim() == key).then(|| value.trim()))
+    };
+    let is_off =
+        value("Hidden") == Some("true") || value("X-GNOME-Autostart-enabled") == Some("false");
+    let exec = value("Exec").unwrap_or_default();
+    let mut words = exec.split([' ', '"', '\'', '=', '/']);
+    // The same program has other parts, each with an entry of its own.
+    let has_secrets = exec.split_once("--components=").is_none_or(|(_, parts)| {
+        let parts = parts.split_whitespace().next().unwrap_or_default();
+        parts
+            .split(',')
+            .any(|part| part.trim_matches('"') == "secrets")
+    });
+    !is_off && has_secrets && words.any(|word| KEYRINGS.contains(&word))
+}
+
 /// The file with which the bus starts another keyring, for every user.
 fn started_by_the_bus() -> io::Result<Option<String>> {
-    for directory in OF_ALL_USERS {
-        let files = match fs::read_dir(directory) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            files => files?,
-        };
-        for file in files {
-            let file = file?.path();
+    for place in OF_ALL_USERS {
+        for file in directory(place.as_ref())? {
+            if !file.is_file() {
+                continue;
+            }
             let text = fs::read(&file)?;
             if is_started_for_the_name(&String::from_utf8_lossy(&text)) {
                 return Ok(Some(escape(file.as_os_str().as_encoded_bytes())));
@@ -396,6 +552,36 @@ mod tests {
         assert_eq!((account.uid, account.group), (1000, 1001));
         assert_eq!(account.directory(), "/home/me/.local/share/dbus-1/services");
         assert!(Account::from_entry("me:x:1000:1001:/home/me").is_none());
+    }
+
+    #[test]
+    fn a_keyring_that_a_desktop_starts_is_found_unless_the_user_disabled_it() {
+        let gnome =
+            "[Desktop Entry]\nExec=/usr/bin/gnome-keyring-daemon --start --components=secrets\n\
+                     OnlyShowIn=GNOME;\n";
+        assert!(starts_a_keyring(gnome));
+        assert!(starts_a_keyring(
+            "Exec=sh -c \"/usr/bin/gnome-keyring-daemon --start\"\n"
+        ));
+        assert!(starts_a_keyring("Exec=/usr/lib/libexec/pam_kwallet_init\n"));
+        assert!(!starts_a_keyring(&gnome.replace("=secrets", "=pkcs11")));
+        assert!(!starts_a_keyring(&format!("{gnome}Hidden=true\n")));
+        assert!(!starts_a_keyring("Exec=/usr/bin/other\n"));
+
+        let all = [(
+            "/etc/xdg/autostart".into(),
+            "k.desktop".into(),
+            gnome.into(),
+        )];
+        let found = |own: &[_]| first_keyring("/home/me/.config/autostart", &all, own);
+        let name = "k.desktop".to_owned();
+        assert_eq!(
+            found(&[]),
+            Some(("/etc/xdg/autostart/k.desktop".into(), name))
+        );
+        assert_eq!(found(&[("k.desktop", "Hidden=true\n")]), None);
+        let own = found(&[("k.desktop", "Hidden=true\n"), ("mine.desktop", gnome)]).unwrap();
+        assert_eq!(own.0, "/home/me/.config/autostart/mine.desktop");
     }
 
     #[test]

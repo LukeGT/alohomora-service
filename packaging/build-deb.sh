@@ -30,7 +30,7 @@ for program in ${started}; do
     put 0755 "${bin}/$(basename "${program}")" "${program#/}"
 done
 enabled=()
-for unit in "${units}"/*.{service,socket,timer}; do
+for unit in "${units}"/*.{service,socket,timer,path}; do
     put 0644 "${unit}" "usr/lib/systemd/system/$(basename "${unit}")"
     [[ "${unit}" != *@.* ]] || continue
     ! grep -qx '\[Install\]' "${unit}" || enabled+=("$(basename "${unit}")")
@@ -41,6 +41,8 @@ put 0644 "${repository}/packaging/copyright" usr/share/doc/alohomora/copyright
 
 mkdir "${root}/DEBIAN"
 echo /etc/alohomora.conf >"${root}/DEBIAN/conffiles"
+# When a package brings them again: see alohomora-repair.path, which does the same but needs systemd.
+printf 'interest-noawait %s\n' /etc/pam.d/sudo /etc/pam.d/sudo-i >"${root}/DEBIAN/triggers"
 for script in postinst prerm postrm; do
     sed "s/@UNITS@/${enabled[*]}/" "${repository}/packaging/${script}" >"${root}/DEBIAN/${script}"
     chmod 0755 "${root}/DEBIAN/${script}"

@@ -2,8 +2,14 @@
 //!
 //! **Nothing of this can lock anybody out.** The first `on` only starts a trial, and writes [`TRIAL`]
 //! before anything else. The second one ends it, and has to run in a sudo that a phone approved. Without
-//! that, `alohomora-undo.service` runs `off`: after [`TRIAL_MINUTES`], or when the machine starts.
-//! `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
+//! that, `alohomora-undo.service` runs `undo`: after [`TRIAL_MINUTES`], or when the machine starts, and
+//! again until it succeeds. That takes back only what the trial added: [`TRIAL`] holds what was confirmed
+//! before. `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
+//!
+//! **The rules in [`SUDOERS`] need the lines in the PAM files.** Without them, whoever has no Linux
+//! password could not use sudo at all. A package or an administrator can replace those files, so
+//! `alohomora-repair.path` and a trigger of dpkg then run `repair`. It puts the lines back, or takes
+//! everything out if it does not understand the file.
 //!
 //! | File | What `on` does to it |
 //! | --- | --- |
@@ -13,14 +19,16 @@
 //! sudo has a setting for another PAM file, which would leave these alone, but sudo-rs has none.
 
 use std::{
-    fs::{self, File},
+    fs::{self, DirBuilder, File},
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use argh::FromArgs;
 use rustix::fs::{flock, FlockOperation};
+use serde::{Deserialize, Serialize};
 
 use super::{
     failed, output_of,
@@ -38,8 +46,12 @@ const PAM: [&str; 2] = ["/etc/pam.d/sudo", "/etc/pam.d/sudo-i"];
 const SUDOERS: &str = "/etc/sudoers.d/zz-alohomora";
 /// It is there while the files are on trial, or half taken out.
 const TRIAL: &str = "/var/lib/alohomora/sudo-trial";
-/// Not in the state directory, which is not there before a setup.
-const LOCK: &str = "/run/alohomora-sudo.lock";
+/// Not in the state directory, which is not there before a setup. **Nobody but root may open the lock**, or
+/// anybody could hold it and keep a trial from ending.
+const LOCK_DIRECTORY: &str = "/run/alohomora-tool";
+const LOCK: &str = "/run/alohomora-tool/sudo.lock";
+/// No command holds it for long: none waits for a phone meanwhile, or can be suspended from a terminal.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const TIMER: &str = "alohomora-undo.timer";
 /// As in that timer.
 const TRIAL_MINUTES: u32 = 10;
@@ -57,6 +69,8 @@ pub struct SudoCommand {
 enum Switch {
     On(On),
     Off(Off),
+    Undo(Undo),
+    Repair(Repair),
 }
 
 /// Let sudo ask your phone. Run it twice: the first starts a trial that ends by itself, and the second,
@@ -80,6 +94,43 @@ struct On {
 #[argh(subcommand, name = "off")]
 struct Off {}
 
+/// End a trial now. What was confirmed before it stays. systemd runs this when the time is up.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "undo")]
+struct Undo {}
+
+/// Put Alohomora's lines back if a package or somebody replaced them. systemd runs this by itself.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "repair")]
+struct Repair {}
+
+/// What a phone confirmed. [`TRIAL`] holds it, or is empty if there was nothing.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Confirmed {
+    sudoers: String,
+    /// The lines in each of [`PAM`]. They may be of another version.
+    blocks: [String; 2],
+}
+
+impl Confirmed {
+    /// What the files say now, if it is complete.
+    fn now() -> io::Result<Option<Self>> {
+        let sudoers = read_if_there(SUDOERS)?;
+        let [first, second] = PAM;
+        let blocks = [read_if_there(first)?, read_if_there(second)?].map(|text| block_of(&text));
+        let [Some(first), Some(second)] = blocks else {
+            return Ok(None);
+        };
+        let blocks = [first, second];
+        Ok((!sudoers.is_empty()).then_some(Self { sudoers, blocks }))
+    }
+
+    /// Whatever cannot be read confirms nothing.
+    fn of_the_trial() -> io::Result<Option<Self>> {
+        Ok(serde_json::from_str(&read_if_there(TRIAL)?).ok())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Off,
@@ -98,6 +149,8 @@ pub async fn run(
     match command.switch {
         Switch::On(on) => switch_on(on, socket, console).await,
         Switch::Off(Off {}) => off(),
+        Switch::Undo(Undo {}) => undo(),
+        Switch::Repair(Repair {}) => repair(),
     }
 }
 
@@ -120,13 +173,18 @@ pub fn state() -> io::Result<State> {
 }
 
 async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, ToolError> {
-    let lock = lock()?;
+    // The core is asked before the lock is taken, because it may take its time.
     let mut core = Core::connect(socket).await?;
+    let devices = core.devices().await?;
+    let is_approved = match core.ask(&Ask::IsApproved).await? {
+        Reply::IsApproved(is_approved) => is_approved,
+        _ => return Err(ToolError::OutOfPlace),
+    };
+    let lock = lock()?;
     let state = state()?;
     if state == State::Trial {
-        return keep(&mut core).await;
+        return keep(is_approved);
     }
-    let devices = core.devices().await?;
     if devices.phones.is_empty() || devices.password != PasswordState::Set {
         return Err(failed(
             "This needs a paired phone and a backup password first. Run: sudo alohomora setup",
@@ -164,8 +222,20 @@ async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, T
         files.push((file, text));
     }
     let sudoers = sudoers(&read_if_there(SUDOERS)?, user, &free);
-    if let Err(error) = begin(&files, &sudoers) {
-        let undone = match take_out() {
+    let before = Confirmed::now()?;
+    let begun = begin(before.as_ref(), &files, &sudoers).and_then(|()| {
+        let left = sudo_rules::free(&console.sudo, user)?.asking_instead;
+        if left.is_empty() {
+            return Ok(());
+        }
+        Err(failed(format!(
+            "a rule comes after Alohomora's and still lets {user} use sudo without a password. The last \
+             rule counts. Put it before the line \"@includedir /etc/sudoers.d\" in /etc/sudoers, or into \
+             a file whose name comes before zz-alohomora"
+        )))
+    });
+    if let Err(error) = begun {
+        let undone = match put_back(before.as_ref()) {
             Ok(()) => "Everything was put back.".to_owned(),
             Err(error) => format!("Could not put everything back: {error}"),
         };
@@ -225,10 +295,7 @@ fn notes(user: &str, free: &Free) -> io::Result<String> {
 }
 
 /// The second `on`.
-async fn keep(core: &mut Core) -> Result<String, ToolError> {
-    let Reply::IsApproved(is_approved) = core.ask(&Ask::IsApproved).await? else {
-        return Err(ToolError::OutOfPlace);
-    };
+fn keep(is_approved: bool) -> Result<String, ToolError> {
     if !is_approved {
         return Err(failed(
             "The trial goes on, because your phone did not approve this command. Run it again as the \
@@ -242,13 +309,16 @@ async fn keep(core: &mut Core) -> Result<String, ToolError> {
     Ok("Done: sudo asks your phone. To stop that: sudo alohomora sudo off".to_owned())
 }
 
-fn begin(files: &[(&str, String)], sudoers: &str) -> Result<(), ToolError> {
-    replace(TRIAL, "", 0o600)?;
+fn begin(
+    before: Option<&Confirmed>,
+    files: &[(&str, String)],
+    sudoers: &str,
+) -> Result<(), ToolError> {
+    replace(TRIAL, &mark(before)?, 0o600)?;
     systemctl(&["restart", TIMER])?;
     // PAM first: a user who loses NOPASSWD needs it.
     for (file, text) in files {
-        let mode = fs::metadata(file)?.permissions().mode() & 0o7777;
-        replace(file, text, mode)?;
+        replace(file, text, mode_of(file)?)?;
     }
     // sudo ignores a name with a dot, so it can be checked in its place.
     let new = temporary(SUDOERS);
@@ -259,20 +329,65 @@ fn begin(files: &[(&str, String)], sudoers: &str) -> Result<(), ToolError> {
     visudo(&["-c"])
 }
 
+fn mark(before: Option<&Confirmed>) -> io::Result<String> {
+    before.map_or(Ok(String::new()), |before| {
+        Ok(serde_json::to_string(before)?)
+    })
+}
+
+const OFF: &str = "sudo is as it was before, and does not ask your phone.";
+
 fn off() -> Result<String, ToolError> {
     let _lock = lock()?;
     if state()? == State::Off {
         return Ok("sudo did not ask your phone. Nothing was changed.".to_owned());
     }
+    // If there is no room for it, a power cut now leaves the lines without the rules, which harms nobody.
+    if Path::new(STATE).exists() {
+        let _ = rewrite(TRIAL, "", 0o600);
+    }
     take_out()?;
-    Ok("sudo is as it was before, and does not ask your phone.".to_owned())
+    Ok(OFF.to_owned())
+}
+
+fn undo() -> Result<String, ToolError> {
+    let _lock = lock()?;
+    if !fs::exists(TRIAL)? {
+        return Ok("There is no trial. Nothing was changed.".to_owned());
+    }
+    let before = Confirmed::of_the_trial()?;
+    put_back(before.as_ref())?;
+    Ok(match state()? {
+        State::Off => OFF,
+        _ => "The trial has ended. sudo asks your phone as before it.",
+    }
+    .to_owned())
+}
+
+/// It can be repeated after a crash at any point.
+fn put_back(before: Option<&Confirmed>) -> Result<(), ToolError> {
+    let Some(before) = before else {
+        return take_out();
+    };
+    let mut files = Vec::new();
+    for (file, block) in PAM.into_iter().zip(&before.blocks) {
+        let text = read_if_there(file)?;
+        let Ok(new) = with(&text, block) else {
+            return take_out();
+        };
+        files.push((file, text, new));
+    }
+    for (file, _, new) in files.iter().filter(|(_, text, new)| text != new) {
+        rewrite(file, new, mode_of(file)?)?;
+    }
+    if read_if_there(SUDOERS)? != before.sudoers {
+        rewrite(SUDOERS, &before.sudoers, 0o440)?;
+    }
+    clean_up()
 }
 
 /// It can be repeated after a crash at any point.
 fn take_out() -> Result<(), ToolError> {
-    if Path::new(STATE).exists() {
-        replace(TRIAL, "", 0o600)?;
-    }
     // This first: whoever could use sudo without a password can again.
     remove(SUDOERS)?;
     let mut problem = None;
@@ -280,23 +395,76 @@ fn take_out() -> Result<(), ToolError> {
         let text = read_if_there(file)?;
         match without_block(&text) {
             Ok(before) if before == text => {}
-            Ok(before) => {
-                let mode = fs::metadata(file)?.permissions().mode() & 0o7777;
-                replace(file, &before, mode)?;
-            }
+            Ok(before) => rewrite(file, &before, mode_of(file)?)?,
             Err(why) => problem = Some(format!("{file}: {why}. Take the lines out by hand.")),
         }
     }
-    for file in PAM.into_iter().chain([SUDOERS]) {
-        remove(&temporary(file).to_string_lossy())?;
-    }
     if let Some(problem) = problem {
         return Err(failed(problem));
+    }
+    clean_up()
+}
+
+fn clean_up() -> Result<(), ToolError> {
+    for file in PAM.into_iter().chain([SUDOERS]) {
+        remove(&temporary(file).to_string_lossy())?;
     }
     remove(TRIAL)?;
     // It may be what runs this, or there may be none.
     let _ = systemctl(&["stop", TIMER]);
     Ok(())
+}
+
+/// How long the PAM files have to stay as they are. A package replaces one after the other.
+const QUIET: Duration = Duration::from_secs(1);
+/// Something that changes them without end gets no more attention than this at a time.
+const REPAIRS: usize = 20;
+
+fn repair() -> Result<String, ToolError> {
+    let mut done = Vec::new();
+    for _ in 0..REPAIRS {
+        let Some(what) = repair_once()? else { break };
+        done.push(what);
+        std::thread::sleep(QUIET);
+    }
+    done.dedup();
+    Ok(match done.is_empty() {
+        true => "Nothing was missing.".to_owned(),
+        false => done.join("\n"),
+    })
+}
+
+/// `None` if nothing is wrong.
+fn repair_once() -> Result<Option<String>, ToolError> {
+    let _lock = lock()?;
+    // Without our rules, nobody needs the lines.
+    if !fs::exists(SUDOERS)? {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    for file in PAM {
+        let text = read_if_there(file)?;
+        match with_block(&text) {
+            Ok(new) if new == text => {}
+            Ok(new) => files.push((file, new)),
+            Err(why) => {
+                take_out()?;
+                return Ok(Some(format!(
+                    "sudo does not ask your phone any more, because {file} was changed: {why}"
+                )));
+            }
+        }
+    }
+    for (file, new) in &files {
+        rewrite(file, new, mode_of(file)?)?;
+    }
+    let names: Vec<_> = files.iter().map(|(file, _)| *file).collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "Put Alohomora's lines back into {}. To take them out: sudo alohomora sudo off",
+            names.join(" and ")
+        )
+    }))
 }
 
 // ---- The texts ----
@@ -305,27 +473,52 @@ fn first_line() -> &'static str {
     BLOCK.lines().next().unwrap_or_default()
 }
 
-/// Without the lines of any version. **The first and the last must stay the same for good.**
+/// Without the lines of any version. **The first and the last must stay the same for good.** If somebody
+/// deleted the last, the lines of this version are still known.
 fn without_block(text: &str) -> Result<String, &'static str> {
     let last = BLOCK.lines().next_back().unwrap_or_default();
+    let has_line = |text: &str, wanted: &str| text.lines().any(|line| line == wanted);
     let mut rest = String::new();
-    let mut is_inside = false;
-    for line in text.split_inclusive('\n') {
-        match line.trim_end_matches('\n') {
-            begin if begin == first_line() => is_inside = true,
-            end if is_inside && end == last => is_inside = false,
-            _ if is_inside => {}
-            _ => rest += line,
+    let mut left = text;
+    while let Some(line) = left.split_inclusive('\n').next() {
+        left = &left[line.len()..];
+        if line.trim_end_matches('\n') != first_line() {
+            rest += line;
+            continue;
+        }
+        let is_whole = has_line(left, last);
+        while let Some(line) = left.split_inclusive('\n').next() {
+            let own = line.trim_end_matches('\n');
+            if !is_whole && !has_line(BLOCK, own) {
+                break;
+            }
+            left = &left[line.len()..];
+            if own == last {
+                break;
+            }
+        }
+        if !is_whole && left.to_lowercase().contains("alohomora") {
+            return Err("the end of Alohomora's lines is missing");
         }
     }
-    (!is_inside)
-        .then_some(rest)
-        .ok_or("the end of Alohomora's lines is missing")
+    Ok(rest)
+}
+
+/// Ours, or those of another version.
+fn block_of(text: &str) -> Option<String> {
+    let last = BLOCK.lines().next_back()?;
+    let start = text.find(first_line())?;
+    let end = start + text[start..].find(last)? + last.len();
+    Some(format!("{}\n", &text[start..end]))
+}
+
+fn with_block(text: &str) -> Result<String, String> {
+    with(text, BLOCK)
 }
 
 /// Before `@include common-auth`, which has to be all that the file says about who may in: a phone's
 /// approval skips whatever follows, and what comes before would be asked first.
-fn with_block(text: &str) -> Result<String, String> {
+fn with(text: &str, block: &str) -> Result<String, String> {
     let text = without_block(text)?;
     let mut asks = Vec::new();
     let mut at = 0;
@@ -349,7 +542,7 @@ fn with_block(text: &str) -> Result<String, String> {
         at += line.len();
     }
     match asks[..] {
-        [at] => Ok(format!("{}{BLOCK}{}", &text[..at], &text[at..])),
+        [at] => Ok(format!("{}{block}{}", &text[..at], &text[at..])),
         _ => Err("it does not have the line \"@include common-auth\" once".to_owned()),
     }
 }
@@ -380,9 +573,36 @@ fn is_plain_name(user: &str) -> bool {
 
 /// For as long as the file is open.
 fn lock() -> Result<File, ToolError> {
-    let file = File::options().create(true).append(true).open(LOCK)?;
-    flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
-    Ok(file)
+    // Ctrl+Z would leave it locked. Ctrl+C ends this, and the lock with it.
+    for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+        // SAFETY: ignoring a signal runs no code of ours.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+    match DirBuilder::new().mode(0o700).create(LOCK_DIRECTORY) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        made => made?,
+    }
+    let mut options = File::options();
+    let file = options.create(true).append(true).mode(0o600).open(LOCK)?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(failed(
+                    "Another `alohomora sudo` command is still running. Nothing was changed. Try again.",
+                ))
+            }
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    }
+}
+
+fn mode_of(file: &str) -> io::Result<u32> {
+    Ok(fs::metadata(file)?.permissions().mode() & 0o7777)
 }
 
 pub fn read_if_there(file: &str) -> io::Result<String> {
@@ -409,6 +629,23 @@ pub fn replace(file: &str, text: &str, mode: u32) -> io::Result<()> {
     write(&new, text, mode)?;
     fs::rename(&new, file)?;
     sync_directory(file)
+}
+
+/// As [`replace`], but also if the disk has no room for another file. What is there is then written over at
+/// once, and what is too much becomes empty lines before it is cut off.
+fn rewrite(file: &str, text: &str, mode: u32) -> io::Result<()> {
+    let Err(error) = replace(file, text, mode) else {
+        return Ok(());
+    };
+    // It may be there in part.
+    let _ = fs::remove_file(temporary(file));
+    let old = File::options().write(true).open(file).map_err(|_| error)?;
+    let length = usize::try_from(old.metadata()?.len()).unwrap_or(usize::MAX);
+    let missing = length.saturating_sub(text.len());
+    old.write_all_at(format!("{text}{}", "\n".repeat(missing)).as_bytes(), 0)?;
+    old.sync_all()?;
+    old.set_len(text.len() as u64)?;
+    old.sync_all()
 }
 
 pub fn remove(file: &str) -> io::Result<()> {
@@ -457,8 +694,34 @@ mod tests {
         let changed = format!("{ours}session optional pam_own.so\n");
         let expected = format!("{DISTRIBUTION}session optional pam_own.so\n");
         assert_eq!(without_block(&changed).unwrap(), expected);
+        // Somebody deleted some of them.
+        let open = |text: &str| text.replace("# END Alohomora\n", "");
+        assert_eq!(without_block(&open(&ours)).unwrap(), DISTRIBUTION);
         // Rather nothing than half of it.
-        assert!(without_block(&ours.replace("# END Alohomora\n", "")).is_err());
+        assert!(without_block(&open(&old)).is_err());
+    }
+
+    /// What a trial takes back is the version that was confirmed.
+    #[test]
+    fn the_lines_of_another_version_can_be_put_back() {
+        let old = BLOCK.replace("pam_unix.so nullok", "pam_other.so");
+        let confirmed = with(DISTRIBUTION, &old).unwrap();
+        assert_eq!(block_of(&confirmed), Some(old.clone()));
+        assert_eq!(block_of(DISTRIBUTION), None);
+        let on_trial = with_block(&confirmed).unwrap();
+        assert_ne!(on_trial, confirmed);
+        assert_eq!(with(&on_trial, &old).unwrap(), confirmed);
+        // Nor does an empty mark confirm anything.
+        assert!(serde_json::from_str::<Confirmed>("").is_err());
+        let before = Confirmed {
+            sudoers: SETTINGS.to_owned(),
+            blocks: [old.clone(), old],
+        };
+        assert_eq!(
+            serde_json::from_str::<Confirmed>(&mark(Some(&before)).unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(mark(None).unwrap(), "");
     }
 
     #[test]

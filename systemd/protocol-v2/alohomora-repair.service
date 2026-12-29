@@ -1,0 +1,17 @@
+# Also when the machine starts, for what changed while nothing watched. It does nothing if nothing is missing.
+[Unit]
+Description=Alohomora: keep sudo's files together
+ConditionPathExists=/etc/sudoers.d/zz-alohomora
+After=local-fs.target alohomora-undo.service
+Before=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/alohomora sudo repair
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

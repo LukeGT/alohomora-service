@@ -7,6 +7,7 @@ Usage, as root:
   test_install.py all          everything but the power cuts
   test_install.py classic      the same with the older sudo, where sudo-rs is what the distribution uses
   test_install.py power-cuts   cuts the power at every step of `alohomora sudo on` and `off`
+  test_install.py harm         what other users, packages and full disks can do to it
   test_install.py copied       what becomes of a copy of the machine
 """
 
@@ -14,6 +15,8 @@ import base64
 import os
 import pathlib
 import pwd
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -339,6 +342,13 @@ def another_keyring(uid, answers):
     ends = lambda: subprocess.run(["pkill", "-u", USER, "gnome-keyring"]) and wait_until(lambda: who() == "nobody", "its end")
     # A bus that started without that directory does not see it by itself.
     run(*session, "busctl", "--user", "call", "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ReloadConfig")
+    # A desktop would start it at the next login. What to do about that is said word for word.
+    for user in (USER, CLOUD):
+        said = says("a desktop starts another keyring", "programs", "on", "--user", user, status=1)
+        assert "/etc/xdg/autostart/gnome-keyring-secrets.desktop" in said, said
+        equal(left_of_the_go_between(), [])
+        command = next(line for line in said.splitlines() if line.startswith("  mkdir"))
+        run(*as_user(user), "env", f"HOME=/home/{user}", "sh", "-c", command)
     # So it would be: anybody who asks gets an empty keyring.
     for name in KEYRING_NAMES:
         calls(name)
@@ -363,6 +373,13 @@ def another_keyring(uid, answers):
     run("systemctl", "stop", unit)
     never_the_other()
     print("    stopped: an error")
+    # Started by hand it takes the name all the same. That is at least said.
+    run(*session, "sh", "-c", "gnome-keyring-daemon --start --components=secrets > /dev/null 2>&1")
+    wait_until(lambda: who() == "gnome-keyring-d", "gnome-keyring")
+    says("WRONG    Programs: another program has the name", "doctor", status=1)
+    said = says("Warning: another program has the name", "status", status=3)
+    assert "gnome-keyring-d, process" in said, said
+    ends()
     run("systemctl", "start", unit)
     wait_until(answers, "the go-between")
     seen = set()
@@ -383,8 +400,36 @@ def another_keyring(uid, answers):
     run("systemctl", "enable", unit)
     run("systemctl", "restart", f"user@{uid}.service")
     wait_until(answers, "the go-between after a login")
+    assert "Warning" not in alohomora("status", status=3)
+    # Whatever the user makes of it, it can be switched off, and the package removed.
+    services = pathlib.Path(HOME, ".local/share/dbus-1/services")
+    pipe = services / "org.gnome.keyring.service"
+    pipe.unlink()
+    os.mkfifo(pipe)
+    shutil.chown(pipe, USER, USER)
+    print("    with a pipe:", ends_within(60, "alohomora", "programs", "off").stdout)
+    equal(ends_within(60, "alohomora", "programs", "on", "--user", USER).returncode, 1)
+    pipe.unlink()
+    says(f"Programs of {USER} can now ask", "programs", "on", "--user", USER)
+    wait_until(answers, "the go-between")
+    bus = run(*session, "systemctl", "--user", "show", "-P", "MainPID", "dbus.service", "dbus-broker.service").split()
+    bus = next(int(pid) for pid in bus if pid != "0")
+    children = run("sh", "-c", f"pgrep -P {bus} || true").split()
+    for pid in (bus, *map(int, children)):
+        os.kill(pid, signal.SIGSTOP)
+    try:
+        end = ends_within(120, "alohomora", "programs", "off")
+        print("    with a bus that never answers:", end.stdout, end.stderr)
+        equal(end.returncode, 0)
+    finally:
+        for pid in (bus, *map(int, children)):
+            os.kill(pid, signal.SIGCONT)
+    says(f"Programs of {USER} can now ask", "programs", "on", "--user", USER)
+    wait_until(answers, "the go-between")
     # Another user keeps theirs, and so does this one afterwards.
     says("no program can ask", "programs", "off")
+    for empty in (services.parent, pathlib.Path("/etc/systemd/system/alohomora-programs.socket.d")):
+        assert not empty.exists(), empty
     equal(left_of_the_go_between(), [])
     equal(calls(), "gnome-keyring-d")
     ends()
@@ -491,6 +536,256 @@ ALL = [
 ]
 
 
+# ---- What others do to it ----
+
+NEEDS_NO_PASSWORD = "NOPASSWD: ALL"
+
+
+def short_trials():
+    """As the timer, but sooner."""
+    short = pathlib.Path("/etc/systemd/system/alohomora-undo.timer.d/test.conf")
+    short.parent.mkdir(exist_ok=True)
+    short.write_text("[Timer]\nOnActiveSec=\nOnActiveSec=8s\n")
+    run("systemctl", "daemon-reload")
+
+
+def switched_on(*options, user=CLOUD):
+    alohomora("sudo", "on", "--user", user, "--end-nopasswd", *options)
+    the_phone("approve")
+    equal(Sudo(ON, terminal=False, user=user).ends(), 0)
+    assert is_on()
+
+
+def gets_root(user=CLOUD):
+    """With nothing but the phone."""
+    the_phone("approve")
+    sudo = Sudo("sudo -n id -u", terminal=False, user=user)
+    return sudo.ends() == 0 and sudo.shown.split()[-1] == "0"
+
+
+def ends_within(seconds, *command):
+    try:
+        return subprocess.run(command, text=True, capture_output=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{command} hangs") from None
+
+
+HOLDS = """
+import fcntl, os, sys, time
+for top in ("/run", "/var/lib/alohomora"):
+    for place, _, files in os.walk(top):
+        for file in files:
+            path = os.path.join(place, file)
+            if "lohomora" not in path or "test" in path or not os.path.isfile(path):
+                continue
+            for flags in (os.O_RDONLY, os.O_WRONLY):
+                try:
+                    fcntl.flock(held := os.open(path, flags), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                os.dup(held)
+                print("held", path, flush=True)
+print("ready", flush=True)
+time.sleep(600)
+"""
+
+
+def locks_of_others():
+    alohomora("sudo", "off")
+    holder = subprocess.Popen([*as_user(USER), "python3", "-c", HOLDS], stdout=subprocess.PIPE, text=True)
+    try:
+        held = list(iter(holder.stdout.readline, "ready\n"))
+        print("   ", held)
+        equal(ends_within(60, "alohomora", "sudo", "off").returncode, 0)
+        alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd")
+        wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
+        sudo_is_as_before()
+        equal(held, [])
+    finally:
+        holder.kill()
+
+
+def a_command_that_never_ends():
+    """Root's own, for example one that somebody stopped. The undoing must come as soon as it is gone."""
+    alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd")
+    lock = next(file for file in pathlib.Path("/run").rglob("*sudo.lock"))
+    holder = subprocess.Popen(["flock", lock, "sleep", "600"], start_new_session=True)
+    try:
+        time.sleep(1)
+        end = ends_within(40, "alohomora", "sudo", "off")
+        assert end.returncode == 1 and "Another" in end.stderr, end
+        assert TRIAL.exists()
+    finally:
+        os.killpg(holder.pid, 9)
+    wait_until(lambda: not TRIAL.exists(), "the end of the trial", 60)
+    sudo_is_as_before()
+
+
+def a_trial_for_somebody_else():
+    switched_on()
+    rules = SUDOERS.read_bytes()
+    free = pathlib.Path("/etc/sudoers.d/tester")
+    free.write_text(f"{USER} ALL=(ALL) {NEEDS_NO_PASSWORD}\n")
+    alohomora("sudo", "on", "--user", USER, "--end-nopasswd", "--without-linux-password")
+    assert TRIAL.exists() and SUDOERS.read_bytes() != rules
+    wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
+    equal((is_on(), SUDOERS.read_bytes()), (True, rules))
+    sudo_asks_the_phone()
+    # Confirmed, it stays.
+    switched_on("--without-linux-password", user=USER)
+    assert USER in SUDOERS.read_text() and CLOUD in SUDOERS.read_text()
+    alohomora("sudo", "off")
+    sudo_is_as_before()
+    free.unlink()
+
+
+def pam_files_that_are_replaced():
+    """A user who needed no password and has none may never be without a way in."""
+    linux_password(None, CLOUD)
+    ours = [file.read_text() for file in PAM]
+
+    def in_place(text):
+        for file in PAM:
+            file.write_text(text(file))
+
+    def by_name(text):
+        for file in PAM:
+            new = file.with_suffix(".dpkg-new")
+            new.write_text(text(file))
+            new.rename(file)
+    original = lambda file: (ORIGINAL / file.name).read_text()
+    switched_on("--without-linux-password")
+    ours = {file: file.read_text() for file in PAM}
+    without_the_phone = lambda file: "".join(
+        line for line in ours[file].splitlines(True) if "pam_exec.so quiet /usr/lib/alohomora" not in line)
+    without_the_end = lambda file: ours[file].replace("# END Alohomora\n", "")
+    another_first = lambda file: "auth required pam_deny.so\n" + original(file)
+    cases = {
+        "written over": (in_place, original, True), "replaced": (by_name, original, True),
+        "our line taken out": (by_name, without_the_phone, True), "our last line taken out": (by_name, without_the_end, True),
+        "another way of asking": (by_name, another_first, False),
+        "gone": (lambda _: [file.unlink() for file in PAM], None, False),
+    }
+    problems = []
+    for name, (how, text, stays) in cases.items():
+        how(text)
+        time.sleep(6)
+        found = (gets_root(), is_on())
+        print(f"    {name}: root {found[0]}, asks the phone {found[1]}")
+        if found != (True, stays):
+            problems.append(name)
+        subprocess.run(["alohomora", "sudo", "off"], capture_output=True)
+        for file in PAM:
+            file.write_text(original(file))
+        time.sleep(3)
+        switched_on("--without-linux-password")
+    assert not problems, problems
+
+
+def a_package_replaces_pam_files():
+    """As an upgrade of the sudo package whose question is answered with its version. dpkg alone has to do."""
+    linux_password(None, CLOUD)
+    if not is_on():
+        switched_on("--without-linux-password")
+    subprocess.run(["systemctl", "stop", "alohomora-repair.path"], capture_output=True)
+    root = FILES / "other"
+    for file in PAM:
+        copy = root / str(file)[1:]
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes((ORIGINAL / file.name).read_bytes() + b"# of a new version\n")
+    (root / "DEBIAN").mkdir()
+    (root / "DEBIAN/control").write_text(
+        "Package: other-sudo\nVersion: 1\nArchitecture: all\nMaintainer: nobody <n@example.org>\nDescription: test\n")
+    (root / "DEBIAN/conffiles").write_text("".join(f"{file}\n" for file in PAM))
+    run("dpkg-deb", "--root-owner-group", "-b", root, FILES / "alohomora-other.deb")
+    run("dpkg", "--force-confnew", "--force-overwrite", "--install", FILES / "alohomora-other.deb")
+    assert "of a new version" in PAM[0].read_text()
+    equal((gets_root(), is_on()), (True, True))
+    alohomora("sudo", "off")
+    for file in PAM:
+        file.write_bytes((ORIGINAL / file.name).read_bytes())
+    subprocess.run(["systemctl", "start", "alohomora-repair.path"], capture_output=True)
+
+
+def no_room_for_a_file():
+    place = PAM[0].parent
+    kept = FILES / "pam.d"
+    run("cp", "-a", place, kept)
+    run("mount", "-t", "tmpfs", "-o", "nr_inodes=200,size=2m,mode=0755", "tmpfs", place)
+    try:
+        run("cp", "-a", f"{kept}/.", place)
+        alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+        try:
+            for number in range(1000):
+                (place / f"full-{number}").touch()
+        except OSError as error:
+            print("   ", error)
+        wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
+        for file in PAM:
+            equal(file.read_bytes(), (ORIGINAL / file.name).read_bytes())
+        assert gets_root()
+    finally:
+        run("umount", "-l", place)
+    subprocess.run(["alohomora", "sudo", "off"], capture_output=True)
+    sudo_is_as_before()
+
+
+def an_undoing_that_fails_at_first():
+    alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+    run("chattr", "+i", PAM[0])
+    time.sleep(15)
+    run("chattr", "-i", PAM[0])
+    wait_until(lambda: not TRIAL.exists(), "another try", 60)
+    sudo_is_as_before()
+
+
+def a_rule_after_ours():
+    sudoers = pathlib.Path("/etc/sudoers")
+    original = sudoers.read_text()
+    sudoers.write_text(f"{original}\n{CLOUD} ALL=(ALL:ALL) {NEEDS_NO_PASSWORD}\n")
+    try:
+        end = ends_within(60, "alohomora", "sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+        print("   ", end.stderr)
+        equal(end.returncode, 1)
+        assert "comes after" in end.stderr, end.stderr
+        sudo_is_as_before()
+    finally:
+        sudoers.write_text(original)
+        subprocess.run(["alohomora", "sudo", "off"], capture_output=True)
+
+
+HARM = [
+    locks_of_others, a_command_that_never_ends, a_trial_for_somebody_else, no_room_for_a_file,
+    an_undoing_that_fails_at_first, a_rule_after_ours, pam_files_that_are_replaced, a_package_replaces_pam_files,
+]
+
+
+def harm():
+    keep_the_original()
+    install_package()
+    setting_up_quietly()
+    short_trials()
+    failed = []
+    for test in HARM:
+        linux_password(PASSWORD, CLOUD)
+        run("systemctl", "restart", "alohomora-core.service")
+        wait_until(lambda: events("ready"), "the phone")
+        try:
+            test()
+            print(f"ok      {test.__name__}", flush=True)
+        except (AssertionError, StopIteration, OSError) as error:
+            failed.append(test.__name__)
+            print(f"FAILED  {test.__name__}: {error!r}"[:600], flush=True)
+            subprocess.run(["pkill", "-KILL", "-f", "alohomora sudo"])
+            subprocess.run(["systemctl", "stop", "alohomora-undo.timer", "alohomora-undo.service"])
+            TRIAL.unlink(missing_ok=True)
+            SUDOERS.unlink(missing_ok=True)
+            for file in PAM:
+                file.write_bytes((ORIGINAL / file.name).read_bytes())
+    if failed:
+        sys.exit(f"FAILED: {failed}")
+
+
 # ---- Power cuts ----
 
 PROGRESS = FILES / "progress"
@@ -516,7 +811,7 @@ def ended(sudo):
 
 
 def is_on():
-    return all("# BEGIN Alohomora" in file.read_text() and "# END Alohomora" in file.read_text() for file in PAM) and (
+    return all(file.exists() and "# BEGIN Alohomora" in file.read_text() and "# END Alohomora" in file.read_text() for file in PAM) and (
         SUDOERS.exists() and not TRIAL.exists()
     )
 
@@ -615,6 +910,8 @@ def main():
     os.umask(0o022)
     if sys.argv[1:] == ["power-cuts"]:
         power_cuts()
+    elif sys.argv[1:] == ["harm"]:
+        harm()
     elif sys.argv[1:] == ["copied"]:
         copied()
     elif sys.argv[1:] in (["all"], ["classic"]):

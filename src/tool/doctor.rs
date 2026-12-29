@@ -132,6 +132,10 @@ fn whose_programs(report: &mut Report) -> Result<(), ToolError> {
     if !programs::is_there() {
         return Ok(());
     }
+    if let Some(text) = programs::warning()? {
+        report.says(Mark::Wrong, "Programs", &text);
+        return Ok(());
+    }
     match programs::chosen()? {
         Some(uid) if programs::is_running(uid) == Some(false) => {
             let text = format!(

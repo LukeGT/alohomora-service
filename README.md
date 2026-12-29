@@ -21,6 +21,7 @@ For Ubuntu 24.04 or newer and Debian 13, on x86-64 and arm64. It works over SSH,
 
 ```sh
 curl -fLO https://github.com/LukeGT/alohomora-service/releases/latest/download/alohomora_$(dpkg --print-architecture).deb
+gh attestation verify alohomora_*.deb --repo LukeGT/alohomora-service    # who built it, if you have gh
 sudo apt install ./alohomora_*.deb
 sudo alohomora setup                 # prints a link. Open it on your phone, which then shows a code
 sudo alohomora code 123456           # that code. The phone then lets you choose a backup password
@@ -32,7 +33,8 @@ sudo alohomora sudo on               # approve this one on your phone, and it st
 - **You cannot lock yourself out by switching it on.** If you don't confirm the trial within 10 minutes, or the machine restarts, sudo goes back to how it was.
 - **Your Linux password still works**, and so does the backup password. If Alohomora itself breaks, only the Linux password does. `sudo on` tells you if you have none.
 - **On most hosted servers, the first user needs no password for sudo.** Then `sudo on` asks you to add `--end-nopasswd`, or your phone would never be asked.
-- **Check who built it**, if you have `gh`: `gh attestation verify alohomora_*.deb --repo LukeGT/alohomora-service`.
+- **Check who built it before you install it**, because installing runs its scripts as root. If you have no `gh`, you trust the download from GitHub.
+- **If another package replaces sudo's files**, Alohomora puts its lines back. If it does not understand the new files, sudo goes back to how it was.
 - **To update**, download and install it again. A sudo that waits for your phone carries on.
 - Settings are in `/etc/alohomora.conf`. Removing the package leaves your secrets in `/var/lib/alohomora`.
 
