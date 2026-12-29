@@ -29,7 +29,7 @@ const DENIALS_THAT_BLOCK: usize = 3;
 const BLOCK: Duration = Duration::from_secs(10 * 60);
 /// Push messages to one phone for one user's requests, in a minute (9.3). The limit on new requests
 /// is not enough: up to ten of them may have waited for the relay, and would go out together. The
-/// relay sends a phone ten in a minute, and three of those may be farewells.
+/// relay sends a phone ten in a minute, and two of those may be farewells.
 const MAX_PUSHES: usize = 5;
 /// After as many refused answers, a phone's connection is closed (6.5).
 const MAX_REFUSED_ANSWERS: u32 = 5;
@@ -51,7 +51,8 @@ pub struct Times {
     /// one that the relay never got is tried again, which is when the relay is back.
     pub push: Duration,
     /// From the end of a request that a phone had fetched until the phone is told, together with all
-    /// that end in between. So there are at most three of these a minute.
+    /// that end in between. So there are at most 90 of these an hour, which with the 300 requests
+    /// of one user stay below the 400 pushes that the relay sends a phone.
     pub farewell: Duration,
     /// How long a phone has to fetch a request, before the requester is told that it has not been
     /// reached.
@@ -67,7 +68,7 @@ impl Default for Settings {
             lifetime: HOUR,
             times: Times {
                 push: Duration::from_secs(1),
-                farewell: Duration::from_secs(20),
+                farewell: Duration::from_secs(40),
                 not_reached: MINUTE,
                 linger: MINUTE,
             },
