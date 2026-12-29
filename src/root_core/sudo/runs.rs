@@ -10,6 +10,9 @@
 //! - the command behind `env`, `timeout` and the like;
 //! - files that some variables name, such as `BASH_ENV`.
 //!
+//! **Where an option is not known, every file among the arguments counts**, because any of them could
+//! be the script.
+//!
 //! **Everything else is not found**: code in the arguments (`bash -c`, `python -c`) and what it names,
 //! modules (`python -m`), a `Makefile`, a configuration file that names a command, files that a script
 //! loads by itself, and directories that programs are looked for in (`PATH`, `PYTHONPATH`).
@@ -20,86 +23,173 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::files::{resolve, Budget, Root, Running, User};
+use super::files::{resolve, Budget, Found, Root, Running};
 
 /// A command that starts a script that starts another, and so on.
 const DEEPEST: usize = 8;
 
-/// Options that matter for finding the script. A short one is a letter.
-struct Interpreter {
-    names: &'static [&'static str],
+/// What a program does with its options. An option that is in none of the lists is not known.
+///
+/// In `flags`, `attached` and `next`, each letter is an option.
+struct Options {
+    /// They have no value.
+    flags: &'static str,
+    long_flags: &'static [&'static str],
+    /// The value is the rest of the same argument, which can be empty.
+    attached: &'static str,
+    /// The value is always the next argument.
+    next: &'static str,
+    /// The value is the rest of the same argument, or if there is none the next.
+    values: &'static [&'static str],
+    /// As `values`, and the value is a file that it loads.
+    loads: &'static [&'static str],
     /// What follows is code, so there is no script.
     code: &'static [&'static str],
-    /// The value is a file that it loads.
-    loads: &'static [&'static str],
-    /// The value is something else.
-    takes_value: &'static [&'static str],
+}
+
+const NONE: Options = Options {
+    flags: "",
+    long_flags: &[],
+    attached: "",
+    next: "",
+    values: &[],
+    loads: &[],
+    code: &[],
+};
+
+struct Interpreter {
+    names: &'static [&'static str],
+    options: Options,
     /// The first argument is code and not a script.
     begins_with_code: bool,
 }
 
 const INTERPRETERS: &[Interpreter] = &[
     Interpreter {
-        names: &["ash", "bash", "dash", "fish", "ksh", "mksh", "sh", "zsh"],
-        code: &["c"],
-        loads: &["rcfile", "init-file"],
-        takes_value: &["o", "O"],
+        names: &["bash", "dash", "sh"],
+        options: Options {
+            flags: "abefhiklmnprstuvxBCEHPT",
+            long_flags: &[
+                "login",
+                "noediting",
+                "noprofile",
+                "norc",
+                "posix",
+                "restricted",
+                "verbose",
+            ],
+            next: "oO",
+            loads: &["rcfile", "init-file"],
+            code: &["c"],
+            ..NONE
+        },
+        begins_with_code: false,
+    },
+    Interpreter {
+        names: &["ash", "fish", "ksh", "mksh", "zsh"],
+        options: Options {
+            code: &["c"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["python"],
-        code: &["c", "m"],
-        loads: &[],
-        takes_value: &["W", "X", "check-hash-based-pycs"],
+        options: Options {
+            flags: "bBdEiIOPqsSuvx",
+            values: &["W", "X", "check-hash-based-pycs"],
+            code: &["c", "m"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["perl"],
-        code: &["e", "E"],
-        loads: &[],
-        takes_value: &["I", "M", "m", "F", "i"],
+        options: Options {
+            flags: "0123456789acflnpsStTuUwWX",
+            attached: "FimM",
+            values: &["I"],
+            code: &["e", "E"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["ruby"],
-        code: &["e"],
-        loads: &["r", "require"],
-        takes_value: &["I", "C", "E", "encoding"],
+        options: Options {
+            flags: "acdlnpsSvwy",
+            long_flags: &["verbose"],
+            attached: "FiKTW",
+            values: &["C", "E", "I", "X"],
+            loads: &["r"],
+            code: &["e"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["node", "nodejs"],
-        code: &["e", "p", "eval", "print"],
-        loads: &[
-            "r",
-            "require",
-            "import",
-            "loader",
-            "experimental-loader",
-            "env-file",
-        ],
-        takes_value: &["C", "conditions"],
+        options: Options {
+            flags: "ci",
+            values: &["C"],
+            loads: &["r", "require", "import", "loader", "experimental-loader"],
+            code: &["e", "p", "eval", "print"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["php"],
-        code: &["r", "run"],
-        loads: &["f", "file", "c", "php-ini"],
-        takes_value: &["d", "z", "define"],
+        options: Options {
+            flags: "aCeHlnqsw",
+            values: &["d", "z"],
+            loads: &["f", "c"],
+            code: &["r"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
         names: &["lua"],
-        code: &[],
-        loads: &["l"],
-        takes_value: &["e"],
+        options: Options {
+            flags: "EivW",
+            values: &["e"],
+            loads: &["l"],
+            ..NONE
+        },
         begins_with_code: false,
     },
     Interpreter {
-        names: &["awk", "gawk", "mawk", "nawk", "sed"],
-        code: &[],
-        loads: &["f", "file"],
-        takes_value: &["v", "F", "e", "expression", "assign", "field-separator"],
+        names: &["awk", "gawk", "mawk", "nawk"],
+        options: Options {
+            values: &["v", "F", "assign", "field-separator"],
+            loads: &["f", "file"],
+            ..NONE
+        },
+        begins_with_code: true,
+    },
+    Interpreter {
+        names: &["sed"],
+        options: Options {
+            flags: "nErsuz",
+            long_flags: &[
+                "debug",
+                "follow-symlinks",
+                "in-place",
+                "null-data",
+                "posix",
+                "quiet",
+                "regexp-extended",
+                "sandbox",
+                "separate",
+                "silent",
+                "unbuffered",
+            ],
+            attached: "i",
+            values: &["e", "l", "expression", "line-length"],
+            loads: &["f", "file"],
+            ..NONE
+        },
         begins_with_code: true,
     },
 ];
@@ -107,7 +197,7 @@ const INTERPRETERS: &[Interpreter] = &[
 /// Programs that run the command behind their own options.
 struct Wrapper {
     names: &'static [&'static str],
-    takes_value: &'static [&'static str],
+    options: Options,
     /// Arguments of its own before the command.
     own: usize,
 }
@@ -115,40 +205,74 @@ struct Wrapper {
 const WRAPPERS: &[Wrapper] = &[
     Wrapper {
         names: &["env"],
-        takes_value: &["u", "unset", "C", "chdir", "S", "split-string"],
+        options: Options {
+            flags: "0iv",
+            long_flags: &["debug", "ignore-environment", "null"],
+            values: &["u", "unset", "C", "chdir", "S", "split-string"],
+            ..NONE
+        },
         own: 0,
     },
     Wrapper {
         names: &["timeout"],
-        takes_value: &["k", "kill-after", "s", "signal"],
+        options: Options {
+            flags: "fpv",
+            long_flags: &["foreground", "preserve-status", "verbose"],
+            values: &["k", "kill-after", "s", "signal"],
+            ..NONE
+        },
         own: 1,
     },
     Wrapper {
         names: &["nice"],
-        takes_value: &["n", "adjustment"],
+        options: Options {
+            flags: "0123456789",
+            values: &["n", "adjustment"],
+            ..NONE
+        },
         own: 0,
     },
     Wrapper {
         names: &["ionice"],
-        takes_value: &["c", "class", "n", "classdata"],
+        options: Options {
+            flags: "t",
+            long_flags: &["ignore"],
+            values: &["c", "class", "n", "classdata"],
+            ..NONE
+        },
         own: 0,
     },
     Wrapper {
         names: &["stdbuf"],
-        takes_value: &["i", "input", "o", "output", "e", "error"],
+        options: Options {
+            values: &["i", "input", "o", "output", "e", "error"],
+            ..NONE
+        },
         own: 0,
     },
     Wrapper {
         names: &["time"],
-        takes_value: &["f", "format", "o", "output"],
+        options: Options {
+            flags: "apqv",
+            long_flags: &["append", "portability", "quiet", "verbose"],
+            values: &["f", "format", "o", "output"],
+            ..NONE
+        },
         own: 0,
     },
     Wrapper {
         names: &["nohup", "setsid"],
-        takes_value: &[],
+        options: Options {
+            flags: "cfw",
+            long_flags: &["ctty", "fork", "wait"],
+            ..NONE
+        },
         own: 0,
     },
 ];
+
+/// Names of standard input. What they lead to depends on who asks.
+const INPUT: &[&[u8]] = &[b"-", b"/dev/stdin", b"/dev/fd/0", b"/proc/self/fd/0"];
 
 /// Variables whose value names files that programs load as code.
 const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_AUDIT"];
@@ -156,7 +280,6 @@ const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_
 /// What the search has found so far.
 pub struct Runs<'a> {
     pub root: &'a Root,
-    pub user: &'a User,
     /// Where relative names start.
     pub working: PathBuf,
     /// Where commands are looked for, if that is known.
@@ -167,29 +290,78 @@ pub struct Runs<'a> {
     pub reads_input: bool,
 }
 
-/// An option, if an argument is one, and what is in the same argument behind it.
-enum Argument<'a> {
-    Long(&'a str, Option<&'a str>),
-    Short(&'a str),
+/// One argument, as a program reads it.
+enum Read<'a> {
+    /// These options with their values, of which one argument can have several.
+    Options(Vec<(&'a str, Option<Vec<u8>>)>),
+    /// `--`, after which there are no options.
+    End,
     Plain,
+    NotKnown,
 }
 
-impl<'a> Argument<'a> {
-    fn of(argument: &'a [u8]) -> Self {
+impl Options {
+    /// Takes the next argument too, if that is the value of an option.
+    fn read<'a>(&self, argument: &'a [u8], rest: &mut std::slice::Iter<Vec<u8>>) -> Read<'a> {
         // Options are text.
         let Ok(text) = std::str::from_utf8(argument) else {
-            return Self::Plain;
+            return Read::Plain;
         };
+        if text == "--" {
+            return Read::End;
+        }
         if let Some(long) = text.strip_prefix("--") {
-            return match long.split_once('=') {
-                Some((name, value)) => Self::Long(name, Some(value)),
-                None => Self::Long(long, None),
-            };
+            return self.long(long, rest);
         }
         match text.strip_prefix(['-', '+']) {
-            Some(letters) if !letters.is_empty() => Self::Short(letters),
-            _ => Self::Plain,
+            Some(letters) if !letters.is_empty() => self.short(letters, rest),
+            _ => Read::Plain,
         }
+    }
+
+    fn has_value(&self, option: &str) -> bool {
+        [self.values, self.loads].concat().contains(&option)
+    }
+
+    fn long<'a>(&self, option: &'a str, rest: &mut std::slice::Iter<Vec<u8>>) -> Read<'a> {
+        let (name, value) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value.as_bytes().to_vec())),
+            None => (option, None),
+        };
+        if self.long_flags.contains(&name) || self.code.contains(&name) {
+            Read::Options(vec![(name, None)])
+        } else if self.has_value(name) {
+            Read::Options(vec![(name, value.or_else(|| rest.next().cloned()))])
+        } else {
+            Read::NotKnown
+        }
+    }
+
+    fn short<'a>(&self, letters: &'a str, rest: &mut std::slice::Iter<Vec<u8>>) -> Read<'a> {
+        let mut found = Vec::new();
+        for (at, letter) in letters.char_indices() {
+            let (option, after) = letters[at..].split_at(letter.len_utf8());
+            if self.code.contains(&option) {
+                found.push((option, None));
+                break;
+            } else if self.flags.contains(option) {
+                found.push((option, None));
+            } else if self.next.contains(option) {
+                found.push((option, rest.next().cloned()));
+            } else if self.attached.contains(option) {
+                break;
+            } else if self.has_value(option) {
+                let value = match after {
+                    "" => rest.next().cloned(),
+                    after => Some(after.as_bytes().to_vec()),
+                };
+                found.push((option, value));
+                break;
+            } else {
+                return Read::NotKnown;
+            }
+        }
+        Read::Options(found)
     }
 }
 
@@ -199,9 +371,22 @@ impl Runs<'_> {
         let Some((name, arguments)) = command.split_first() else {
             return;
         };
-        let program = resolve(self.root, name, &self.working, self.path, self.user);
-        let program = program.as_ref().map(|program| program.path.as_path());
-        self.program(name, program, arguments, depth);
+        let program = resolve(self.root, name, &self.working, self.path);
+        if program.path.is_none() && name.contains(&b'/') {
+            // It may be there when it is needed.
+            self.named(name);
+        } else if !program.is_certain && !name.contains(&b'/') {
+            // In the directories that are searched, there may be another by then.
+            self.files.push(Running {
+                file: Found {
+                    path: OsStr::from_bytes(name).into(),
+                    is_certain: false,
+                },
+                version: None,
+                start: Vec::new(),
+            });
+        }
+        self.program(name, program.path.as_deref(), arguments, depth);
     }
 
     /// The same, with the file that this is. If it could not be found, its name still says what it does.
@@ -212,7 +397,7 @@ impl Runs<'_> {
         arguments: &[Vec<u8>],
         depth: usize,
     ) {
-        let first_line = program.and_then(|program| self.file(program)).flatten();
+        let first_line = program.and_then(|program| self.file(program));
         if depth >= DEEPEST {
             return;
         }
@@ -238,30 +423,45 @@ impl Runs<'_> {
         }
     }
 
-    /// Adds a file, if there is one. The words of its first line, if that says what runs it.
-    fn file(&mut self, path: &Path) -> Option<Option<Vec<Vec<u8>>>> {
+    /// Adds a file, also if it is not there. The words of its first line, if that says what runs it.
+    fn file(&mut self, path: &Path) -> Option<Vec<Vec<u8>>> {
         let path = self.working.join(path);
-        let running = self.root.find_running(&path, self.user, &mut self.budget)?;
+        let running = self.root.find_running(&path, &mut self.budget);
         let line = running.start.strip_prefix(b"#!").and_then(|rest| {
             let line = rest.split(|&byte| byte == b'\n').next()?.trim_ascii();
             // The kernel splits it once.
             let mut words = line.splitn(2, |byte| byte.is_ascii_whitespace());
             let program = words.next().filter(|program| !program.is_empty())?;
             let rest = words.next().map(<[u8]>::trim_ascii);
-            Some(
-                [Some(program), rest]
-                    .into_iter()
-                    .flatten()
-                    .map(<[u8]>::to_vec)
-                    .collect(),
-            )
+            let words = [Some(program), rest].into_iter().flatten();
+            Some(words.map(<[u8]>::to_vec).collect())
         });
         self.files.push(running);
-        Some(line)
+        line
+    }
+
+    /// Any of these could be what runs.
+    fn all(&mut self, arguments: &[Vec<u8>]) {
+        self.reads_input = true;
+        for argument in arguments {
+            // Behind an option, it may be the option's value.
+            let value = argument.iter().position(|&byte| byte == b'=');
+            let value = value.map(|at| &argument[at + 1..]);
+            for name in [Some(&argument[..]), value].into_iter().flatten() {
+                let path = self.working.join(OsStr::from_bytes(name));
+                if !name.starts_with(b"-") || self.root.find(&path).is_some() {
+                    self.named(name);
+                }
+            }
+        }
     }
 
     fn named(&mut self, name: &[u8]) {
-        let _ = self.file(Path::new(OsStr::from_bytes(name)));
+        if INPUT.contains(&name) {
+            self.reads_input = true;
+        } else {
+            self.file(Path::new(OsStr::from_bytes(name)));
+        }
     }
 
     pub fn variable(&mut self, name: &str, value: &[u8]) {
@@ -282,53 +482,40 @@ impl Runs<'_> {
         let mut rest = arguments.iter();
         let mut own = wrapper.own;
         while let Some(argument) = rest.next() {
-            let (option, value) = match Argument::of(argument) {
-                Argument::Long("", None) => continue,
-                Argument::Long(name, value) => (name, value),
-                Argument::Short(letters) => {
-                    // The first letter that takes a value has the rest of them for it.
-                    let at = letters.char_indices().find(|(at, letter)| {
-                        wrapper
-                            .takes_value
-                            .contains(&&letters[*at..at + letter.len_utf8()])
-                    });
-                    let Some((at, letter)) = at else {
-                        continue;
-                    };
-                    let (option, value) = letters[at..].split_at(letter.len_utf8());
-                    (option, Some(value).filter(|value| !value.is_empty()))
-                }
-                Argument::Plain => {
+            let options = match wrapper.options.read(argument, &mut rest) {
+                Read::Options(options) => options,
+                Read::End => continue,
+                Read::NotKnown => return self.all(arguments),
+                Read::Plain => {
                     let assignment = std::str::from_utf8(argument).ok();
                     let assignment = assignment.and_then(|text| text.split_once('='));
                     match assignment.filter(|_| wrapper.names == ["env"]) {
                         Some((name, value)) => self.variable(name, value.as_bytes()),
                         None if own > 0 => own -= 1,
                         None => {
-                            let command: Vec<_> =
-                                [argument].into_iter().chain(rest).cloned().collect();
-                            return self.command(&command, depth + 1);
+                            let command = [argument].into_iter().chain(rest).cloned();
+                            return self.command(&command.collect::<Vec<_>>(), depth + 1);
                         }
                     }
                     continue;
                 }
             };
-            if !wrapper.takes_value.contains(&option) {
-                continue;
-            }
-            let value = match value {
-                Some(value) => value.as_bytes().to_vec(),
-                None => rest.next().cloned().unwrap_or_default(),
-            };
-            match option {
-                "S" | "split-string" => {
-                    let words = value.split(u8::is_ascii_whitespace);
-                    let words = words.filter(|word| !word.is_empty()).map(<[u8]>::to_vec);
-                    let all: Vec<_> = words.chain(rest.cloned()).collect();
-                    return self.wrapped(wrapper, &all, depth);
+            for (option, value) in options {
+                let value = value.unwrap_or_default();
+                match option {
+                    "S" | "split-string" => {
+                        // Its quotes and variables are not worked out.
+                        if value.iter().any(|byte| b"'\"\\$#".contains(byte)) {
+                            return self.all(arguments);
+                        }
+                        let words = value.split(u8::is_ascii_whitespace);
+                        let words = words.filter(|word| !word.is_empty()).map(<[u8]>::to_vec);
+                        let all: Vec<_> = words.chain(rest.cloned()).collect();
+                        return self.wrapped(wrapper, &all, depth);
+                    }
+                    "C" | "chdir" => self.working.push(OsStr::from_bytes(&value)),
+                    _ => {}
                 }
-                "C" | "chdir" => self.working.push(OsStr::from_bytes(&value)),
-                _ => {}
             }
         }
     }
@@ -336,52 +523,34 @@ impl Runs<'_> {
     fn interpreted(&mut self, kind: &Interpreter, arguments: &[Vec<u8>]) {
         let mut rest = arguments.iter();
         while let Some(argument) = rest.next() {
-            match Argument::of(argument) {
-                Argument::Long("", None) => {
-                    if let Some(script) = rest.next().filter(|_| !kind.begins_with_code) {
-                        return self.named(script);
-                    }
-                    break;
-                }
-                Argument::Long(name, _) if kind.code.contains(&name) => return,
-                Argument::Long(name, value) => {
-                    let takes_value =
-                        kind.loads.contains(&name) || kind.takes_value.contains(&name);
-                    let value = match value {
-                        None if takes_value => rest.next().map(Vec::as_slice),
-                        value => value.map(str::as_bytes),
-                    };
-                    if let Some(value) = value.filter(|_| kind.loads.contains(&name)) {
-                        self.named(value);
-                    }
-                }
-                Argument::Short(letters) => {
-                    for (at, letter) in letters.char_indices() {
-                        let (_, value) = letters.split_at(at + letter.len_utf8());
-                        let letter = &letters[at..at + letter.len_utf8()];
-                        if kind.code.contains(&letter) {
-                            return;
-                        }
-                        let is_loaded = kind.loads.contains(&letter);
-                        if is_loaded || kind.takes_value.contains(&letter) {
-                            let value = match value {
-                                "" => rest.next().map(Vec::as_slice),
-                                value => Some(value.as_bytes()),
-                            };
-                            if let Some(value) = value.filter(|_| is_loaded) {
-                                self.named(value);
-                            }
-                            break;
-                        }
-                    }
+            match kind.options.read(argument, &mut rest) {
+                Read::NotKnown => return self.all(arguments),
+                Read::Options(options) => {
+                    let is_code = |(option, _): &(&str, _)| kind.options.code.contains(option);
+                    let has_code = options.iter().any(is_code);
                     // `sh -s` has arguments for the script at its input.
-                    if kind.names.contains(&"sh") && letters.contains('s') {
+                    let is_input = kind.names.contains(&"sh")
+                        && !has_code
+                        && options.iter().any(|(option, _)| *option == "s");
+                    for (option, value) in options {
+                        if let Some(value) = value.filter(|_| kind.options.loads.contains(&option))
+                        {
+                            self.named(&value);
+                        }
+                    }
+                    if has_code {
+                        return;
+                    }
+                    if is_input {
                         break;
                     }
                 }
-                Argument::Plain if argument == b"-" => break,
-                Argument::Plain if kind.begins_with_code => return,
-                Argument::Plain => return self.named(argument),
+                Read::End => match rest.next().filter(|_| !kind.begins_with_code) {
+                    Some(script) => return self.named(script),
+                    None => break,
+                },
+                Read::Plain if kind.begins_with_code => return,
+                Read::Plain => return self.named(argument),
             }
         }
         self.reads_input |= !kind.begins_with_code;
@@ -411,13 +580,8 @@ mod tests {
         write("script", &format!("#!{}/python3 -u\n", place.display()));
         write("by-env", "#!/usr/bin/env -S bash -x\n");
         let root = Root::of(std::process::id()).unwrap();
-        let user = User {
-            uid: rustix::process::geteuid().as_raw(),
-            groups: vec![],
-        };
         let mut runs = Runs {
             root: &root,
-            user: &user,
             working: place.clone(),
             path: Some("/usr/bin:/bin"),
             budget: Budget::new(),
@@ -448,6 +612,12 @@ mod tests {
             ("bash --rcfile b -- a data", &["b", "a"]),
             ("bash --init-file=b a", &["b", "a"]),
             ("perl -w -I data a b", &["a"]),
+            // `-i` takes nothing from the next argument, and `-o` nothing from its own.
+            ("perl -i a data", &["a"]),
+            ("perl -pi.bak -e s/x/y/ data", &[]),
+            ("perl -0777 -Mstrict a data", &["a"]),
+            ("bash -oe pipefail a data", &["a"]),
+            ("sh /dev/stdin a", &[]),
             ("perl -ne print data", &[]),
             ("sed -i s/x/y/ data", &[]),
             ("sed -f a data", &["a"]),
@@ -463,11 +633,47 @@ mod tests {
             ("bash -lc ./a", &[]),
             ("make -f a", &[]),
         ] {
+            let is_input = line.contains("stdin");
             assert_eq!(
                 runs(line),
-                (expected.iter().map(|&name| name.into()).collect(), false),
+                (expected.iter().map(|&name| name.into()).collect(), is_input),
                 "{line}"
             );
+        }
+    }
+
+    /// Only the first of these is known not to be the script.
+    #[test]
+    fn with_an_option_that_is_not_known_everything_counts() {
+        for line in [
+            "bash --new a data",
+            "bash -xZ a data",
+            "zsh -f a data",
+            "python3 --new=a data",
+            "node --inspect a data",
+            "perl -0x41ne a data",
+            "env --new a data",
+            "env -S 'a' data",
+            "timeout -Z 5 a data",
+        ] {
+            let (files, reads_input) = runs(line);
+            for name in ["a", "data"] {
+                let is_there = files.iter().any(|file| file == name);
+                assert!(is_there || line.contains("'a'"), "{line}: {files:?}");
+            }
+            assert!(reads_input, "{line}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_there_counts_too() {
+        for line in [
+            "./gone data",
+            "bash gone data",
+            "env -C . ./gone",
+            "nice perl -w gone",
+        ] {
+            assert_eq!(runs(line).0, ["gone"], "{line}");
         }
     }
 
@@ -478,6 +684,7 @@ mod tests {
             ("bash -x", true),
             ("sh -s a", true),
             ("env bash -", true),
+            ("bash /dev/stdin", true),
             ("bash a", false),
             ("bash -c true", false),
             ("cat", false),
@@ -493,13 +700,8 @@ mod tests {
         let place = directory.path().canonicalize().unwrap().join("loop");
         fs::write(&place, format!("#!{}\n", place.display())).unwrap();
         let root = Root::of(std::process::id()).unwrap();
-        let user = User {
-            uid: rustix::process::geteuid().as_raw(),
-            groups: vec![],
-        };
         let mut runs = Runs {
             root: &root,
-            user: &user,
             working: "/".into(),
             path: None,
             budget: Budget::new(),

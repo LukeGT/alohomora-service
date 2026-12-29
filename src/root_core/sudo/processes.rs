@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io, os::unix::ffi::OsStrExt, path::Path};
 use alohomora_protocol::{ChainEnd, Process, Requester, Spoof};
 use serde::{Deserialize, Serialize};
 
-use super::{accounts::Account, files::User};
+use super::accounts::Account;
 use crate::{
     caller_command::other_executable,
     process_tree::{self, ProcTree, MAX_ANCESTOR_DEPTH},
@@ -13,26 +13,12 @@ use crate::{
 };
 
 /// Who started the process, whoever it runs as.
-pub fn user(pid: u32) -> io::Result<User> {
+pub fn real_uid(pid: u32) -> io::Result<u32> {
     let path = ProcTree::system().pid_dir(pid).join("status");
     let status = std::fs::read_to_string(path)?;
-    let numbers = |name: &str| -> io::Result<Vec<u32>> {
-        let line = status.lines().find_map(|line| line.strip_prefix(name));
-        let line = line.ok_or(io::ErrorKind::InvalidData)?;
-        let numbers = line.split_whitespace().map(|number| {
-            let number = number.parse();
-            number.map_err(|_| io::ErrorKind::InvalidData.into())
-        });
-        numbers.collect()
-    };
-    // The real one comes first.
-    let real = |numbers: Vec<u32>| numbers.first().copied().ok_or(io::ErrorKind::InvalidData);
-    let mut groups = numbers("Groups:")?;
-    groups.push(real(numbers("Gid:")?)?);
-    Ok(User {
-        uid: real(numbers("Uid:")?)?,
-        groups,
-    })
+    let line = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+    let real = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
+    real.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// What gives a process away that pretends to be another. The kernel tells only root without a sandbox.

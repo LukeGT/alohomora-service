@@ -19,6 +19,6 @@ Each sudo starts `/usr/local/lib/alohomora/alohomora-sudo`, which asks the root 
 > [!WARNING]
 > **Approving a program or script that a user can change means trusting that user**, and everything that runs as that user. The phone warns "can change after you approve". Alohomora looks again when the approval arrives, and refuses if a file that will run has changed. That catches accidents. It does not stop somebody who tries, who can stop sudo after that check, change the file, and let sudo go on.
 
-**If the user can make the name of a command mean another program**, for example through a link in a directory of their own, the phone shows the name as it was typed, with the same warning. sudo has found its command before Alohomora is asked, and does not tell which file that is.
+**The phone shows the path of a command only if it is proven that nobody but root can change what is there**, or anything on the way to it. Otherwise it shows the name as it was typed, with the same warning. sudo has found its command before Alohomora is asked, and does not tell which file that is.
 
 `test_sudo.py` tests all of this with the real sudo. **Only for a throwaway virtual machine** named `alohomora-throwaway`.

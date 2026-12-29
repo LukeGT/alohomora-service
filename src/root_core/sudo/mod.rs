@@ -120,7 +120,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
             let mut typed = Zeroizing::new(vec![0; length]);
             timeout(SAY_TIMEOUT, reader.read_exact(&mut typed)).await??;
             let process = sudo_of(&helper?, sudo)?;
-            let uid = processes::user(sudo)?.uid;
+            let uid = processes::real_uid(sudo)?;
             let end = passwords.check(uid, typed).await;
             // It was for this sudo and for no other.
             let end = if process.is_running() {

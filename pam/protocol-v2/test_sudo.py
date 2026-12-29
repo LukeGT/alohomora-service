@@ -502,6 +502,37 @@ def the_command_as_typed():
             assert "hostile" in sudo.shown or "refused" in sudo.shown, sudo.shown
         print(f"    {command}: another program than the one that ran was found {won} times of 10")
         assert won, "the attack itself does not work any more"
+    # The same with a program that is gone when the helper looks: one that was found first in a
+    # directory where anybody can put something, and one that was typed.
+    sudoers = pathlib.Path("/etc/sudoers")
+    original = sudoers.read_text()
+    vanish = f"""
+        cp {HOME}/evil/id {{0}}; {{1}} & sudo=$!
+        until read -r helper _ < /proc/$sudo/task/$sudo/children; [ -n "$helper" ]; do :; done 2> /dev/null
+        kill -STOP $helper; rm {{0}}; kill -CONT $helper; wait $sudo"""
+    cases = [
+        ("/tmp/id", "sudo id", "id", {"PATH": "/tmp:/usr/bin"}),
+        (f"{HOME}/tool", f"sudo {HOME}/tool", f"{HOME}/tool", {}),
+    ]
+    try:
+        sudoers.write_text("".join(line for line in original.splitlines(True) if "secure_path" not in line))
+        for file, command, typed, env in cases:
+            the_phone("hold")
+            sudo = Sudo("export PATH; " + vanish.format(file, command), terminal=False, env=env)
+            request = sudo.request()
+            equal((request["command"], request["changeable"][0]), (typed, typed))
+            print(f"    {command}: now {request['command_target']}")
+            os.kill(processes("sudo")[0], signal.SIGTERM)
+            sudo.ends()
+    finally:
+        sudoers.write_text(original)
+    # A script that is not there yet.
+    sudo = Sudo("sudo bash ~/later.sh")
+    request = sudo.request()
+    equal(request["changeable"], [f"{HOME}/later.sh"])
+    sudo.shows("reached your phone")
+    sudo.types("\x03")
+    sudo.ends()
     # A name that is certain is shown as what it is.
     the_phone("approve")
     sudo = Sudo("sudo id -u")

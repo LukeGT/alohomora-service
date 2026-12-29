@@ -17,7 +17,13 @@ use std::{io::Read, os::fd::AsFd, os::unix::net::UnixStream, sync::Arc};
 use rustix::process::{geteuid, Uid};
 use tokio::net::UnixListener;
 
-use super::{processes::*, reading::Reading, report::Report, serve};
+use super::{
+    processes::*,
+    reading::Reading,
+    report::Report,
+    serve,
+    sudoers::{SecurePath, Sudoers},
+};
 use crate::{
     root_core::{
         requests::{text, Requests, Settings},
@@ -60,7 +66,12 @@ impl Waiting {
         while name() != b"bash\n" {
             std::thread::yield_now();
         }
-        Reading::of(self.pid()).unwrap()
+        // As it is on most machines. Only root can read what it is here.
+        let sudoers = Sudoers {
+            secure_path: SecurePath::Set("/usr/local/sbin:/usr/sbin:/usr/bin".into()),
+            grace_seconds: 0,
+        };
+        Reading::with(self.pid(), &sudoers).unwrap()
     }
 
     fn request(&self) -> Sudo {
@@ -111,7 +122,7 @@ fn it_reads_who_asks_for_what() {
 
     let uid = rustix::process::getuid().as_raw();
     let requester = requester(sudo.pid(), uid, &disguises(sudo.pid()));
-    assert_eq!(user(sudo.pid()).unwrap().uid, uid);
+    assert_eq!(real_uid(sudo.pid()).unwrap(), uid);
     assert_eq!(requester.uid, uid);
     assert_eq!(requester.chain[0].pid, sudo.pid());
     // It is no sudo, and that shows.
@@ -201,14 +212,17 @@ fn fifty_thousand_files_are_read_in_time() {
     let report = Report::of(sudo.pid()).unwrap();
     println!("the report took {:?}", start.elapsed());
     let start = std::time::Instant::now();
-    assert_eq!(sudo.read().seen(), report.seen);
+    assert_eq!(Reading::of(sudo.pid()).unwrap().seen(), report.seen);
     println!("the second check took {:?}", start.elapsed());
 
     let (_, request) = report.check().unwrap();
     let omitted = request.omitted_arguments.as_ref().unwrap();
     assert_eq!(request.argv.len() + omitted.count as usize, 50_002);
+    // Without root, it is not known where sudo looks for `rm`, which then is listed too.
+    let command = usize::from(request.changeable_files[0] == b"rm");
     assert_eq!(request.changeable_files.len(), 32);
-    assert_eq!(request.omitted_changeable_files, 50_000 - 32);
+    let omitted = request.omitted_changeable_files as usize;
+    assert_eq!(omitted, 50_000 - 32 + command);
     assert!(request.encoded_len() < 180 * 1024);
 }
 
@@ -358,6 +372,44 @@ fn other_arguments_and_another_directory_are_something_else() {
             ("nothing", &|| (), true),
             ("the directory", &replace, false),
         ],
+    );
+}
+
+/// What is not there now may have been there when sudo looked, or may be when the command runs.
+#[test]
+fn what_is_not_there_is_listed() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let listed = |name: &str, arguments: &[&str]| {
+        let sudo = Waiting::start(&place, Stdio::null(), name, arguments);
+        let request = sudo.request();
+        let own = |path: Vec<u8>| {
+            let path = String::from_utf8(path).unwrap();
+            path.replace(place.to_str().unwrap(), "~")
+        };
+        let files = request.changeable_files.into_iter().map(own);
+        (
+            request.resolved_command.map(own).unwrap(),
+            files.collect::<Vec<_>>(),
+        )
+    };
+    let own = |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.into()).collect() };
+    let script = place.join("gone.sh");
+    let script = script.to_str().unwrap();
+    let (command, files) = listed("bash", &[script]);
+    assert!(command.ends_with("/bash"), "{command}");
+    assert_eq!(files, own(&["~/gone.sh"]));
+
+    let gone = place.join("gone");
+    let gone = gone.to_str().unwrap();
+    assert_eq!(
+        listed("A=b", &[gone, "x"]),
+        ("~/gone".into(), own(&["~/gone"]))
+    );
+    // sudo looks for it, and does not find it.
+    assert_eq!(
+        listed("A=b", &["no-such-tool"]),
+        ("no-such-tool".into(), own(&["no-such-tool"]))
     );
 }
 

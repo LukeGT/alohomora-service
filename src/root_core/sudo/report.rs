@@ -96,7 +96,7 @@ impl Report {
         if (&sudo.argv, &sudo.omitted_arguments) != (&arguments, &omitted) {
             return Err(io::Error::other("the report has other arguments"));
         }
-        let uid = processes::user(self.sudo)?.uid;
+        let uid = processes::real_uid(self.sudo)?;
         Ok((processes::requester(self.sudo, uid, &self.disguises), sudo))
     }
 }
