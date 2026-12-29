@@ -136,7 +136,7 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
         Ask::Pair {
             host_name,
             replaces,
-            password,
+            by_password,
         } => {
             if let Some(old) = &replaces {
                 let Device::Phone { .. } = store.device(old)? else {
@@ -145,16 +145,18 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             }
             // There has to be one, whoever approves.
             store.emergency_device()?;
-            let approver = if let Some(typed) = password {
-                let (device, master) = open_emergency(store, Passphrase::new(typed.0)).await?;
-                Approver::BackupPassword(device, master)
+            let approver = if by_password {
+                Approver::BackupPassword
             } else {
                 phones(store, replaces)?;
                 Approver::Phone
             };
             pair(host_name, replaces, approver).await?
         }
-        Ask::Code(code) => Reply::Code(tasks.code(code).await),
+        Ask::Code { digits, password } => {
+            let password = password.map(|typed| Passphrase::new(typed.0));
+            Reply::Code(tasks.code(digits, password).await)
+        }
         Ask::Status => Reply::Status(tasks.progress().await.map(|(task, progress)| Standing {
             task,
             step: progress.step,

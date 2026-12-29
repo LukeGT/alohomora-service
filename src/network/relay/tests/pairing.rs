@@ -389,18 +389,17 @@ async fn the_backup_password_pairs_a_phone_when_all_are_lost(kind: Kind) {
     world
         .fails(&["backup-password"], "pair --backup-password")
         .await;
-    let words = ["pair", "--backup-password"];
+    let text = world.says(&["pair", "--backup-password"]).await;
+    print("sudo alohomora pair --backup-password", &text);
+    let mut joined = world.joins(&phone, &link_in(&text)).await;
+    let words = ["code", &joined.code];
+    world.fails(&words, "No backup password was given").await;
     let end = runs_with("something else\n", &words, &world.commands).await;
     let error = end.unwrap_err().to_string();
-    assert!(error.contains("not the backup password"), "{error}");
-    world.stands(Exit::Nothing, "No phone is paired").await;
-
+    assert!(error.contains("The pairing goes on"), "{error}");
     let said = runs_with(&format!("{PASSPHRASE}\n"), &words, &world.commands).await;
     let text = said.unwrap().text;
-    print("sudo alohomora pair --backup-password", &text);
     assert!(!text.contains(PASSPHRASE));
-    let mut joined = world.joins(&phone, &link_in(&text)).await;
-    let text = world.says(&["code", &joined.code]).await;
     print("sudo alohomora code 123456", &text);
     joined.confirms(&world).await;
     let text = world.stands(Exit::Done, "Approved by: Emergency.").await;
@@ -421,12 +420,12 @@ async fn a_wrong_code_ends_it_wherever_it_is_typed(kind: Kind) {
     world.stands(Exit::Failed, why).await;
     assert!(joined.session.next().await.is_none());
 
-    let words = ["pair", "--backup-password"];
-    let said = runs_with(PASSPHRASE, &words, &world.commands).await;
-    let mut joined = world.joins(&phone, &link_in(&said.unwrap().text)).await;
-    world
-        .fails(&["code", &wrong(&joined.code)], "nothing was paired")
-        .await;
+    let link = world.link(&["pair", "--backup-password"]).await;
+    let mut joined = world.joins(&phone, &link).await;
+    let words = ["code", &wrong(&joined.code)];
+    let end = runs_with(PASSPHRASE, &words, &world.commands).await;
+    let error = end.unwrap_err().to_string();
+    assert!(error.contains("nothing was paired"), "{error}");
     world.stands(Exit::Failed, "not the code").await;
     // The right one comes too late.
     world.fails(&["code", &joined.code], "Nothing waits").await;
@@ -578,9 +577,11 @@ async fn a_phone_replaces_another_one(kind: Kind) {
     // The only other phone is the one that goes, so it cannot approve.
     let words = ["pair", "--replaces", "Phone", "--backup-password"];
     world.fails(&words[..3], "--backup-password").await;
-    let said = runs_with(PASSPHRASE, &words, &world.commands).await;
-    let mut joined = world.joins(&phone, &link_in(&said.unwrap().text)).await;
-    world.says(&["code", &joined.code]).await;
+    let mut joined = world.joins(&phone, &world.link(&words).await).await;
+    let words = ["code", &joined.code];
+    runs_with(PASSPHRASE, &words, &world.commands)
+        .await
+        .unwrap();
     joined.confirms(&world).await;
     world.stands(Exit::Done, "Done").await;
     assert!(old.next().await.is_none());

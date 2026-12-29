@@ -54,6 +54,11 @@ impl Console {
         })
     }
 
+    /// Whether somebody is there to type it once more.
+    pub fn can_ask_again(&self) -> bool {
+        self.input.as_fd().is_terminal()
+    }
+
     pub fn say(&self, text: &str) -> io::Result<()> {
         writeln!(&self.output, "{text}")
     }

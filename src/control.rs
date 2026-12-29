@@ -41,15 +41,17 @@ pub enum Ask {
     Devices,
     /// Starts pairing the first phone. [`Reply::Link`]
     SetUp { host_name: String },
-    /// Starts pairing another one, which a phone approves, or this backup password. [`Reply::Link`]
-    /// or [`Reply::WrongPassword`]
+    /// Starts pairing another one, which a phone approves, or the backup password. [`Reply::Link`]
     Pair {
         host_name: String,
         replaces: Option<DeviceId>,
+        by_password: bool,
+    },
+    /// What the new phone shows, and the backup password once it is asked for. [`Reply::Code`]
+    Code {
+        digits: String,
         password: Option<Typed>,
     },
-    /// What the new phone shows. [`Reply::Code`]
-    Code(String),
     /// [`Reply::Status`]
     Status,
     /// Asks the phones for a new backup password. [`Reply::Done`]

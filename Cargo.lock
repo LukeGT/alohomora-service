@@ -113,6 +113,7 @@ dependencies = [
  "protox",
  "thiserror",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]

@@ -71,13 +71,13 @@ struct Pair {
     /// the phone that the new one replaces: its name, or the start of its id
     #[argh(option)]
     replaces: Option<String>,
-    /// approve with the backup password and not with a phone. It is asked for, or read from standard
-    /// input
+    /// approve with the backup password and not with a phone. `alohomora code` then asks for it
     #[argh(switch)]
     backup_password: bool,
 }
 
-/// Pass on the code that the new phone shows.
+/// Pass on the code that the new phone shows. If the backup password is needed as well, it is asked for,
+/// or read from standard input.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "code")]
 struct Code {
@@ -126,7 +126,12 @@ struct Approve {
 pub enum ToolError {
     #[error("Run this command with sudo.")]
     NotRoot,
-    #[error("The Alohomora service does not answer. See: systemctl status alohomora-core")]
+    #[error(
+        "The Alohomora service is not running, so nothing was done.\n\
+         Start it: sudo systemctl start alohomora-core\n\
+         If it does not start, this says why: sudo journalctl -u alohomora-core -n 20\n\
+         If there is no such service, Alohomora is not installed yet. Install it first."
+    )]
     NoCore,
     #[error("The Alohomora service stopped. Try again. See: systemctl status alohomora-core")]
     CoreGone,
@@ -216,7 +221,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
         Command::Pair(pair) => start_pairing(&mut core, console, pair)
             .await
             .map(Into::into),
-        Command::Code(Code { digits }) => code(&mut core, &digits).await.map(Into::into),
+        Command::Code(Code { digits }) => code(&mut core, console, &digits).await.map(Into::into),
         Command::Status(AskStatus {}) => status(&mut core, console).await,
         Command::BackupPassword(NewPassword {}) => {
             core.ask(&Ask::NewPassword).await?;
@@ -241,6 +246,9 @@ const HOW_FAR: &str = "To see how far it is, run: sudo alohomora status";
 /// What to do with the code of the new phone.
 const CODE_HERE: &str = "The phone then shows a code of 6 digits. Within 15 minutes, run:\n  \
                          sudo alohomora code <the 6 digits>";
+const CODE_AND_PASSWORD: &str =
+    "The phone then shows a code of 6 digits. Within 15 minutes, run this, which then asks for your \
+     backup password:\n  sudo alohomora code <the 6 digits>";
 const CODE_ON_PHONE: &str = "The phone then shows a code of 6 digits. Within 15 minutes, open the \
                              request on a phone that is paired already, and type the code there.\n\
                              To see how far it is, run: sudo alohomora status";
@@ -263,33 +271,40 @@ async fn start_pairing(
 ) -> Result<String, ToolError> {
     let phones = core.devices().await?.phones;
     let replaces = replaces.map(|phone| find(&phones, &phone)).transpose()?;
-    let password = if backup_password {
-        Some(Typed(console.password("Your backup password:").await?))
-    } else {
-        None
-    };
     let next = if backup_password {
-        CODE_HERE
+        CODE_AND_PASSWORD
     } else {
         CODE_ON_PHONE
     };
     let ask = Ask::Pair {
         host_name: name.unwrap_or_else(own_name),
         replaces,
-        password,
+        by_password: backup_password,
     };
     let link = link(core, &ask).await?;
     Ok(show::invitation(&link, console.width, next))
 }
 
-async fn code(core: &mut Core, digits: &[String]) -> Result<String, ToolError> {
-    let code: String = digits.concat().split_whitespace().collect();
-    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<String, ToolError> {
+    let digits: String = digits.concat().split_whitespace().collect();
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         // Not even a wrong code, which would end the pairing.
         return Err(failed("The code has 6 digits. Nothing was done."));
     }
-    let Reply::Code(answer) = core.ask(&Ask::Code(code)).await? else {
-        return Err(ToolError::OutOfPlace);
+    let mut password = None;
+    let answer = loop {
+        let digits = digits.clone();
+        let Reply::Code(answer) = core.ask(&Ask::Code { digits, password }).await? else {
+            return Err(ToolError::OutOfPlace);
+        };
+        let question = match answer {
+            CodeAnswer::NeedsPassword => "The code is right. Your backup password:",
+            CodeAnswer::WrongPassword { tries_left: 1.. } if console.can_ask_again() => {
+                "That is not the backup password. Try again:"
+            }
+            answer => break answer,
+        };
+        password = Some(Typed(console.password(question).await?));
     };
     match answer {
         CodeAnswer::Right {
@@ -314,6 +329,17 @@ async fn code(core: &mut Core, digits: &[String]) -> Result<String, ToolError> {
             "The code is wrong, so nothing was paired. If you typed what your own phone shows, \
              somebody else may have opened the link. Start again with a new one.",
         )),
+        CodeAnswer::WrongPassword { tries_left: 0 } => Err(failed(
+            "That is not the backup password, for the last time. Nothing was paired. To start again, \
+             run: sudo alohomora pair --backup-password",
+        )),
+        CodeAnswer::NeedsPassword | CodeAnswer::WrongPassword { .. } => Err(failed(
+            "That is not the backup password. The pairing goes on, so run the same command again.",
+        )),
+        CodeAnswer::NotChecked(why) => Err(failed(format!(
+            "The backup password could not be checked: {}. The pairing goes on, so try again.",
+            show::escape(why.as_bytes())
+        ))),
         CodeAnswer::TooEarly => Err(failed(
             "No phone has opened the link yet, so there is no code. The pairing goes on.",
         )),

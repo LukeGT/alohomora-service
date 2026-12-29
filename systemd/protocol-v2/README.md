@@ -14,6 +14,7 @@
 - `ALOHOMORA_RELAY` is the relay's host name. The core names it in its proof and tells the network process, which has no setting of its own.
 - `ALOHOMORA_LINK_HOST` is the host name in the QR code's link, which opens the app.
 - **The `alohomora` command** talks to the core through `/run/alohomora/core.sock`, which only root can reach. `sudo alohomora setup` pairs the first phone, on which the user chooses the backup password. `alohomora --help` lists the rest. No command waits or needs a terminal, so an agent can run them.
+- **After a setup, `alohomora status` warns if the user who ran it can use sudo without a password** (`NOPASSWD` or `!authenticate`). It says nothing if it finds nothing, which proves nothing: it does not look at other users, at other ways to become root such as the group `docker`, or at whether PAM is set up to ask Alohomora.
 - `ALOHOMORA_APP_CERTIFICATE` is optional: SHA-256 of the app's signing certificate. Without it, pairing does not check who signed the app.
 - `ALOHOMORA_REQUESTS_PER_MINUTE` and `ALOHOMORA_REQUEST_LIFETIME_SECONDS` are optional; `src/bin/alohomora_core.rs` describes them.
 - The local key must be sealed with the name `local_key` (`systemd-creds encrypt --name=local_key`), or it does not unseal.

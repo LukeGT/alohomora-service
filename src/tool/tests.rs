@@ -134,8 +134,12 @@ async fn the_backup_password_is_typed_without_being_shown() {
 #[tokio::test]
 async fn it_says_what_to_do_without_a_core_or_a_password() {
     let nowhere = Path::new("/nonexistent/socket");
-    let end = runs(&["devices"], nowhere).await;
-    assert!(end.unwrap_err().to_string().contains("systemctl status"));
+    for command in ["setup", "devices"] {
+        let text = runs(&[command], nowhere).await.unwrap_err().to_string();
+        for part in ["is not running", "systemctl start", "Install it first"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
     let (reader, writer) = rustix::pipe::pipe().unwrap();
     drop(writer);
     let file = std::fs::File::open("/dev/null").unwrap();

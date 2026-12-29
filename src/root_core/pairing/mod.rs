@@ -58,6 +58,8 @@ use crate::boundary::{FirebaseId, Payload, PhonePin, RelayName};
 /// Making the phone's key can take half a minute of the first.
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_WRONG_PROOFS: u32 = 3;
+/// More than anybody needs who knows it.
+const MAX_WRONG_PASSWORDS: u32 = 5;
 /// For a device's name and model, and for the host's name.
 pub const MAX_NAME_BYTES: usize = 256;
 
@@ -93,16 +95,15 @@ pub enum Approver {
     First,
     /// Another phone, on which the code is typed.
     Phone,
-    /// The backup password, which was typed before, and the code. It is this device that approves, and
-    /// this is the key that it opened.
-    BackupPassword(DeviceId, MasterKey),
+    /// The backup password, which is typed after the code. So no master key waits for a phone.
+    BackupPassword,
 }
 
 impl Approver {
     pub fn task(&self) -> Task {
         match self {
             Self::First => Task::FirstPhone,
-            Self::Phone | Self::BackupPassword(..) => Task::Phone,
+            Self::Phone | Self::BackupPassword => Task::Phone,
         }
     }
 }
@@ -145,6 +146,8 @@ pub enum PairingError {
     NotApproved,
     #[error("The new phone did not confirm. Its key does not work, or you cancelled.")]
     TrialFailed,
+    #[error("The backup password was wrong too often.")]
+    WrongPasswords,
     #[error("The backup password was too weak.")]
     WeakPassword,
     #[error("Another command took its place.")]
@@ -307,11 +310,12 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         let mut guest = self.claim(run, secret).await?;
         let approved = match approver {
             Approver::First => {
-                run.until_code(&mut guest).await?;
+                self.until_code(run, &mut guest, false).await?;
                 Approved::First
             }
-            Approver::BackupPassword(device, master) => {
-                run.until_code(&mut guest).await?;
+            Approver::BackupPassword => {
+                let opened = self.until_code(run, &mut guest, true).await?;
+                let (device, master) = opened.ok_or(PairingError::WrongCode)?;
                 Approved::By(device, master)
             }
             Approver::Phone => {
@@ -339,8 +343,8 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         let (link, connection, request) = loop {
             let (link, event) = tokio::select! {
                 event = run.window.recv() => event.ok_or(PairingError::Lost)?,
-                Some((_, reply)) = run.codes.recv() => {
-                    let _ = reply.send(CodeAnswer::TooEarly);
+                Some(given) = run.codes.recv() => {
+                    let _ = given.reply.send(CodeAnswer::TooEarly);
                     continue;
                 }
             };
@@ -403,6 +407,59 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         })
     }
 
+    /// Steps 5a and 5c: the code comes from whoever ran the command, and with `takes_password` the
+    /// backup password too. The code is looked at first, and a wrong one ends it whatever comes with it.
+    async fn until_code(
+        &self,
+        run: &mut Run<'_>,
+        guest: &mut Guest,
+        takes_password: bool,
+    ) -> Result<Option<(DeviceId, MasterKey)>, PairingError> {
+        run.say(Step::Code(guest.shown.clone()));
+        let mut tries_left = MAX_WRONG_PASSWORDS;
+        loop {
+            let GivenCode {
+                code,
+                password,
+                reply,
+            } = tokio::select! {
+                event = run.window.recv() => {
+                    guest.hear(event.ok_or(PairingError::Lost)?).await?;
+                    continue;
+                }
+                Some(given) = run.codes.recv() => given,
+            };
+            if code != guest.code.as_str() {
+                let _ = reply.send(CodeAnswer::Wrong);
+                return Err(PairingError::WrongCode);
+            }
+            if !takes_password {
+                let _ = reply.send(run.right(guest));
+                return Ok(None);
+            }
+            let Some(password) = password else {
+                let _ = reply.send(CodeAnswer::NeedsPassword);
+                continue;
+            };
+            match open_emergency(&self.store, password).await {
+                Ok(opened) => {
+                    let _ = reply.send(run.right(guest));
+                    return Ok(Some(opened));
+                }
+                Err(StoreError::Refused) => {
+                    tries_left -= 1;
+                    let _ = reply.send(CodeAnswer::WrongPassword { tries_left });
+                    if tries_left == 0 {
+                        return Err(PairingError::WrongPasswords);
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(CodeAnswer::NotChecked(error.to_string()));
+                }
+            }
+        }
+    }
+
     /// Step 5b: the code is typed on another phone.
     async fn until_phone_approves(
         &self,
@@ -449,8 +506,8 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
                 Ok(()) = status.changed() => {
                     run.say(step(*status.borrow_and_update()));
                 }
-                Some((_, reply)) = run.codes.recv() => {
-                    let _ = reply.send(CodeAnswer::OnPhone(asked.clone()));
+                Some(given) = run.codes.recv() => {
+                    let _ = given.reply.send(CodeAnswer::OnPhone(asked.clone()));
                 }
             }
         }
@@ -553,28 +610,6 @@ impl Run<'_> {
         }
     }
 
-    /// Steps 5a and 5c: the code comes from whoever ran the command.
-    async fn until_code(&mut self, guest: &mut Guest) -> Result<(), PairingError> {
-        self.say(Step::Code(guest.shown.clone()));
-        loop {
-            tokio::select! {
-                event = self.window.recv() => {
-                    guest.hear(event.ok_or(PairingError::Lost)?).await?;
-                }
-                Some((code, reply)) = self.codes.recv() => {
-                    let is_right = code == guest.code.as_str();
-                    let answer = if is_right {
-                        self.right(guest)
-                    } else {
-                        CodeAnswer::Wrong
-                    };
-                    let _ = reply.send(answer);
-                    return is_right.then_some(()).ok_or(PairingError::WrongCode);
-                }
-            }
-        }
-    }
-
     /// Step 7: what the new phone returns, checked as far as that goes without the store.
     async fn until_confirmed(&mut self, guest: &mut Guest) -> Result<Confirmed, PairingError> {
         self.say(Step::NewPhone(guest.shown.clone()));
@@ -586,7 +621,7 @@ impl Run<'_> {
                         break message;
                     }
                 }
-                Some((code, reply)) = self.codes.recv() => {
+                Some(GivenCode { code, reply, .. }) = self.codes.recv() => {
                     // Somebody may ask again, not having seen the answer.
                     let is_right = self.takes_code && code == guest.code.as_str();
                     let _ = reply.send(if is_right {
@@ -788,14 +823,10 @@ pub fn is_name(name: &str) -> bool {
 /// The emergency device's id, and the master key that the backup password opened.
 pub async fn open_emergency<D: Disk + Send + Sync + 'static>(
     store: &Arc<Store<D>>,
-    passphrase: Passphrase,
+    password: Passphrase,
 ) -> Result<(DeviceId, MasterKey), StoreError> {
     let store = store.clone();
-    apart(move || {
-        let id = store.emergency_device()?;
-        Ok((id, store.open_emergency(&id, &passphrase)?))
-    })
-    .await
+    apart(move || store.open_with_password(&password)).await
 }
 
 /// If it does not arrive, the phone has gone, which is told by itself.

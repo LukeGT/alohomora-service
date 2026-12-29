@@ -1,11 +1,18 @@
 //! Whether the user can run sudo without a password and without the phone, which would make the phone
 //! useless for it. This only looks, and changes nothing.
+//!
+//! **Finding nothing proves nothing**, so then nothing is said. It does not see:
+//!
+//! - the rules of other users, or a password of root's that somebody knows
+//! - other ways to become root, such as the group `docker`, `polkit`, or a service that runs what the
+//!   user can change
+//! - whether PAM asks Alohomora at all when sudo asks for a password
 
 use std::{io, process::Command};
 
 use super::{show::escape, Console};
 
-/// What to say after a setup, or nothing if all is well.
+/// What to say after a setup. Nothing if nothing was found.
 pub fn warning(console: &Console) -> Vec<String> {
     let Some(caller) = &console.caller else {
         // Root itself needs no sudo.

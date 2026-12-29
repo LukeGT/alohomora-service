@@ -119,6 +119,9 @@ pub enum Device {
     Emergency {
         name: String,
         record: EmergencyRecord,
+        /// Those whose place it took, and all that may have been one of them. None of these counts as
+        /// a backup password any more, wherever its file comes from.
+        outdates: BTreeSet<DeviceId>,
     },
 }
 
@@ -144,6 +147,8 @@ enum StoredDevice {
         name: String,
         #[serde(with = "base64_bytes")]
         record: Vec<u8>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        outdates: BTreeSet<DeviceId>,
     },
 }
 
@@ -223,9 +228,14 @@ impl Device {
                 attestation: phone.attestation.clone(),
                 sealed_master: sealed_master.as_bytes().to_vec(),
             },
-            Self::Emergency { name, record } => StoredDevice::Emergency {
+            Self::Emergency {
+                name,
+                record,
+                outdates,
+            } => StoredDevice::Emergency {
                 name: name.clone(),
                 record: record.to_bytes(),
+                outdates: outdates.clone(),
             },
         })
     }
@@ -265,8 +275,13 @@ impl Device {
                     },
                 })
             }
-            StoredDevice::Emergency { name, record } => Ok(Self::Emergency {
+            StoredDevice::Emergency {
                 name,
+                record,
+                outdates,
+            } => Ok(Self::Emergency {
+                name,
+                outdates,
                 record: EmergencyRecord::from_bytes(&record, least).ok_or_else(damaged)?,
             }),
         }

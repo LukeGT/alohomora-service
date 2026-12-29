@@ -26,6 +26,7 @@ use tokio::{
 use super::{
     disk::Disk,
     ids::DeviceId,
+    keys::Passphrase,
     pairing::{Approver, Pairing, PairingError, Wanted},
     requests::{clock::BootTime, Approval, Ended, NotAsked, Question, Requests, Status},
     store::{apart, Attestation, Device, Replaced, Store},
@@ -106,6 +107,13 @@ pub enum CodeAnswer {
     },
     /// That was the end of it.
     Wrong,
+    /// It is right, and takes the backup password too.
+    NeedsPassword,
+    /// The code is right. Without any tries left, that was the end of it.
+    WrongPassword { tries_left: u32 },
+    /// The code is right, but the store cannot tell whether the password is, for this reason. It does
+    /// no harm.
+    NotChecked(String),
     /// No phone has shown one yet. It does no harm.
     TooEarly,
     /// It belongs on one of these phones. It does no harm.
@@ -115,7 +123,11 @@ pub enum CodeAnswer {
 }
 
 /// A code, and where the answer goes.
-pub type GivenCode = (String, oneshot::Sender<CodeAnswer>);
+pub struct GivenCode {
+    pub code: String,
+    pub password: Option<Passphrase>,
+    pub reply: oneshot::Sender<CodeAnswer>,
+}
 
 struct Running {
     task: Task,
@@ -214,7 +226,7 @@ impl Tasks {
                 };
                 let name = BACKUP_PASSWORD.to_owned();
                 let replaced =
-                    apart(move || store.replace_emergency(&master, name, password)).await;
+                    apart(move || store.replace_emergency(&master, name, &password)).await;
                 let note = match replaced {
                 Ok(Replaced::Old) => None,
                 Ok(Replaced::Unreadable(id)) => Some(format!(
@@ -230,12 +242,19 @@ impl Tasks {
         Ok(())
     }
 
-    pub async fn code(&self, code: String) -> CodeAnswer {
+    pub async fn code(&self, code: String, password: Option<Passphrase>) -> CodeAnswer {
         // Not while it is judged, so that `status` need not wait.
         let codes = self.0.lock().await.as_ref().map(|own| own.codes.clone());
         let (reply, answer) = oneshot::channel();
         let is_sent = match codes {
-            Some(codes) => codes.send((code, reply)).await.is_ok(),
+            Some(codes) => {
+                let given = GivenCode {
+                    code,
+                    password,
+                    reply,
+                };
+                codes.send(given).await.is_ok()
+            }
             None => false,
         };
         if !is_sent {
@@ -305,8 +324,7 @@ fn ids_to_look_at(ids: &[DeviceId]) -> Option<String> {
         .collect::<String>();
     (!ids.is_empty()).then(|| {
         format!(
-            "Some devices cannot be read, and one of them may be the old password, which could work \
-             again. Remove them, and pair again the phones among them:{commands}"
+            "Some devices cannot be read, and one of them may be the old password. Remove them, and pair again the phones among them:{commands}"
         )
     })
 }

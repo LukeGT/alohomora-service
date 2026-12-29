@@ -18,10 +18,12 @@ const SALT_LEN: usize = 16;
 pub struct Passphrase(Zeroizing<String>);
 
 impl Passphrase {
-    /// One that somebody typed to approve something.
+    /// One that somebody typed to approve something. **This is the only way in**, so that it is
+    /// treated alike wherever it is typed: `canonical_backup_password` of the protocol's repository
+    /// makes the form in which it counts.
     #[allow(clippy::needless_pass_by_value)]
     pub fn new(typed: Zeroizing<String>) -> Self {
-        Self(Zeroizing::new(canonical_backup_password(&typed)))
+        Self(canonical_backup_password(&typed))
     }
 
     /// One that a phone chose. `None` if it is too weak, whatever the phone thought of it.

@@ -48,7 +48,7 @@ use super::{
     keys::{Argon2Cost, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey, Passphrase},
     Result, StoreError,
 };
-use folder::{Folder, Items, PushAddressId, RecordId};
+use folder::{is_emergency, Folder, Items, PushAddressId, RecordId};
 use records::PushAddress;
 use sealing::{HostKeys, ItemRecord};
 
@@ -259,7 +259,9 @@ impl<D: Disk> Store<D> {
 
     /// Whatever cannot be finished is one of [`Self::problems`]. The old device stays refused.
     fn finish_replacements(&self) {
-        if let Err(error) = self.folder().finish_replacements(&self.keys) {
+        let folder = self.folder();
+        let finished = folder.finish_replacements(&self.keys);
+        if let Err(error) = finished.and_then(|()| folder.remove_outdated(&self.keys)) {
             log::error!("Could not finish the replacement of a device: {error}");
         }
     }
@@ -381,9 +383,9 @@ impl<D: Disk> Store<D> {
             return Err(StoreError::Refused);
         }
         let emergency = DeviceId::generate()?;
-        let record = self
-            .keys
-            .wrap_for_emergency(&master, &emergency, name, &password)?;
+        let record =
+            self.keys
+                .wrap_for_emergency(&master, &emergency, name, &password, BTreeSet::new())?;
         // In the order in which they are read.
         let devices: BTreeMap<_, _> = [(id, device), (emergency, record)].into();
         let devices: Vec<_> = devices.into_iter().collect();
@@ -404,49 +406,52 @@ impl<D: Disk> Store<D> {
     }
 
     /// Puts a new backup password in the place of the old one, in one step. That also works if the old
-    /// one is damaged or missing. The errors are those of [`Self::add_device`].
+    /// one is damaged or missing. If the disk does not give a record, nothing is changed: it could be
+    /// the old password, which would come back. The other errors are those of [`Self::add_device`].
     pub fn replace_emergency(
         &self,
         master: &MasterKey,
         name: String,
-        passphrase: Passphrase,
+        password: &Passphrase,
     ) -> Result<Replaced> {
-        let new = NewDevice::Emergency { name, passphrase };
-        let (old, others) = self.emergency_devices()?;
-        if let Some(old) = old {
-            self.add_device(master, new, Some(&old))?;
-            // One that could not be read when its successor came, and can be now.
-            for other in &others {
-                self.revoke_device(other)?;
-            }
-            return Ok(Replaced::Old);
-        }
-        match others[..] {
-            [only] => {
-                self.add_device(master, new, Some(&only))?;
-                Ok(Replaced::Unreadable(only))
-            }
-            _ => {
-                self.add_device(master, new, None)?;
-                Ok(Replaced::OneOf(others))
-            }
-        }
+        let (old, damaged) = self.emergency_devices()?;
+        let outdates = old.keys().chain(old.values().flatten()).chain(&damaged);
+        let outdates = outdates.copied().collect();
+        let id = DeviceId::generate()?;
+        // Before the lock, because a password takes a second.
+        let device = self
+            .keys
+            .wrap_for_emergency(master, &id, name, password, outdates)?;
+        let (replaces, replaced) = match (old.keys().next(), &damaged[..]) {
+            (Some(old), _) => (Some(*old), Replaced::Old),
+            (None, [only]) => (Some(*only), Replaced::Unreadable(*only)),
+            (None, _) => (None, Replaced::OneOf(damaged)),
+        };
+        self.store_device(master, id, &device, replaces.as_ref())?;
+        // Any other is refused already, and the next start tries again.
+        let _state = self.write()?;
+        self.finish_replacements();
+        Ok(replaced)
     }
 
-    /// The first one that can be read, and the others. If there is none, all devices that cannot be
-    /// read instead.
-    fn emergency_devices(&self) -> Result<(Option<DeviceId>, Vec<DeviceId>)> {
+    /// The backup passwords, with those that each of them outdates, and the devices that are damaged.
+    /// Each is read once, so that nothing changes in between.
+    #[allow(clippy::type_complexity)]
+    fn emergency_devices(&self) -> Result<(BTreeMap<DeviceId, BTreeSet<DeviceId>>, Vec<DeviceId>)> {
         let _state = self.read()?;
-        let folder = self.folder();
-        let devices = folder.devices(&self.keys)?.records;
-        let mut own = devices
-            .iter()
-            .filter(|device| is_emergency(device))
-            .map(|(id, _)| *id);
-        match own.next() {
-            Some(first) => Ok((Some(first), own.collect())),
-            None => Ok((None, folder.unreadable_devices(&self.keys)?)),
+        let mut own = BTreeMap::new();
+        let mut damaged = vec![];
+        for (id, device) in self.folder().each_device(&self.keys)? {
+            match device {
+                Ok(Device::Emergency { outdates, .. }) => {
+                    own.insert(id, outdates);
+                }
+                Ok(Device::Phone { .. }) => {}
+                Err(error @ StoreError::File { .. }) => return Err(error),
+                Err(_) => damaged.push(id),
+            }
         }
+        Ok((own, damaged))
     }
 
     /// Adds a device. If it replaces one, that one can approve nothing from the same moment, and its
@@ -536,9 +541,13 @@ impl<D: Disk> Store<D> {
             ),
             NewDevice::Emergency { name, passphrase } => {
                 let id = DeviceId::generate()?;
-                let device = self
-                    .keys
-                    .wrap_for_emergency(master, &id, name, &passphrase)?;
+                let device = self.keys.wrap_for_emergency(
+                    master,
+                    &id,
+                    name,
+                    &passphrase,
+                    BTreeSet::new(),
+                )?;
                 (id, device)
             }
         })
@@ -657,6 +666,38 @@ impl<D: Disk> Store<D> {
         self.folder().repair_checks(&self.keys, master)?;
         log::warn!("Wrote a bad copy of the check value again");
         Ok(())
+    }
+
+    /// The device that this backup password opens, and the master key from it. Every record is tried,
+    /// in case there is more than one.
+    pub fn open_with_password(&self, password: &Passphrase) -> Result<(DeviceId, MasterKey)> {
+        let devices = {
+            let _state = self.read()?;
+            self.folder().each_device(&self.keys)?
+        };
+        let mut refusal = None;
+        for (id, device) in devices {
+            let opened = match device {
+                Ok(Device::Emergency { .. }) => self.open_emergency(&id, password),
+                // Of no interest, whatever it is.
+                Ok(Device::Phone { .. }) => continue,
+                // It could be the right one, so it is not the password that is wrong.
+                Err(error @ StoreError::File { .. }) => Err(error),
+                Err(_) => continue,
+            };
+            match opened {
+                Ok(master) => return Ok((id, master)),
+                // It is outdated.
+                Err(StoreError::NotFound(_)) => {}
+                Err(StoreError::Refused) => refusal = refusal.or(Some(StoreError::Refused)),
+                Err(error) => refusal = Some(error),
+            }
+        }
+        // Without any record, the reason is another one.
+        Err(match refusal {
+            Some(refusal) => refusal,
+            None => self.emergency_device().err().unwrap_or(StoreError::Refused),
+        })
     }
 
     /// The master key from the backup password. Success is also a full approval by that
@@ -872,10 +913,6 @@ impl<D: Disk> Store<D> {
             _ => Ok(()),
         }
     }
-}
-
-fn is_emergency((_, device): &(DeviceId, Device)) -> bool {
-    matches!(device, Device::Emergency { .. })
 }
 
 /// Runs what takes a second and 256 MiB, as a password does, where it holds up nothing else.

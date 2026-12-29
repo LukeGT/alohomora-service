@@ -25,7 +25,7 @@ use crate::{
     root_core::{
         commands,
         ids::DeviceId,
-        keys::MasterKey,
+        keys::{MasterKey, Passphrase},
         requests::{
             tests::{hostile::Hostile, phone::check, questions::sudo},
             Question, Settlement,
@@ -88,11 +88,7 @@ impl Host {
 
     /// The code is typed on the host.
     async fn pair_by_password(&self, replaces: Option<DeviceId>) -> Running {
-        let store = &self.pairing.store;
-        let device = store.emergency_device().unwrap();
-        let master = store.open_emergency(&device, &passphrase(PASSPHRASE));
-        let approver = Approver::BackupPassword(device, master.unwrap());
-        self.pair_by(approver, replaces).await
+        self.pair_by(Approver::BackupPassword, replaces).await
     }
 
     async fn pair_by(&self, approver: Approver, replaces: Option<DeviceId>) -> Running {
@@ -210,9 +206,19 @@ impl Running {
         end.expect("it goes on").unwrap()
     }
 
+    /// With the right backup password, whether it is asked for or not.
     async fn type_in(&self, code: &str) -> CodeAnswer {
+        self.gives(code, Some(PASSPHRASE)).await
+    }
+
+    async fn gives(&self, code: &str, password: Option<&str>) -> CodeAnswer {
         let (reply, answer) = oneshot::channel();
-        self.codes.send((code.to_owned(), reply)).await.unwrap();
+        let given = GivenCode {
+            code: code.to_owned(),
+            password: password.map(passphrase),
+            reply,
+        };
+        self.codes.send(given).await.unwrap();
         answer.await.unwrap()
     }
 }
@@ -849,7 +855,7 @@ fn a_crash_while_the_backup_password_is_replaced_leaves_one() {
             let store = open(&disk).unwrap();
             let master = PHONE.unlock(&store).unwrap();
             disk.crash_after(steps);
-            let result = store.replace_emergency(&master, "New".into(), passphrase(NEW_PASSWORD));
+            let result = store.replace_emergency(&master, "New".into(), &passphrase(NEW_PASSWORD));
             for crash in CRASHES {
                 let store = open(&disk.after(crash)).unwrap();
                 PHONE.unlock(&store).unwrap();
@@ -889,7 +895,7 @@ fn a_new_backup_password_leaves_alone_what_may_be_a_phone() {
     for id in &both {
         disk.put(&device_path(id), "damaged");
     }
-    let new = |text| store.replace_emergency(&master, "New".into(), passphrase(text));
+    let new = |text| store.replace_emergency(&master, "New".into(), &passphrase(text));
     let Replaced::OneOf(mut left) = new(NEW_PASSWORD).unwrap() else {
         panic!("it chose one");
     };
@@ -936,4 +942,134 @@ fn the_first_phone_is_stored_only_with_the_key_that_was_made_for_it() {
     // There is a master key now, so there is no other first phone.
     let another = store.wrap_first(OTHER_PHONE.phone.clone());
     assert!(matches!(another, Err(StoreError::AlreadyInitialised)));
+}
+
+/// The code comes first, so that nobody learns anything about the password without it.
+#[tokio::test]
+async fn the_backup_password_is_asked_for_only_with_the_right_code() {
+    let (maker, other) = (Maker::new(), new_phone());
+    let mut host = Host::new(&maker).await;
+    for is_known in [true, false] {
+        let mut running = host.pair_by_password(None).await;
+        let new = NewPhone::new(&other, &maker, &running.link);
+        let connection = ConnectionId(if is_known { 40 } else { 41 });
+        let (sent, reveal) = host.claim(&new, connection).await;
+        running.found().await;
+        let code = new.code(&sent, &reveal).unwrap();
+        assert_eq!(running.gives(&code, None).await, CodeAnswer::NeedsPassword);
+        for tries_left in (1..5).rev() {
+            let answer = running.gives(&code, Some("wrong")).await;
+            assert_eq!(answer, CodeAnswer::WrongPassword { tries_left });
+        }
+        if is_known {
+            // A wrong code ends it, even with the right password.
+            let wrong = if code == "000000" { "000001" } else { "000000" };
+            assert_eq!(running.type_in(wrong).await, CodeAnswer::Wrong);
+            let end = running.end().await;
+            assert!(matches!(end, Err(PairingError::WrongCode)));
+        } else {
+            let answer = running.gives(&code, Some("wrong")).await;
+            assert_eq!(answer, CodeAnswer::WrongPassword { tries_left: 0 });
+            let end = running.end().await;
+            assert!(matches!(end, Err(PairingError::WrongPasswords)));
+        }
+        assert_eq!(host.phones(), 1);
+    }
+}
+
+/// Otherwise both would be stored, although the user is told that the old one is gone.
+#[test]
+fn one_failed_read_does_not_leave_two_backup_passwords() {
+    let sample = Sample::new();
+    let path = device_path(&sample.emergency);
+    let (old, new) = (passphrase(PASSPHRASE), passphrase(NEW_PASSWORD));
+    for after in 0..6 {
+        let disk = sample.disk.copy();
+        let store = open(&disk).unwrap();
+        let master = PHONE.unlock(&store).unwrap();
+        disk.fail_reads(Some(&path), after, 1);
+        let is_replaced = store.replace_emergency(&master, "New".into(), &new).is_ok();
+        disk.fail_reads(None, 0, 0);
+        assert_eq!(
+            store.open_with_password(&new).is_ok(),
+            is_replaced,
+            "{after}"
+        );
+        assert_eq!(
+            store.open_with_password(&old).is_ok(),
+            !is_replaced,
+            "{after}"
+        );
+        assert_eq!(store.devices().unwrap().len(), 2, "{after}");
+        // The first read decides, and nothing is changed without it.
+        assert_eq!(is_replaced, after > 0, "{after}");
+    }
+}
+
+/// Somebody puts the file back, from a backup or by accident.
+#[test]
+fn an_old_backup_password_that_comes_back_does_not_count_and_goes_at_the_next_start() {
+    let sample = Sample::new();
+    let (disk, path) = (&sample.disk, device_path(&sample.emergency));
+    let old = disk.contents(&path);
+    let master = PHONE.unlock(&sample.store).unwrap();
+    // Also if it was replaced long ago.
+    for password in ["the second one", NEW_PASSWORD] {
+        let password = passphrase(password);
+        let store = &sample.store;
+        store
+            .replace_emergency(&master, "New".into(), &password)
+            .unwrap();
+    }
+    disk.put(&path, old);
+    let new = passphrase(NEW_PASSWORD);
+    let check = |store: &Store<SimDisk>| {
+        let refused = store.open_with_password(&passphrase(PASSPHRASE));
+        assert!(matches!(refused, Err(StoreError::Refused)));
+        assert!(store.open_with_password(&new).is_ok());
+        assert!(store.device(&sample.emergency).is_err());
+        assert_eq!(store.devices().unwrap().len(), 2);
+    };
+    check(&sample.store);
+    assert!(disk.files().contains(&path));
+    check(&open(disk).unwrap());
+    assert!(!disk.files().contains(&path));
+}
+
+/// Two that nobody said anything about, as after a store was put together from backups.
+#[test]
+fn every_backup_password_is_tried() {
+    let sample = Sample::new();
+    let store = &sample.store;
+    let master = PHONE.unlock(store).unwrap();
+    let texts = [PASSPHRASE, "second", "third", "fourth"];
+    for text in &texts[1..] {
+        store.add_device(&master, emergency(text), None).unwrap();
+    }
+    for text in texts {
+        assert!(store.open_with_password(&passphrase(text)).is_ok());
+    }
+    let wrong = passphrase("wrong");
+    assert!(matches!(
+        store.open_with_password(&wrong),
+        Err(StoreError::Refused)
+    ));
+    // It may be the right one that the disk does not give.
+    let path = device_path(&sample.emergency);
+    sample.disk.fail_reads(Some(&path), 0, usize::MAX);
+    assert!(matches!(
+        store.open_with_password(&wrong),
+        Err(StoreError::File { .. })
+    ));
+    assert!(store.open_with_password(&passphrase("third")).is_ok());
+}
+
+#[test]
+fn a_password_with_something_invisible_is_refused_and_not_changed() {
+    let typed = |text: &str| zeroize::Zeroizing::new(text.to_owned());
+    assert!(Passphrase::chosen(typed(NEW_PASSWORD)).is_some());
+    for hidden in ['\u{200b}', '\u{ad}', '\u{feff}', '\u{202e}', '\u{7}'] {
+        let text = NEW_PASSWORD.replacen('v', &format!("v{hidden}"), 1);
+        assert!(Passphrase::chosen(typed(&text)).is_none(), "{hidden:?}");
+    }
 }

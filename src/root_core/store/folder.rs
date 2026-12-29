@@ -277,6 +277,23 @@ record_id!(
 );
 record_id!(ItemId, Items, "item", "an item", UnreadableItem);
 
+fn outdated(devices: &[(DeviceId, Device)]) -> BTreeSet<DeviceId> {
+    let each = devices.iter().filter_map(|(_, device)| match device {
+        Device::Emergency { outdates, .. } => Some(outdates),
+        Device::Phone { .. } => None,
+    });
+    each.flatten().copied().collect()
+}
+
+/// A phone never is: its record may only have looked as if it could be a backup password.
+fn is_outdated(device: &(DeviceId, Device), outdated: &BTreeSet<DeviceId>) -> bool {
+    is_emergency(device) && outdated.contains(&device.0)
+}
+
+pub fn is_emergency((_, device): &(DeviceId, Device)) -> bool {
+    matches!(device, Device::Emergency { .. })
+}
+
 const REPLACES: &str = ".replaces.";
 
 fn replacement_name(new: &DeviceId, old: &DeviceId) -> String {
@@ -623,7 +640,18 @@ impl<D: Disk> Folder<'_, D> {
         if self.replacements()?.iter().any(|(_, old)| old == id) {
             return Err(StoreError::NotFound(DeviceId::NAME));
         }
-        self.device_record(keys, id)
+        let device = self.device_record(keys, id)?;
+        let device = (*id, device);
+        if is_emergency(&device) {
+            let others = self.each_device(keys)?.into_iter();
+            let others: Vec<_> = others
+                .filter_map(|(id, one)| Some((id, one.ok()?)))
+                .collect();
+            if is_outdated(&device, &outdated(&others)) {
+                return Err(StoreError::NotFound(DeviceId::NAME));
+            }
+        }
+        Ok(device.1)
     }
 
     fn device_record(&self, keys: &HostKeys, id: &DeviceId) -> Result<Device> {
@@ -664,24 +692,41 @@ impl<D: Disk> Folder<'_, D> {
         }
     }
 
-    /// Without the ones that were replaced.
+    /// Without the ones that were replaced, and without outdated backup passwords.
     pub fn devices(&self, keys: &HostKeys) -> Result<Readable<(DeviceId, Device)>> {
         let mut readable = self.read_each(|id| Ok((*id, self.device_record(keys, id)?)))?;
         let replacements = self.replacements()?;
         readable
             .records
             .retain(|(id, _)| !replacements.iter().any(|(_, old)| old == id));
+        let outdated = outdated(&readable.records);
+        readable.records.retain(|one| !is_outdated(one, &outdated));
         Ok(readable)
     }
 
-    /// Without the ones that were replaced, as well.
-    pub fn unreadable_devices(&self, keys: &HostKeys) -> Result<Vec<DeviceId>> {
+    /// Every device that was not replaced, or why it cannot be read, with one read of each.
+    pub fn each_device(&self, keys: &HostKeys) -> Result<Vec<(DeviceId, Result<Device>)>> {
         let replacements = self.replacements()?;
         let ids = self.ids::<DeviceId>()?.into_iter();
         let present = ids.filter(|id| !replacements.iter().any(|(_, old)| old == id));
         Ok(present
-            .filter(|id| self.device_record(keys, id).is_err())
+            .map(|id| (id, self.device_record(keys, &id)))
             .collect())
+    }
+
+    /// Deletes the backup passwords that another one outdates. A crash or an error can have left them,
+    /// or somebody put them back.
+    pub fn remove_outdated(&self, keys: &HostKeys) -> Result<()> {
+        let devices = self.each_device(keys)?.into_iter();
+        let devices: Vec<_> = devices
+            .filter_map(|(id, one)| Some((id, one.ok()?)))
+            .collect();
+        let outdated = outdated(&devices);
+        for (id, _) in devices.iter().filter(|one| is_outdated(one, &outdated)) {
+            log::warn!("Deleting the old backup password {id}");
+            self.remove_device(id)?;
+        }
+        Ok(())
     }
 
     /// The new and the old device of every replacement that is not finished.
