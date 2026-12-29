@@ -154,6 +154,7 @@ fn either_process_can_end_and_come_back() {
     let state = scratch.directory("state");
     let current = scratch.directory("state/current");
     let credentials = scratch.directory("credentials");
+    let runtime = scratch.directory("runtime");
     let keep = Keep::default();
     drop(Store::create(PrivateDirectory::open(&current).unwrap(), &keep).unwrap());
     fs::write(credentials.join("local_key"), &*keep.0.borrow()).unwrap();
@@ -172,6 +173,8 @@ fn either_process_can_end_and_come_back() {
                     credentials.display()
                 ))
                 .arg("--setenv=ALOHOMORA_RELAY=relay.example")
+                .arg("--setenv=ALOHOMORA_LINK_HOST=link.example")
+                .arg(format!("--setenv=RUNTIME_DIRECTORY={}", runtime.display()))
                 .arg(CORE),
         );
         core.wait_for("Listening on");
@@ -296,6 +299,8 @@ fn the_units_keep_what_the_design_needs() {
                 "LimitMEMLOCK=infinity",
                 "LimitCORE=0",
                 "StateDirectoryMode=0700",
+                "RuntimeDirectory=alohomora",
+                "RuntimeDirectoryMode=0700",
                 "CapabilityBoundingSet=",
                 "NoNewPrivileges=yes",
                 "PrivateNetwork=yes",

@@ -3,8 +3,8 @@
 use std::io::Read;
 
 use alohomora_protocol::{
-    answer, load, pending::Opens, phone_message::Body, Answer, ApprovalRequest, Deny, Pending,
-    PhoneHello, PhoneMessage, Received, Shown,
+    answer, load, pending::Opens, phone_message::Body, Answer, ApprovalRequest, Deny, PairRequest,
+    Pending, PhoneHello, PhoneMessage, Received, Shown,
 };
 use flate2::bufread::DeflateDecoder;
 use hpke::{
@@ -157,4 +157,4 @@ macro_rules! into_message {
 /// A `PhoneMessage`, serialised.
 pub struct Said(pub Vec<u8>);
 
-into_message!(Answer, Received, PhoneHello);
+into_message!(Answer, Received, PhoneHello, PairRequest);

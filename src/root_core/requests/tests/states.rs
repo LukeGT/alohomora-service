@@ -756,3 +756,52 @@ fn a_request_can_be_answered_only_while_it_lives() {
     assert_eq!(waiting(HOUR - 1), Some(request));
     assert_eq!(waiting(HOUR), None);
 }
+
+#[test]
+fn a_pairing_window_keeps_the_host_reachable_and_a_while_after() {
+    let mut run = Run::new();
+    run.step(Event::Pairing(true));
+    run.until(5 * MINUTE);
+    assert_eq!(run.done, [(0, Effect::Listen)]);
+    // Who may connect has changed with it.
+    run.step(Event::Pairing(false));
+    run.until(HOUR);
+    let end = 5 * MINUTE;
+    let expected = [(end, Effect::Listen), (end + 60, Effect::Disconnect)];
+    assert_eq!(run.done[1..], expected);
+
+    // A request that ends in the meantime changes nothing.
+    let mut run = Run::new();
+    run.step(Event::Pairing(true));
+    let request = run.ask_of(ALICE, &[]).unwrap();
+    run.step(Event::Ended(request, Outcome::Cancelled, None));
+    run.until(5 * MINUTE);
+    assert!(!run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
+    // Nor does a stop leave it open.
+    run.step(Event::Stop);
+    assert!(run.done.iter().any(|(_, done)| *done == Effect::Disconnect));
+}
+
+#[test]
+fn a_removed_device_is_thrown_out_and_forgotten() {
+    let mut run = Run::new();
+    let request = run.ask_of(ALICE, &[PHONE, TABLET]).unwrap();
+    let (phone, tablet) = (ConnectionId(1), ConnectionId(2));
+    run.step(Event::Connected(phone, PHONE));
+    run.step(Event::Connected(tablet, TABLET));
+    run.done.clear();
+    run.step(Event::Removed(PHONE));
+    assert_eq!(run.done, [(0, Effect::Close(phone)), (0, Effect::Listen)]);
+    assert_eq!(run.state.device_of(phone), None);
+    // What it had done with the request does not count, and it gets no push message.
+    run.done.clear();
+    run.until(30);
+    assert_eq!(run.done, []);
+    // The other one still has it.
+    run.step(Event::Ended(request, Outcome::Approved, Some(TABLET)));
+    let told = run.done.iter().find_map(|(_, done)| match done {
+        Effect::Ended { told, .. } => Some(told.clone()),
+        _ => None,
+    });
+    assert_eq!(told, Some(vec![(tablet, TABLET)]));
+}

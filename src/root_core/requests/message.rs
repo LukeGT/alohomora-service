@@ -119,6 +119,10 @@ impl RequestBytes {
         request_hash(host, device, &self.0)
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// Alone and with no dictionary, so that its length tells nothing of other requests (6.11).
     pub fn compressed(&self) -> Vec<u8> {
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -198,6 +202,9 @@ pub struct Prepared {
     pub kind: Kind,
     pub answer_key: AnswerKey,
     pub copies: BTreeMap<DeviceId, Copy>,
+    /// A phone that is added to the host, for which the passphrase alone is no approval.
+    pub is_pairing: bool,
+    pub request: RequestBytes,
     compressed: Vec<u8>,
 }
 
@@ -210,6 +217,7 @@ impl Prepared {
         devices: &[(DeviceId, Device)],
     ) -> Result<Self, MessageError> {
         let kind = Kind::of(&action);
+        let is_pairing = matches!(action, Action::PairDevice(_));
         let answer_key = AnswerKey::generate()?;
         let request = RequestBytes::new(requester, action, lifetime, &answer_key)?;
         let copies = devices.iter().filter_map(|(id, device)| match device {
@@ -233,25 +241,31 @@ impl Prepared {
             kind,
             answer_key,
             copies: copies.collect::<Result<_, StoreError>>()?,
+            is_pairing,
             compressed: request.compressed(),
+            request,
         })
     }
 
     /// The same every time, but for the time that is left.
     pub fn pending_for(&self, device: &DeviceId, remaining: Duration) -> Option<Payload> {
+        payload(Body::Pending(self.pending(device, remaining)?))
+    }
+
+    pub fn pending(&self, device: &DeviceId, remaining: Duration) -> Option<Pending> {
         let copy = self.copies.get(device)?;
         let opens = match &copy.opens {
             Opens::SealedMaster(sealed) => WireOpens::SealedMaster(sealed.as_bytes().to_vec()),
             Opens::Challenge(challenge) => WireOpens::Challenge(challenge.sealed.clone()),
         };
-        payload(Body::Pending(Pending {
+        Some(Pending {
             compressed_request: self.compressed.clone(),
             remaining_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
             opens: Some(opens),
             // One request never alerts twice (9.3).
             remind: false,
             host_signature: copy.signature.to_vec(),
-        }))
+        })
     }
 }
 

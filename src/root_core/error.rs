@@ -67,6 +67,8 @@ pub enum StoreError {
     AlreadyInitialised,
     #[error("the last device cannot be removed")]
     LastDevice,
+    #[error("the emergency passphrase cannot be removed, only replaced")]
+    OnlyReplaceable,
     #[error("rotation needs a passphrase for the emergency device {0}")]
     PassphraseNeeded(DeviceId),
     #[error("{0} is not an emergency device")]

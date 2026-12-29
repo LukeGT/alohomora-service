@@ -12,6 +12,7 @@ use std::{
 };
 
 use alohomora_protocol::{Outcome, Shown};
+use serde::{Deserialize, Serialize};
 
 use super::clock::BootTime;
 use crate::{
@@ -76,7 +77,7 @@ impl Default for Settings {
 }
 
 /// One request. The core counts them, and never uses a number twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestNumber(u64);
 
 impl std::fmt::Display for RequestNumber {
@@ -86,7 +87,7 @@ impl std::fmt::Display for RequestNumber {
 }
 
 /// What the requester is told while it waits (9.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// Nothing has come of it yet.
     Asking,
@@ -125,6 +126,10 @@ pub enum Event<P> {
     /// A denial that also blocks the user.
     DeniedAndBlocked(RequestNumber, DeviceId),
     Unblock(u32),
+    /// A pairing window opened or closed (7.1).
+    Pairing(bool),
+    /// This device is not paired any more.
+    Removed(DeviceId),
     LinkUp,
     LinkDown,
     /// The core is stopping: every request ends, and nobody can connect any more.
@@ -227,6 +232,8 @@ pub struct RequestsState<P> {
     /// became of a farewell.
     wakes: BTreeMap<WakeId, (RequestNumber, DeviceId)>,
     no_wakes_until: Option<BootTime>,
+    /// A pairing window is open, so the host has to be reachable as if a request waited.
+    is_pairing: bool,
     reach: Reach,
 }
 
@@ -253,6 +260,7 @@ impl<P> RequestsState<P> {
             users: BTreeMap::new(),
             wakes: BTreeMap::new(),
             no_wakes_until: None,
+            is_pairing: false,
             reach: Reach::Nobody,
         }
     }
@@ -358,6 +366,30 @@ impl<P> RequestsState<P> {
                     effects,
                 );
             }
+            Event::Pairing(is_open) => {
+                self.is_pairing = is_open;
+                if is_open {
+                    self.reach = Reach::WhilePending;
+                }
+                if self.reach != Reach::Nobody {
+                    effects.push(Effect::Listen);
+                }
+            }
+            Event::Removed(device) => {
+                let connections = self.connections.iter();
+                let own = connections.filter(|(_, state)| state.device == device);
+                for connection in own.map(|(id, _)| *id).collect::<Vec<_>>() {
+                    self.connections.remove(&connection);
+                    effects.push(Effect::Close(connection));
+                }
+                self.farewells.remove(&device);
+                for request in self.requests.values_mut() {
+                    request.copies.remove(&device);
+                }
+                if self.reach != Reach::Nobody {
+                    effects.push(Effect::Listen);
+                }
+            }
             Event::LinkUp => {
                 if self.reach != Reach::Nobody {
                     effects.push(Effect::Listen);
@@ -366,6 +398,7 @@ impl<P> RequestsState<P> {
             Event::LinkDown => self.connections.clear(),
             Event::Stop => {
                 self.end_all(|_| true, Outcome::Cancelled, now, effects);
+                self.is_pairing = false;
                 self.reach = Reach::Until(now);
             }
             Event::Connected(connection, device) => {
@@ -653,7 +686,7 @@ impl<P> RequestsState<P> {
 
     fn change_reach(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
         self.reach = match self.reach {
-            Reach::WhilePending if self.requests.is_empty() => {
+            Reach::WhilePending if self.requests.is_empty() && !self.is_pairing => {
                 Reach::Until(now + self.settings.times.linger)
             }
             Reach::Until(until) if until <= now => {

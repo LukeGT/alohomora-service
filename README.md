@@ -37,6 +37,7 @@ The repository builds these programs:
 | `alohomora-local-device` | Registers a password-protected local device for emergencies. |
 | `alohomora-unlock` | Approves a waiting request with that local device. |
 | `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
+| `alohomora`, `alohomora-core`, `alohomora-network` | The next version. **Not in use yet**, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
 
 ## Known limitations
 

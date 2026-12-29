@@ -138,8 +138,9 @@ impl TestPhone {
                 fingerprint_key: FingerprintKey::from_spki(&unhex(&vector.public_spki)).unwrap(),
                 relay_token: [1; 16],
                 push_id: [2; 16],
-                attestation: Attestation::Reported {
+                attestation: Attestation::Verified {
                     level: SecurityLevel::StrongBox,
+                    patch_level: 202_611,
                 },
             },
         }

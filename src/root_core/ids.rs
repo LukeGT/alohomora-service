@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
 use super::{crypto, Result};
 
 macro_rules! define_id {
@@ -95,6 +97,31 @@ impl CollectionId {
         crypto::random_bytes().map(Self)
     }
 }
+
+impl TryFrom<String> for DeviceId {
+    type Error = NotAnId;
+
+    fn try_from(text: String) -> std::result::Result<Self, NotAnId> {
+        parse_hex(&text).map(Self).ok_or(NotAnId)
+    }
+}
+
+impl Serialize for DeviceId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::try_from(text).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not a device's id")]
+pub struct NotAnId;
 
 impl DeviceId {
     pub(super) fn generate() -> Result<Self> {

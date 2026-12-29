@@ -55,7 +55,10 @@ use sealing::{HostKeys, ItemRecord};
 use crate::boundary::FirebaseId;
 
 pub use folder::{CheckConflict, CheckCopy, Kind, Problem};
-pub use records::{Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone};
+pub use records::{
+    Attestation, Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone,
+    SecurityLevel,
+};
 pub use rotation::RotatedPassphrase;
 
 /// The folder with every record.
@@ -72,6 +75,18 @@ pub enum NewDevice {
         name: String,
         passphrase: Passphrase,
     },
+}
+
+/// A phone that is not stored yet, with the master key wrapped for it.
+pub struct OnTrial {
+    id: DeviceId,
+    device: Device,
+}
+
+impl OnTrial {
+    pub fn device(&self) -> (DeviceId, Device) {
+        (self.id, self.device.clone())
+    }
 }
 
 /// What is in memory while a store is open.
@@ -338,6 +353,16 @@ impl<D: Disk> Store<D> {
     ) -> Result<DeviceId> {
         // Before the lock, because a passphrase takes a second.
         let (id, device) = self.wrap_for(master, device)?;
+        self.store_device(master, id, &device, replaces)
+    }
+
+    fn store_device(
+        &self,
+        master: &MasterKey,
+        id: DeviceId,
+        device: &Device,
+        replaces: Option<&DeviceId>,
+    ) -> Result<DeviceId> {
         let _state = self.write()?;
         let folder = self.folder();
         folder.require_current(&self.keys, master)?;
@@ -357,13 +382,13 @@ impl<D: Disk> Store<D> {
         }
         folder.settle_both(&id)?;
         let Some(old) = replaces.filter(|old| **old != id) else {
-            folder.write_device(&self.keys, &id, &device)?;
+            folder.write_device(&self.keys, &id, device)?;
             return Ok(id);
         };
         folder.settle_both(old)?;
         // At most a damaged one, which would be in the way.
         folder.remove([id])?;
-        folder.write_replacement(&self.keys, &id, &device, old)?;
+        folder.write_replacement(&self.keys, &id, device, old)?;
         folder
             .finish_replacement(&id, old)
             .map_err(|cause| StoreError::NotReplaced {
@@ -371,6 +396,28 @@ impl<D: Disk> Store<D> {
                 cause: Box::new(cause),
             })?;
         Ok(id)
+    }
+
+    /// Wraps the master key for a phone, in memory only. The phone has to open it before
+    /// [`Self::add_tried_phone`] stores anything (7.2, steps 6 to 8).
+    pub fn wrap_for_trial(&self, master: &MasterKey, phone: Phone) -> Result<OnTrial> {
+        let _state = self.read()?;
+        self.folder().require_current(&self.keys, master)?;
+        let (id, device) = self.wrap_for(master, NewDevice::Phone(phone))?;
+        Ok(OnTrial { id, device })
+    }
+
+    /// Stores a phone that has shown that it can open what is stored for it: `blob` is what it
+    /// returned. The rest is as in [`Self::add_device`].
+    pub fn add_tried_phone(
+        &self,
+        phone: OnTrial,
+        blob: &InnerBlob,
+        replaces: Option<&DeviceId>,
+    ) -> Result<DeviceId> {
+        let OnTrial { id, device } = phone;
+        let master = blob.unwrap(&self.keys.local_key, self.keys.pin(), &id)?;
+        self.store_device(&master, id, &device, replaces)
     }
 
     fn wrap_for(&self, master: &MasterKey, device: NewDevice) -> Result<(DeviceId, Device)> {
@@ -428,8 +475,8 @@ impl<D: Disk> Store<D> {
             .map_err(|_| StoreError::Damaged(PushAddressId::DAMAGED))
     }
 
-    /// Removes a device at once, without the master key, also if its record is damaged. The master
-    /// key stays the same (7.6).
+    /// Removes a phone at once, without the master key, also if its record is damaged. The master
+    /// key stays the same (7.6). The emergency passphrase can only be replaced (7.5).
     pub fn revoke_device(&self, id: &DeviceId) -> Result<()> {
         let _state = self.write()?;
         let folder = self.folder();
@@ -438,6 +485,12 @@ impl<D: Disk> Store<D> {
             let devices = folder.devices(&self.keys)?.records;
             if !devices.iter().any(|(other, _)| other != id) {
                 return Err(StoreError::LastDevice);
+            }
+            let is_emergency = devices
+                .iter()
+                .any(|(other, device)| other == id && matches!(device, Device::Emergency { .. }));
+            if is_emergency {
+                return Err(StoreError::OnlyReplaceable);
             }
         }
         // Without this one, the device that it replaced could approve again.

@@ -87,12 +87,14 @@ pub enum SecurityLevel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Attestation {
-    /// The host's verifier accepted both chains.
-    Verified { level: SecurityLevel },
+    /// Both chains are good. `patch_level` is the year and month of the system's security patches,
+    /// such as 202611.
+    Verified {
+        level: SecurityLevel,
+        patch_level: u32,
+    },
     /// It did not, and why. The list of devices keeps showing this.
     Failed { warnings: Vec<String> },
-    /// There was no verifier: "reported by the phone".
-    Reported { level: SecurityLevel },
 }
 
 /// A phone, as pairing found it. The relay token gives access, so this has no `Debug`.

@@ -1,12 +1,14 @@
 //! The root core of Protocol v2. It holds every key and never touches the network; see
 //! `pass_secret_service::root_core` and `systemd/protocol-v2/`.
 //!
-//! So far nothing can ask it for an approval: the Secret Service and sudo are not connected yet. So it
-//! asks no phone, and lets none connect.
+//! So far only the `alohomora` command can ask it for something: the Secret Service and sudo are not
+//! connected yet.
 //!
 //! | Variable | What it sets |
 //! | --- | --- |
 //! | `ALOHOMORA_RELAY` | The relay's host name |
+//! | `ALOHOMORA_LINK_HOST` | The host name in the QR code's link, which opens the app |
+//! | `ALOHOMORA_APP_CERTIFICATE` | SHA-256 of the app's signing certificate, in hexadecimal. If it is not set, pairing does not compare it |
 //! | `ALOHOMORA_REQUESTS_PER_MINUTE` | New requests of one user in a minute (5) |
 //! | `ALOHOMORA_REQUEST_LIFETIME_SECONDS` | How long a request waits (3600, which is also the most) |
 
@@ -23,9 +25,11 @@ use std::{
 use pass_secret_service::{
     boundary::RelayName,
     root_core::{
+        commands,
         disk::PrivateDirectory,
         keys::LocalKey,
         network_link::{self, NetworkUser},
+        pairing::{self, attestation::App, Pairing},
         process::protect_memory,
         requests::{Requests, Settings},
         store::Store,
@@ -60,6 +64,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let listener = service_manager::listener()?;
     listener.set_nonblocking(true)?;
     let relay = RelayName::try_from(env::var("ALOHOMORA_RELAY")?)?;
+    let runtime = directory("RUNTIME_DIRECTORY")?;
+    let pairing = pairing::Settings {
+        relay: relay.clone(),
+        link_host: RelayName::try_from(env::var("ALOHOMORA_LINK_HOST")?)?,
+        app: App::new(app_certificate()?),
+        window: pairing::WINDOW,
+    };
     let state = directory("STATE_DIRECTORY")?.join("current");
     let store = Arc::new(Store::open(PrivateDirectory::open(&state)?, local_key()?)?);
     let settings = settings()?;
@@ -74,8 +85,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             // Before anything else runs, so that it never ends without the goodbye.
             let told = signal(SignalKind::terminate())?;
             let (requests, worker) = Requests::new(store.clone(), settings);
+            let commands = commands::listen(&runtime)?;
+            let pairing = Arc::new(Pairing {
+                store: store.clone(),
+                requests: requests.clone(),
+                settings: pairing,
+            });
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
+                never = commands::serve(&commands, pairing) => match never {},
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},
@@ -104,6 +122,15 @@ fn local_key() -> Result<LocalKey, Box<dyn Error>> {
     Ok(LocalKey::from_unsealed(Zeroizing::new(std::fs::read(
         path,
     )?))?)
+}
+
+fn app_certificate() -> Result<Option<[u8; 32]>, Box<dyn Error>> {
+    let Some(text) = env::var_os("ALOHOMORA_APP_CERTIFICATE") else {
+        return Ok(None);
+    };
+    let hash = text.to_str().and_then(App::parse_certificate);
+    let wrong = "ALOHOMORA_APP_CERTIFICATE must be 64 digits, in lower-case hexadecimal";
+    Ok(Some(hash.ok_or(wrong)?))
 }
 
 /// A whole number from the environment, if it is set.

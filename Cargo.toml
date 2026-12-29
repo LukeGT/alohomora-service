@@ -33,6 +33,10 @@ name = "alohomora-sudo-approve"
 path = "src/bin/sudo_approve.rs"
 
 [[bin]]
+name = "alohomora"
+path = "src/bin/alohomora.rs"
+
+[[bin]]
 name = "alohomora-core"
 path = "src/bin/alohomora_core.rs"
 
@@ -77,11 +81,11 @@ sha2 = "0.10.9"
 sysinfo = { version = "0.38.0", default-features = false, features = ["system"] }
 thiserror = "2.0.12"
 tokio = { version = "1.38.1", features = ["fs", "io-util", "rt", "rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 uuid = { version = "1.11.0", features = ["v4"] }
 zbus = { version = "4.3.1", default-features = false, features = ["tokio"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
-rustix = { version = "1", default-features = false, features = ["event", "fs", "mm", "process", "std", "time"] }
+rustix = { version = "1", default-features = false, features = ["event", "fs", "mm", "process", "std", "system", "termios", "time"] }
 alohomora-protocol = { version = "0.0.0", path = "protocol/rust" }
 bytes = "1"
 prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
@@ -98,6 +102,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 [dev-dependencies]
 hex = { version = "0.4.3", features = ["serde"] }
 hpke = { version = "0.15.3", default-features = false, features = ["getrandom"] }
+rustix = { version = "1", default-features = false, features = ["pty"] }
 static_assertions = "1.1.0"
 tokio = { version = "1.38.1", features = ["test-util"] }
 
