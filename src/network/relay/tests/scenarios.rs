@@ -27,6 +27,7 @@ with_each_relay!(
     a_denial_ends_the_request,
     a_request_expires,
     a_cancelled_request_leaves_the_phone,
+    a_request_that_the_phone_says_nothing_about_gets_its_push,
     a_stranger_reaches_nobody,
     an_answer_cannot_be_replayed_or_moved,
     of_two_phones_the_first_answer_counts,
@@ -153,6 +154,22 @@ async fn a_cancelled_request_leaves_the_phone(kind: Kind) {
     assert!(!pushes[before].is_urgent);
     let mut session = world.way.connect(&PHONE).await.unwrap();
     assert!(session.list().await.is_empty());
+}
+
+/// The phone may have come for a quiet push, which must not alert anybody.
+async fn a_request_that_the_phone_says_nothing_about_gets_its_push(kind: Kind) {
+    let mut settings = settings();
+    settings.times.push = Duration::from_secs(2);
+    let world = World::with(kind, Sample::new().store, settings, None).await;
+    let ticket = world.ask(sudo()).await;
+    let mut session = world.way.connect(&PHONE).await.unwrap();
+    assert_eq!(session.list().await.len(), 1);
+    // The push is due in the middle of this, and waits.
+    sleep(Duration::from_secs(3)).await;
+    assert!(world.relay.pushes.lock().unwrap().is_empty());
+    session.leave().await;
+    only_push(&world.relay, &PHONE).await;
+    reaches(&mut ticket.status(), Status::Sent).await;
 }
 
 async fn a_stranger_reaches_nobody(kind: Kind) {

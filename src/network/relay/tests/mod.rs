@@ -62,6 +62,7 @@ impl Drop for Directory {
 fn settings() -> Settings {
     let mut settings = Settings::default();
     settings.times.push = Duration::from_millis(100);
+    settings.times.farewell = Duration::from_millis(500);
     settings.times.linger = Duration::from_secs(2);
     settings
 }

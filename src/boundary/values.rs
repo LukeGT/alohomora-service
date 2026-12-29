@@ -263,7 +263,7 @@ pub enum WakeOutcome {
     /// Firebase does not know the phone by this ID any more.
     Unregistered,
     RateLimited,
-    /// The wakes that the relay allows for this day are used up, until 00:00 UTC.
+    /// The wakes that the relay allows for this day are used up. The core asks for no more until 00:05 UTC.
     DayUsedUp,
     /// The relay could not send it, or it is not known what became of it.
     Failed,

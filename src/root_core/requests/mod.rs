@@ -308,6 +308,13 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 effects.extend(self.state.step(event, BootTime::now()));
             }
         }
+        for (_, waiting, status) in self.state.statuses(BootTime::now()) {
+            waiting.status.send_if_modified(|told| {
+                let is_new = *told != status;
+                *told = status;
+                is_new
+            });
+        }
     }
 
     /// Without a network process nothing here has an effect, except that wakes fail. The next one is
@@ -343,9 +350,6 @@ impl<D: Disk + Send + Sync> Worker<D> {
             Effect::SendAllPendingSent(connection) => {
                 let message = payload(Body::AllPendingSent(AllPendingSent {}))?;
                 self.link.as_ref()?.send(connection, message).await.ok()?;
-            }
-            Effect::Status(request, status) => {
-                self.state.prepared(request)?.status.send_replace(status);
             }
             Effect::Wake {
                 wake,

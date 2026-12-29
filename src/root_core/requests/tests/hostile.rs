@@ -458,6 +458,8 @@ async fn a_phone_without_an_address_gets_no_push_until_it_has_connected() {
     let ticket = hostile.requests.ask(sudo()).await.unwrap();
     let wake = timeout(Duration::from_secs(2), next_wake(&mut hostile));
     assert!(wake.await.is_err());
+    // The requester hears of it at once.
+    status_is(&mut ticket.status(), Status::NotReached).await;
     // It can still answer.
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
     hostile.say(PHONES_CONNECTION, hello()).await;
