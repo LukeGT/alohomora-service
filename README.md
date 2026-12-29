@@ -46,7 +46,7 @@ sudo alohomora sudo on               # approve this one on your phone, and it st
 
 **Copies of a machine.** Copy a server before `alohomora setup`, not after. A copy with another machine ID or TPM cannot open the store, and says so: move `/var/lib/alohomora` away there, and set it up again. A copy with the same machine ID has the same keys, and your phone cannot tell the two apart.
 
-**In a container**, it needs systemd and the capability `CAP_IPC_LOCK`. Without them `setup` says so and does nothing.
+**Containers are not supported.** In most, `setup` says that it cannot lock its memory, and does nothing. With `CAP_IPC_LOCK` it can run, but systemd may leave out parts of the daemon's sandbox there. Use the host or a virtual machine.
 
 **Without a TPM**, which most hosted servers lack, everything works. But whoever copies the disk can read the names of your secrets, though not the secrets, and can pose as this machine to your phone. `setup` says so.
 
