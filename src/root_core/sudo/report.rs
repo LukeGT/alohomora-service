@@ -30,10 +30,10 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 
 use super::{
+    arguments::shorten,
     processes::{self, Disguise},
     reading::{list, Reading},
 };
-use crate::root_core::requests::text;
 
 /// A sudo call with the longest arguments that a request can have is a fifth of this.
 const MOST_BYTES: u64 = 4 * 1024 * 1024;
@@ -56,7 +56,8 @@ pub struct Report {
 
 impl Report {
     pub fn of(sudo: u32) -> io::Result<Self> {
-        let reading = Reading::of(sudo)?;
+        let mut reading = Reading::of(sudo)?;
+        reading.find_data(sudo)?;
         let writers = match reading.reads_a_pipe() {
             true => processes::writers(sudo),
             false => Vec::new(),
@@ -86,17 +87,13 @@ impl Report {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// The parts of a request, after comparing with what the core can see.
+    /// The parts of a request, after comparing with what the core can see. That includes every argument,
+    /// also those that the request leaves out.
     pub fn check(&self) -> io::Result<(Requester, Sudo)> {
         let sudo: Sudo = load(&self.message).map_err(io::Error::other)?;
         let arguments = std::fs::read(format!("/proc/{}/cmdline", self.sudo))?;
-        let arguments = list(&arguments);
-        let is_same = sudo
-            .argv
-            .iter()
-            .cloned()
-            .eq(arguments.iter().map(|argument| text(argument)));
-        if !is_same {
+        let (arguments, omitted) = shorten(&list(&arguments));
+        if (&sudo.argv, &sudo.omitted_arguments) != (&arguments, &omitted) {
             return Err(io::Error::other("the report has other arguments"));
         }
         let uid = processes::user(self.sudo)?.uid;
@@ -135,6 +132,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::root_core::requests::text;
 
     fn own() -> Report {
         Report::of(std::process::id()).unwrap()

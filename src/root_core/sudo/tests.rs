@@ -64,7 +64,8 @@ impl Waiting {
     }
 
     fn request(&self) -> Sudo {
-        let reading = self.read();
+        let mut reading = self.read();
+        reading.find_data(self.pid()).unwrap();
         let writers = match reading.reads_a_pipe() {
             true => writers(self.pid()),
             false => vec![],
@@ -182,6 +183,33 @@ fn every_kind_of_input_is_told_apart() {
     // A slow writer is no change.
     sudo.0.stdin.as_mut().unwrap().write_all(b"more").unwrap();
     assert_eq!(sudo.read().seen(), before);
+}
+
+/// As many as a command line can have. All of them exist, and the user can change them.
+#[test]
+fn fifty_thousand_files_are_read_in_time() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let names: Vec<_> = (0..50_000).map(|number| format!("{number}.log")).collect();
+    for name in &names {
+        File::create(place.join(name)).unwrap();
+    }
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let sudo = Waiting::start(&place, Stdio::null(), "rm", &names);
+    sudo.read();
+    let start = std::time::Instant::now();
+    let report = Report::of(sudo.pid()).unwrap();
+    println!("the report took {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    assert_eq!(sudo.read().seen(), report.seen);
+    println!("the second check took {:?}", start.elapsed());
+
+    let (_, request) = report.check().unwrap();
+    let omitted = request.omitted_arguments.as_ref().unwrap();
+    assert_eq!(request.argv.len() + omitted.count as usize, 50_002);
+    assert_eq!(request.changeable_files.len(), 32);
+    assert_eq!(request.omitted_changeable_files, 50_000 - 32);
+    assert!(request.encoded_len() < 180 * 1024);
 }
 
 /// Whether an approval would still count after each change.

@@ -5,6 +5,7 @@
 //! | --- | --- |
 //! | [`report`] | What the helper passes to the core |
 //! | [`reading`] | Reads the sudo process, for the phone and for the second check |
+//! | [`arguments`] | A list of arguments that is too long for a request |
 //! | [`options`] | sudo's own options |
 //! | [`runs`] | Which files decide what the command does |
 //! | [`files`] | Files as that process sees them |
@@ -13,6 +14,7 @@
 //! | [`sudoers`] | Two settings of the sudoers file |
 
 mod accounts;
+mod arguments;
 mod files;
 pub mod options;
 mod password;
@@ -221,10 +223,7 @@ fn question(helper: &RequesterProcess, descriptors: Vec<OwnedFd>) -> io::Result<
     let channel = std::os::unix::net::UnixStream::from(channel);
     let process = sudo_of(helper, report.sudo)?;
     let (requester, sudo) = report.check()?;
-    // All of that was about one process, if it still runs.
-    if !process.is_running() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
+    // All of that was about one process, if it still runs. `Requests` checks that when it makes the id.
     let seen = report.seen;
     Ok(Question {
         requester,

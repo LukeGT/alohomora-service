@@ -431,6 +431,23 @@ def many_files():
     place.rmdir()
 
 
+def more_arguments_than_fit():
+    place = pathlib.Path(HOME, "many")
+    place.mkdir()
+    for number in range(40_000):
+        (place / f"some-longer-name-{number}.log").touch()
+    run("chown", "-R", "tester:tester", place)
+    the_phone("approve")
+    sudo = Sudo(f"cd {place} && sudo rm *.log")
+    equal(sudo.ends(60), 0)
+    request = sudo.request()
+    equal(len(request["argv"]) + request["omitted"], 40_002)
+    equal(request["argv"][:2], ["sudo", "rm"])
+    equal((len(request["changeable"]), request["more_changeable"]), (32, 40_000 - 32))
+    equal(list(place.iterdir()), [])
+    place.rmdir()
+
+
 def scripts_may_not_change():
     """Also behind `env`, at the input, and in BASH_ENV."""
     script = pathlib.Path(HOME, "script.sh")
@@ -687,7 +704,7 @@ def stopped_for_good():
 
 TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
-    either_password, too_many_guesses, data_may_change, many_files, scripts_may_not_change,
+    either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
     the_command_as_typed,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
     ends_with_sudo, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,

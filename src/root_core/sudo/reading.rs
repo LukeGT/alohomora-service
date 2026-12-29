@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     accounts::{group_named, group_with_gid, Account},
+    arguments::shorten,
     files::{facts, resolve, Budget, Found, Program, Root, Running, User},
     options::{Options, UnknownOptions},
     processes,
@@ -50,6 +51,8 @@ pub struct Reading {
     chosen_directory: Option<[i128; 2]>,
     /// Every file that the command names and the requester can change. Those that run come first.
     changeable: Vec<PathBuf>,
+    /// Where relative names in the arguments start.
+    data_directory: PathBuf,
     terminal: Option<String>,
     grace_seconds: u32,
 }
@@ -91,6 +94,7 @@ impl Reading {
             runs_input: false,
             chosen_directory: None,
             changeable: Vec::new(),
+            data_directory: PathBuf::new(),
             terminal: terminal(pid),
             grace_seconds: sudoers.grace_seconds,
             arguments,
@@ -178,9 +182,6 @@ impl Reading {
                 runs.variable(name, value);
             }
         }
-        let named = arguments.iter().filter_map(|argument| {
-            root.find(&working.join(OsStr::from_bytes(argument)), &self.user)
-        });
         let running = runs.files.iter().map(|running| running.file.clone());
         self.command = command
             .zip(typed)
@@ -200,15 +201,40 @@ impl Reading {
             });
         let uncertain = self.command.iter().filter(|command| command.is_uncertain);
         let uncertain = uncertain.map(|command| command.shown.clone());
-        let changeable = running.chain(named).filter(|file| file.is_changeable);
-        let mut listed = BTreeSet::new();
-        self.changeable = uncertain
-            .chain(changeable.map(|file| file.path))
-            .filter(|path| listed.insert(path.clone()))
-            .collect();
+        let changeable = running.filter(|file| file.is_changeable);
+        self.changeable = uncertain.chain(changeable.map(|file| file.path)).collect();
+        self.data_directory = working;
         self.runs_input = runs.reads_input;
         self.running = runs.files;
         self.shell = shell;
+    }
+
+    /// Adds the files among the arguments that are only data. The second check does not need them, and
+    /// there can be very many.
+    pub fn find_data(&mut self, pid: u32) -> io::Result<()> {
+        let root = Root::of(pid)?;
+        let arguments = match &self.options {
+            Ok(options) if options.operation() == Operation::Run => {
+                options.command.get(1..).unwrap_or_default()
+            }
+            // The files that it edits, or what the shell is to run.
+            Ok(options) => &options.command[..],
+            Err(_) => &[],
+        };
+        let named = arguments.iter().filter_map(|argument| {
+            let path = self.data_directory.join(OsStr::from_bytes(argument));
+            root.find(&path, &self.user)
+        });
+        let named = named
+            .filter(|file| file.is_changeable)
+            .map(|file| file.path);
+        let mut listed = BTreeSet::new();
+        self.changeable = std::mem::take(&mut self.changeable)
+            .into_iter()
+            .chain(named)
+            .filter(|path| listed.insert(path.clone()))
+            .collect();
+        Ok(())
     }
 
     /// What must still be so when an approval counts (6.6): everything that decides what will run, as
@@ -263,12 +289,10 @@ impl Reading {
     /// For the phone (6.1). `writers` is not read here, because it takes longest and cannot change
     /// what was seen.
     pub fn to_request(&self, writers: Vec<alohomora_protocol::Process>) -> Sudo {
+        let (argv, omitted_arguments) = shorten(&self.arguments);
         let mut sudo = Sudo {
-            argv: self
-                .arguments
-                .iter()
-                .map(|argument| text(argument))
-                .collect(),
+            argv,
+            omitted_arguments,
             working_directory: bytes(&self.working),
             standard_input: self.input.kind.into(),
             input_path: (self.input.kind == Input::File).then(|| bytes(&self.input.path)),

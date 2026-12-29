@@ -138,6 +138,7 @@ impl Log {
             "terminal": sudo.terminal,
             "grace": sudo.grace_seconds,
             "non_interactive": sudo.non_interactive,
+            "omitted": sudo.omitted_arguments.as_ref().map(|omitted| omitted.count),
             "more_changeable": sudo.omitted_changeable_files,
             "changeable": sudo.changeable_files.iter().map(|file| text(file)).collect::<Vec<_>>(),
             "kept": kept.collect::<Vec<_>>(),
