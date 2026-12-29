@@ -16,7 +16,6 @@ import os
 import pathlib
 import pwd
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -407,23 +406,15 @@ def another_keyring(uid, answers):
     pipe.unlink()
     os.mkfifo(pipe)
     shutil.chown(pipe, USER, USER)
-    print("    with a pipe:", ends_within(60, "alohomora", "programs", "off").stdout)
-    equal(ends_within(60, "alohomora", "programs", "on", "--user", USER).returncode, 1)
+    # The bus itself reads the pipe too, and answers nobody any more.
+    end = ends_within(120, "alohomora", "programs", "off")
+    print("    with a pipe:", end.stdout, end.stderr)
+    equal(end.returncode, 0)
+    assert "may be left" in end.stdout, end.stdout
+    equal(ends_within(120, "alohomora", "programs", "on", "--user", USER).returncode, 1)
     pipe.unlink()
-    says(f"Programs of {USER} can now ask", "programs", "on", "--user", USER)
-    wait_until(answers, "the go-between")
-    bus = run(*session, "systemctl", "--user", "show", "-P", "MainPID", "dbus.service", "dbus-broker.service").split()
-    bus = next(int(pid) for pid in bus if pid != "0")
-    children = run("sh", "-c", f"pgrep -P {bus} || true").split()
-    for pid in (bus, *map(int, children)):
-        os.kill(pid, signal.SIGSTOP)
-    try:
-        end = ends_within(120, "alohomora", "programs", "off")
-        print("    with a bus that never answers:", end.stdout, end.stderr)
-        equal(end.returncode, 0)
-    finally:
-        for pid in (bus, *map(int, children)):
-            os.kill(pid, signal.SIGCONT)
+    subprocess.run(["pkill", "-KILL", "-u", USER, "dbus"])
+    run("systemctl", "restart", f"user@{uid}.service")
     says(f"Programs of {USER} can now ask", "programs", "on", "--user", USER)
     wait_until(answers, "the go-between")
     # Another user keeps theirs, and so does this one afterwards.
