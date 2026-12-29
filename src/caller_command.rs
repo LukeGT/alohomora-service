@@ -110,17 +110,17 @@ fn keep_tail(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// The real executable of `pid`, if its first argument names another program.
+pub fn other_executable(tree: &ProcTree, pid: u32, raw_cmdline: &[u8]) -> Option<PathBuf> {
+    let argv0 = String::from_utf8_lossy(raw_cmdline.split(|&b| b == 0).next()?);
+    let exe = tree.exe(pid)?;
+    argv0_mismatches_exe(tree, pid, &argv0, &exe).then_some(exe)
+}
+
 impl Spoof {
     fn detect(tree: &ProcTree, pid: u32, raw_cmdline: &[u8]) -> Option<Self> {
-        let argv0 = raw_cmdline
-            .split(|&b| b == 0)
-            .next()
-            .map(String::from_utf8_lossy);
-        let exe = tree
-            .exe(pid)
-            .zip(argv0)
-            .filter(|(exe, argv0)| argv0_mismatches_exe(tree, pid, argv0, exe))
-            .map(|(exe, _)| keep_tail(&neutralise(&exe.to_string_lossy()), MAX_SPOOF_EXE_CHARS));
+        let exe = other_executable(tree, pid, raw_cmdline)
+            .map(|exe| keep_tail(&neutralise(&exe.to_string_lossy()), MAX_SPOOF_EXE_CHARS));
         let args_moved = tree.arg_area_moved(pid) == Some(true);
         (exe.is_some() || args_moved).then_some(Self { exe, args_moved })
     }

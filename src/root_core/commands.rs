@@ -177,7 +177,7 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             Reply::Done
         }
         Ask::Requests => {
-            let requests = requests.list().await.into_iter();
+            let requests = requests.list().await?.into_iter();
             let waiting = requests.map(|listed| Waiting {
                 number: listed.number,
                 request: listed.request,
@@ -250,9 +250,10 @@ async fn approve<D: Disk + Send + Sync + 'static>(
     pairing: &Pairing<D>,
     request: RequestNumber,
     password: Passphrase,
-) -> Result<Reply, StoreError> {
+) -> Result<Reply, NotStarted> {
     let (device, master) = open_emergency(&pairing.store, password).await?;
-    let settlement = pairing.requests.approve_here(request, device, master).await;
+    let requests = &pairing.requests;
+    let settlement = requests.approve_here(request, device, master).await?;
     Ok(Reply::Settled(match settlement {
         Settlement::Settled(Outcome::Approved) => Settled::Approved,
         Settlement::Settled(Outcome::Refused) => Settled::Refused,

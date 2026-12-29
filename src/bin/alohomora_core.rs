@@ -1,8 +1,8 @@
 //! The root core of Protocol v2. It holds every key and never touches the network; see
 //! `pass_secret_service::root_core` and `systemd/protocol-v2/`.
 //!
-//! So far only the `alohomora` command can ask it for something: the Secret Service and sudo are not
-//! connected yet.
+//! So far only sudo's helper and the `alohomora` command can ask it for something: the Secret Service is
+//! not connected yet.
 //!
 //! | Variable | What it sets |
 //! | --- | --- |
@@ -33,6 +33,7 @@ use pass_secret_service::{
         process::protect_memory,
         requests::{Requests, Settings},
         store::Store,
+        sudo,
     },
     service_manager,
 };
@@ -62,8 +63,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let listener = service_manager::listener()?;
+    let [listener, helpers] =
+        service_manager::listeners(["alohomora-core.socket", "alohomora-sudo.socket"])?;
     listener.set_nonblocking(true)?;
+    helpers.set_nonblocking(true)?;
     let relay = RelayName::try_from(env::var("ALOHOMORA_RELAY")?)?;
     let runtime = directory("RUNTIME_DIRECTORY")?;
     let pairing = pairing::Settings {
@@ -82,8 +85,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         .build()?
         .block_on(async {
             let listener = UnixListener::from_std(listener)?;
+            let helpers = UnixListener::from_std(helpers)?;
             let user = NetworkUser::owning(&listener)?;
-            // Before anything else runs, so that it never ends without the goodbye.
+            // Before anything else runs, so that it never ends without closing the connections.
             let told = signal(SignalKind::terminate())?;
             let (requests, worker) = Requests::new(store.clone(), settings);
             let commands = commands::listen(&runtime)?;
@@ -94,6 +98,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             });
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
+                never = sudo::serve(&helpers, &requests, store.clone(), geteuid()) => match never {},
                 never = commands::serve(&commands, geteuid().as_raw(), pairing) => match never {},
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
@@ -102,7 +107,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
 }
 
-/// When systemd stops the service, every request ends, and the phones are told so (6.8).
+/// When systemd stops the service, the phones' connections end. sudo's requests go on when it is
+/// started again (6.6).
 async fn stop_when_told(mut told: Signal, requests: &Requests) {
     told.recv().await;
     requests.stop().await;

@@ -285,6 +285,10 @@ fn outdated(devices: &[(DeviceId, Device)]) -> BTreeSet<DeviceId> {
     each.flatten().copied().collect()
 }
 
+/// Only the current backup password's record says that an old one is outdated. **If somebody puts the
+/// old one's file back and the current record cannot be read, the old password opens.** Whoever can do
+/// both can also put the whole old store back (5.5).
+///
 /// A phone never is: its record may only have looked as if it could be a backup password.
 fn is_outdated(device: &(DeviceId, Device), outdated: &BTreeSet<DeviceId>) -> bool {
     is_emergency(device) && outdated.contains(&device.0)
@@ -635,7 +639,8 @@ impl<D: Disk> Folder<'_, D> {
 
     // Devices
 
-    /// Refuses one that was replaced before it reads anything.
+    /// Refuses one that was replaced before it reads anything, and an outdated backup password
+    /// ([`is_outdated`]).
     pub fn device(&self, keys: &HostKeys, id: &DeviceId) -> Result<Device> {
         if self.replacements()?.iter().any(|(_, old)| old == id) {
             return Err(StoreError::NotFound(DeviceId::NAME));

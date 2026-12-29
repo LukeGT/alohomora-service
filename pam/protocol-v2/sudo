@@ -1,0 +1,24 @@
+#%PAM-1.0
+# For Protocol v2. NOT INSTALLED BY ANYTHING YET. For every sudo but `sudo -i`. Never symlink this into a repository.
+
+session    required   pam_limits.so
+
+session    required   pam_env.so readenv=1 user_readenv=0
+session    required   pam_env.so readenv=1 envfile=/etc/default/locale user_readenv=0
+
+# Asks the phones. If none approves, the lines below decide, and at a terminal that is a password.
+auth       [success=done default=ignore] pam_exec.so quiet /usr/local/lib/alohomora/alohomora-sudo
+# Without a terminal a password prompt cannot work, and sudo-rs would only say "A terminal is required".
+# So this fails at once. It is pam_exec and not pam_deny, after which sudo-rs would try twice more and
+# ask the phones each time.
+auth       [success=1 default=ignore] pam_succeed_if.so quiet tty =~ /dev/*
+auth       requisite  pam_exec.so quiet /bin/false
+# One prompt, for either of two passwords. The first line asks and compares with the Linux password. If
+# it is another, the second line asks the root core whether it is the backup password, which the user
+# needs if every phone is lost. If it is the Linux password, or neither, common-auth decides as usual:
+# it gets the same text and does not ask again, so whatever else this machine demands still holds.
+auth       [success=1 default=ignore] pam_unix.so nullok
+auth       [success=done default=ignore] pam_exec.so quiet expose_authtok /usr/local/lib/alohomora/alohomora-sudo --password
+@include common-auth
+@include common-account
+@include common-session-noninteractive

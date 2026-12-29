@@ -3,7 +3,8 @@
 //! | Module | What it holds |
 //! | --- | --- |
 //! | [`message`] | How a request is made, hashed, signed and compressed |
-//! | [`approval`] | The key made for one request, and opening an answer with it |
+//! | [`approval`] | The key made for one version of a request, and opening an answer with it |
+//! | [`claim`] | What a requester keeps, to ask again under the same id after a restart |
 //! | [`state`] | Requests, limits and push messages, as a pure state machine |
 //! | [`clock`], [`process`] | Time, and the process that asks |
 //!
@@ -14,7 +15,8 @@
 //! ([`Requests::open_window`]). Pairing itself is in [`super::pairing`].
 
 pub(super) mod approval;
-pub(super) mod clock;
+pub mod claim;
+pub(crate) mod clock;
 pub(super) mod message;
 mod process;
 mod state;
@@ -38,9 +40,10 @@ use tokio::{
 
 use self::{
     approval::Returned,
+    claim::{Claim, Phones as KnownBy, Subject},
     clock::{sleep_until, unix_time, until_next_day, BootTime},
-    message::{payload, Kind, Opens, Prepared},
-    state::{Effect, Event, RequestsState},
+    message::{payload, Kind, Lasting, Opens, Prepared},
+    state::{Effect, Event, Origin, RequestsState},
 };
 pub use self::{
     message::{text, MessageError},
@@ -49,7 +52,7 @@ pub use self::{
 };
 use super::{
     disk::Disk,
-    ids::{DeviceId, RequestHash},
+    ids::{DeviceId, RequestHash, RequestId},
     keys::{MasterKey, Passphrase},
     network_link::{self, Link, PhoneConnection, Phones},
     store::{Device, Store},
@@ -75,6 +78,9 @@ pub struct Question {
     /// Runs once more before an approval counts, and says whether everything that the phone showed
     /// is still so (6.6). It must not take long.
     pub is_unchanged: Box<dyn Fn() -> bool + Send>,
+    /// For a requester that asks again if the core is restarted: a hash of all that `is_unchanged`
+    /// compares. Without it, the request ends with the core.
+    pub seen: Option<[u8; 32]>,
     /// A device that is not asked, because it is about to be replaced (7.5).
     pub except: Option<DeviceId>,
 }
@@ -92,6 +98,8 @@ impl Question {
             action,
             process: RequesterProcess::open(getpid())?,
             is_unchanged: Box::new(|| true),
+            // Nobody would be there to ask again, and what it is for ends with the core.
+            seen: None,
             except,
         })
     }
@@ -108,8 +116,13 @@ pub enum NotAsked {
     Store(#[from] StoreError),
     #[error("cannot watch the process that asks: {0}")]
     Process(#[from] io::Error),
-    #[error("the core is stopping")]
-    Stopping,
+    /// The claim is not for this process and this question, or the request waits already.
+    #[error("what was asked has changed since")]
+    NotTheSame,
+    #[error("the request has expired")]
+    Expired,
+    #[error(transparent)]
+    Stopping(#[from] Stopping),
 }
 
 /// What an approval is good for. It is for the one thing that was asked, and for now.
@@ -129,6 +142,8 @@ pub enum Ended {
     Cancelled,
     /// A phone approved, but what it showed had changed by then, or its new password is too weak.
     Refused,
+    /// The core is stopping, and the next one takes the request in again ([`Requests::ask_again`]).
+    Interrupted,
 }
 
 /// Why no pairing window was opened.
@@ -138,8 +153,8 @@ pub enum NoWindow {
     Busy,
     #[error("the network part of Alohomora is not running. Try again in a few seconds")]
     NoNetwork,
-    #[error("the core is stopping")]
-    Stopping,
+    #[error(transparent)]
+    Stopping(#[from] Stopping),
 }
 
 /// What happens on the connections of phones that are not paired, with the link to answer on.
@@ -154,6 +169,11 @@ pub struct Listed {
     pub request: Vec<u8>,
 }
 
+/// Requests that can come back have not ended with this core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the Alohomora service is stopping. If it is only restarting, try again in a few seconds")]
+pub struct Stopping;
+
 /// What became of an approval by the backup password.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settlement {
@@ -165,6 +185,7 @@ pub enum Settlement {
 /// A request that waits. **Dropping it cancels the request.**
 pub struct Ticket {
     status: watch::Receiver<Status>,
+    claim: Option<watch::Receiver<Claim>>,
     ended: oneshot::Receiver<(Ended, Option<DeviceId>)>,
     _present: oneshot::Sender<Infallible>,
 }
@@ -173,6 +194,12 @@ impl Ticket {
     /// Closes when the request has ended.
     pub fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()
+    }
+
+    /// What to keep for [`Requests::ask_again`], and whenever it changes. Only for a question with
+    /// [`Question::seen`].
+    pub fn claim(&self) -> Option<watch::Receiver<Claim>> {
+        self.claim.clone()
     }
 
     pub async fn ended(mut self) -> Ended {
@@ -184,12 +211,20 @@ impl Ticket {
     pub async fn ended_by(&mut self) -> (Ended, Option<DeviceId>) {
         // Without an answer, the core is stopping.
         let ended = (&mut self.ended).await;
-        ended.unwrap_or((Ended::Cancelled, None))
+        ended.unwrap_or_else(|_| match self.claim {
+            Some(_) => (Ended::Interrupted, None),
+            None => (Ended::Cancelled, None),
+        })
     }
 }
 
 enum Call {
-    Ask(Box<Question>, oneshot::Sender<Result<Ticket, NotAsked>>),
+    Ask(
+        Box<Question>,
+        Option<Claim>,
+        oneshot::Sender<Result<Ticket, NotAsked>>,
+    ),
+    Withdraw(KnownBy),
     Unblock(u32),
     Stop,
     Network(Link, network_link::Event),
@@ -220,7 +255,7 @@ impl Requests {
         let worker = Worker {
             store,
             lifetime: settings.lifetime,
-            state: RequestsState::new(settings),
+            state: RequestsState::new(settings, BootTime::now()),
             link: None,
             window: None,
             leaving: JoinSet::new(),
@@ -230,10 +265,29 @@ impl Requests {
 
     /// Returns as soon as the request is made, or refused by a limit.
     pub async fn ask(&self, question: Question) -> Result<Ticket, NotAsked> {
+        self.ask_with(question, None).await
+    }
+
+    /// For a request that an earlier core made, which has ended since. The request keeps its id, its
+    /// place and its hour, and counts for no limit. **No answer to the version before counts for this
+    /// one**, because it has a key of its own.
+    ///
+    /// The question has to be of the same process and have the same [`Question::seen`]. Anyone who may
+    /// call this may present an id, so nobody else must reach it than those who may ask for others.
+    pub async fn ask_again(&self, question: Question, claim: Claim) -> Result<Ticket, NotAsked> {
+        self.ask_with(question, Some(claim)).await
+    }
+
+    /// The requester with this claim has gone while there was no core. Phones that show its request
+    /// are told that it is over, as after any other end (9.3).
+    pub async fn withdraw(&self, claim: Claim) {
+        let _ = self.0.send(Call::Withdraw(claim.phones)).await;
+    }
+
+    async fn ask_with(&self, question: Question, claim: Option<Claim>) -> Result<Ticket, NotAsked> {
         let (reply, answer) = oneshot::channel();
-        let call = Call::Ask(Box::new(question), reply);
-        self.0.send(call).await.map_err(|_| NotAsked::Stopping)?;
-        answer.await.map_err(|_| NotAsked::Stopping)?
+        let call = Call::Ask(Box::new(question), claim, reply);
+        self.hears(call, answer).await?
     }
 
     /// Ends a user's block, and cancels the user's requests (6.7). For root only.
@@ -246,8 +300,7 @@ impl Requests {
     pub async fn open_window(&self, token: RelayToken) -> Result<Window, NoWindow> {
         let (reply, answer) = oneshot::channel();
         let call = Call::OpenWindow(token, reply);
-        self.0.send(call).await.map_err(|_| NoWindow::Stopping)?;
-        answer.await.map_err(|_| NoWindow::Stopping)?
+        self.hears(call, answer).await?
     }
 
     /// This phone was stored just now. From here on its connection is that of a paired phone.
@@ -261,10 +314,9 @@ impl Requests {
     }
 
     /// What the backup password can approve now: everything but what only a phone can do (7.2, 7.5).
-    pub async fn list(&self) -> Vec<Listed> {
+    pub async fn list(&self) -> Result<Vec<Listed>, Stopping> {
         let (reply, answer) = oneshot::channel();
-        let _ = self.0.send(Call::List(reply)).await;
-        answer.await.unwrap_or_default()
+        self.hears(Call::List(reply), answer).await
     }
 
     /// Approves one request of [`Self::list`]. That the caller has the master key is the proof, and
@@ -274,7 +326,7 @@ impl Requests {
         request: RequestNumber,
         device: DeviceId,
         master: MasterKey,
-    ) -> Settlement {
+    ) -> Result<Settlement, Stopping> {
         let (reply, answer) = oneshot::channel();
         let call = Call::ApproveHere {
             request,
@@ -282,12 +334,17 @@ impl Requests {
             master,
             reply,
         };
-        let _ = self.0.send(call).await;
-        answer.await.unwrap_or(Settlement::NotWaiting)
+        self.hears(call, answer).await
     }
 
-    /// Cancels every request and tells the phones that are connected (6.8). The work ends once they
-    /// are gone, for which the caller has to set a limit.
+    async fn hears<T>(&self, call: Call, answer: oneshot::Receiver<T>) -> Result<T, Stopping> {
+        self.0.send(call).await.map_err(|_| Stopping)?;
+        answer.await.map_err(|_| Stopping)
+    }
+
+    /// Ends the connections of the phones, and then the work, for which the caller has to set a limit.
+    /// Requests that can come back do not end, and the phones are not told anything of them. All
+    /// others are cancelled (6.8).
     pub async fn stop(&self) {
         let _ = self.0.send(Call::Stop).await;
     }
@@ -301,10 +358,13 @@ impl Phones for Requests {
 
 /// What is kept for a request while it waits.
 struct Waiting {
+    id: RequestId,
     prepared: Prepared,
     process: RequesterProcess,
     is_unchanged: Box<dyn Fn() -> bool + Send>,
     status: watch::Sender<Status>,
+    /// If it can come back.
+    claim: Option<watch::Sender<Claim>>,
     ended: oneshot::Sender<(Ended, Option<DeviceId>)>,
 }
 
@@ -366,9 +426,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
             tokio::select! {
                 () = window_closed => self.close_window().await,
                 Some(call) = calls.recv() => match call {
-                    Call::Ask(question, reply) => {
+                    Call::Ask(question, claim, reply) => {
                         // If nobody takes it any more, that cancels the request.
-                        let _ = reply.send(self.ask(*question).await);
+                        let _ = reply.send(self.ask(*question, claim).await);
+                    }
+                    Call::Withdraw(phones) => {
+                        let fetched = phones.into_iter().filter(|(_, known)| known.shown().is_some());
+                        let devices = fetched.map(|(device, _)| device).collect();
+                        self.step(Event::Withdrawn(devices)).await;
                     }
                     Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
                     Call::OpenWindow(token, reply) => {
@@ -487,32 +552,92 @@ impl<D: Disk + Send + Sync> Worker<D> {
         Settlement::Settled(outcome)
     }
 
-    async fn ask(&mut self, question: Question) -> Result<Ticket, NotAsked> {
+    /// The id of a request, and when it was first asked.
+    fn identify(
+        &self,
+        question: &Question,
+        claim: Option<&Claim>,
+        now: BootTime,
+    ) -> Result<(RequestId, BootTime), NotAsked> {
+        let asked_at = claim.map_or(now, |claim| claim.asked_at);
+        let Some(seen) = question.seen else {
+            return match claim {
+                None => Ok((RequestId::generate()?, asked_at)),
+                Some(_) => Err(NotAsked::NotTheSame),
+            };
+        };
+        let key = self.store.request_id_key()?;
+        let subject = Subject {
+            process: question.process.identity()?,
+            asked_at,
+            seen,
+        };
+        let Some(Claim { id, .. }) = claim else {
+            return Ok((subject.new_id(&key)?, asked_at));
+        };
+        let mut waiting = self.state.waiting(now);
+        if !subject.has(&key, id)? || waiting.any(|(_, waiting)| waiting.id == *id) {
+            return Err(NotAsked::NotTheSame);
+        }
+        if asked_at + self.lifetime <= now {
+            return Err(NotAsked::Expired);
+        }
+        Ok((*id, asked_at))
+    }
+
+    async fn ask(&mut self, question: Question, claim: Option<Claim>) -> Result<Ticket, NotAsked> {
+        let now = BootTime::now();
+        if claim.is_none() {
+            self.state.may_ask(question.requester.uid, now)?;
+        }
+        let (id, asked_at) = self.identify(&question, claim.as_ref(), now)?;
         let Question {
             requester,
             action,
             process,
             is_unchanged,
+            seen,
             except,
         } = question;
         let uid = requester.uid;
-        self.state.may_ask(uid, BootTime::now())?;
         let mut devices = self.store.devices()?;
         devices.retain(|(id, _)| Some(*id) != except);
         let host_key = self.store.host_key();
-        let prepared = Prepared::new(requester, action, self.lifetime, host_key, &devices)?;
+        let lasting = Lasting {
+            id,
+            created_at: unix_time().saturating_sub(now.since(asked_at)),
+            lifetime: self.lifetime,
+        };
+        let prepared = Prepared::new(requester, action, &lasting, host_key, &devices)?;
         let watched = process.try_clone()?;
         let (tell_status, status) = watch::channel(Status::Asking);
         let (tell_end, ended) = oneshot::channel();
+        let origin = match claim {
+            None => Origin::New,
+            Some(Claim { phones, .. }) => Origin::Returned { asked_at, phones },
+        };
+        let (tell_claim, claim) = seen
+            .map(|_| {
+                watch::channel(Claim {
+                    id,
+                    asked_at,
+                    phones: KnownBy::new(),
+                })
+            })
+            .unzip();
         let (present, absent) = oneshot::channel::<Infallible>();
         let asked = Event::Asked {
             uid,
+            origin,
+            can_return: seen.is_some(),
             devices: prepared.copies.keys().copied().collect(),
             prepared: Waiting {
+                id,
                 prepared,
                 process,
                 is_unchanged,
                 status: tell_status,
+                claim: tell_claim,
                 ended: tell_end,
             },
         };
@@ -528,6 +653,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         info!("Asked the phones: {request} of user {uid}");
         Ok(Ticket {
             status,
+            claim,
             ended,
             _present: present,
         })
@@ -553,6 +679,16 @@ impl<D: Disk + Send + Sync> Worker<D> {
             waiting.status.send_if_modified(|told| {
                 let is_new = *told != status;
                 *told = status;
+                is_new
+            });
+        }
+        for (waiting, phones) in self.state.phones() {
+            let Some(claim) = &waiting.claim else {
+                continue;
+            };
+            claim.send_if_modified(|kept| {
+                let is_new = kept.phones != phones;
+                kept.phones = phones;
                 is_new
             });
         }

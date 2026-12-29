@@ -42,6 +42,7 @@ pub mod label {
     pub const DEVICE_RECORD: &str = "alohomora device record";
     pub const RELAY_HOST: &str = "alohomora relay host";
     pub const REQUEST: &str = "alohomora request";
+    pub const REQUEST_ID_KEY: &str = "alohomora request id key";
     pub const APPROVAL: &str = "alohomora approval";
     pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
     pub const PAIR_PROOF_KEY: &str = "alohomora pairing proof key";
@@ -95,15 +96,24 @@ impl DerivedKey {
         self.0.expose(read)
     }
 
-    /// Whether `mac` is HMAC-SHA256 of the parts, one after the other. In constant time.
+    /// HMAC-SHA256 of the parts, one after the other. All but one need a fixed length, or two different
+    /// lists could give the same.
+    pub fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        self.hmac(parts).finalize().into_bytes().into()
+    }
+
+    /// Whether `mac` is that of the parts. In constant time.
     pub fn is_mac(&self, parts: &[&[u8]], mac: &[u8]) -> bool {
+        self.hmac(parts).verify_slice(mac).is_ok()
+    }
+
+    fn hmac(&self, parts: &[&[u8]]) -> Hmac<Sha256> {
         let state = self.0.expose(|key| {
             <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length")
         });
-        let state = parts
+        parts
             .iter()
-            .fold(state, |state, part| state.chain_update(part));
-        state.verify_slice(mac).is_ok()
+            .fold(state, |state, part| state.chain_update(part))
     }
 
     /// `AEAD(key, plaintext, aad)`, where `aad` is the parts one after the other.

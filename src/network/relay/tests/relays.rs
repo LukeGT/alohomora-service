@@ -256,6 +256,10 @@ async fn real(pushes: Pushes, wakes_today: Option<usize>) -> (SocketAddr, Runnin
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
+            // As above.
+            if !line.starts_with('{') {
+                continue;
+            }
             let push: ToGoogle = serde_json::from_str(&line).unwrap_or_else(|_| panic!("{line}"));
             pushes.lock().unwrap().push(push.into());
         }

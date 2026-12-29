@@ -119,8 +119,9 @@ pub enum Device {
     Emergency {
         name: String,
         record: EmergencyRecord,
-        /// Those whose place it took, and all that may have been one of them. None of these counts as
-        /// a backup password any more, wherever its file comes from.
+        /// Those whose place it took, and all that may have been one of them. As long as
+        /// this record can be read, none of these counts as a backup password any more, wherever its
+        /// file comes from.
         outdates: BTreeSet<DeviceId>,
     },
 }

@@ -45,14 +45,17 @@ use super::{
     requests::{
         approval::Returned,
         clock::{sleep_until, BootTime},
-        message::{payload, Prepared},
+        message::{payload, Lasting, Prepared},
         Approval, Ended, NoWindow, Question, Requests, Status, Window,
     },
     store::{apart, Attestation, OnTrial, Phone, Store},
     tasks::{phones, CodeAnswer, GivenCode, NewPhone, Progress, Step, Task, BACKUP_PASSWORD},
     StoreError,
 };
-use crate::boundary::{FirebaseId, Payload, PhonePin, RelayName};
+use crate::{
+    boundary::{FirebaseId, Payload, PhonePin, RelayName},
+    wording,
+};
 
 /// How long the user has until the new phone is approved, and again until it has confirmed (7.1).
 /// Making the phone's key can take half a minute of the first.
@@ -140,19 +143,20 @@ pub enum PairingError {
     Unsuitable(&'static str),
     #[error("That was not the code that the new phone shows.")]
     WrongCode,
-    #[error("The other phone said no, or a wrong code was typed there.")]
+    #[error("{}, or a wrong code was typed on the other phone", wording::DENIED)]
     Denied,
-    #[error("The request on the other phone ended without an answer.")]
-    NotApproved,
+    /// What became of the request on the other phone.
+    #[error("{0}")]
+    NotApproved(&'static str),
     #[error("The new phone did not confirm. Its key does not work, or you cancelled.")]
     TrialFailed,
     #[error("The backup password was wrong too often.")]
     WrongPasswords,
-    #[error("The backup password was too weak.")]
+    #[error("{}", wording::TOO_WEAK)]
     WeakPassword,
     #[error("Another command took its place.")]
     Stopped,
-    #[error("The phones cannot be asked: {0}.")]
+    #[error("{what}: {0}", what = wording::NOT_ASKED)]
     NotAsked(String),
     #[error("{0}")]
     Store(#[from] StoreError),
@@ -500,7 +504,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
                 (ended, by) = ticket.ended_by() => return match (ended, by) {
                     (Ended::Approved(Approval::Release(master)), Some(by)) => Ok((by, master)),
                     (Ended::Denied, _) => Err(PairingError::Denied),
-                    _ => Err(PairingError::NotApproved),
+                    (ended, _) => Err(PairingError::NotApproved(wording::ended(&ended))),
                 },
                 // It closes at the end, which the branch above tells.
                 Ok(()) = status.changed() => {
@@ -550,9 +554,9 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         let device = on_trial.device();
         let requester = run.wanted.requester.clone();
         let host_key = self.store.host_key();
-        let lifetime = self.settings.window;
+        let lasting = Lasting::once(self.settings.window)?;
         let id = device.0;
-        let prepared = Prepared::new(requester, action, lifetime, host_key, &[device])
+        let prepared = Prepared::new(requester, action, &lasting, host_key, &[device])
             .map_err(|_| PairingError::TrialFailed)?;
         guest.trial = Some(Trial {
             id,

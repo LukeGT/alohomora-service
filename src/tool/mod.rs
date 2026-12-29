@@ -30,6 +30,7 @@ use crate::{
         ids::DeviceId,
         tasks::{CodeAnswer, NewPhone, Step, Task},
     },
+    wording,
 };
 
 /// Approve with your phone what this machine asks for.
@@ -337,7 +338,8 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
             "That is not the backup password. The pairing goes on, so run the same command again.",
         )),
         CodeAnswer::NotChecked(why) => Err(failed(format!(
-            "The backup password could not be checked: {}. The pairing goes on, so try again.",
+            "The code is right, but {}: {}. The pairing goes on, so try again.",
+            wording::PASSWORD_NOT_CHECKED,
             show::escape(why.as_bytes())
         ))),
         CodeAnswer::TooEarly => Err(failed(
@@ -409,10 +411,10 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         } => {
             let text = format!(
                 "open the request on a phone that is paired already ({}), and type the code that {} \
-                 shows.{}",
+                 shows. Request: {}.",
                 names(&asked),
                 named(&phone),
-                show::reached(status)
+                wording::status(status)
             );
             (with_details(waiting(text), &phone), Exit::Waiting)
         }
@@ -448,9 +450,9 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         }
         Step::Password { asked, status } => {
             let text = format!(
-                "choose a new backup password on your phone ({}).{}",
+                "choose a new backup password on your phone ({}). Request: {}.",
                 names(&asked),
-                show::reached(status)
+                wording::status(status)
             );
             (vec![waiting(text)], Exit::Waiting)
         }
@@ -645,14 +647,11 @@ async fn approve(core: &mut Core, console: &Console, id: &str) -> Result<String,
     let Reply::Settled(settled) = core.ask(&ask).await? else {
         return Err(ToolError::OutOfPlace);
     };
-    match settled {
-        Settled::Approved => Ok("Approved.".to_owned()),
-        Settled::Cancelled => Err(failed(
-            "The program that asked is gone. Nothing was approved.",
-        )),
-        Settled::Refused => Err(failed("Something changed meanwhile. Nothing was approved.")),
-        Settled::NotWaiting => Err(failed(
-            "The request ended before that. Nothing was approved.",
-        )),
-    }
+    let why = match settled {
+        Settled::Approved => return Ok("Approved.".to_owned()),
+        Settled::Cancelled => format!("{}, the program that asked is gone", wording::CANCELLED),
+        Settled::Refused => wording::CHANGED.to_owned(),
+        Settled::NotWaiting => "the request ended before that".to_owned(),
+    };
+    Err(failed(format!("Nothing was approved: {why}.")))
 }

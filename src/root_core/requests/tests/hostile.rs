@@ -52,7 +52,9 @@ impl Hostile {
 
     pub async fn with(store: Arc<Store<SimDisk>>) -> Self {
         let (stream, core) = UnixStream::pair().unwrap();
-        let (requests, worker) = Requests::new(store.clone(), Settings::default());
+        let mut settings = Settings::default();
+        settings.times.gather = Duration::ZERO;
+        let (requests, worker) = Requests::new(store.clone(), settings);
         let mut tasks = JoinSet::new();
         tasks.spawn({
             let (requests, store) = (requests.clone(), store.clone());
@@ -375,7 +377,7 @@ async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_coun
     let mut worker = Worker {
         store: Arc::new(Sample::new().store),
         lifetime: settings.lifetime,
-        state: RequestsState::new(settings),
+        state: RequestsState::new(settings, BootTime::now()),
         link: None,
         window: None,
         leaving: JoinSet::new(),
@@ -385,7 +387,7 @@ async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_coun
         process: process(child.id()),
         ..sudo()
     };
-    let _ticket = worker.ask(question).await.unwrap();
+    let _ticket = worker.ask(question, None).await.unwrap();
     let device = PHONE.id();
     let prepared = &worker
         .state

@@ -4,17 +4,14 @@
 use std::fmt::Write;
 
 use alohomora_protocol::{
-    approval_request::Action, load, ApprovalRequest, Attribute, Input, Operation, Target,
+    approval_request::Action, load, ApprovalRequest, Attribute, Input, Operation, Sudo, Target,
     TargetKind, Text,
 };
 use qrcode::{types::Color, EcLevel, QrCode};
 
 use crate::{
     control::PhoneInfo,
-    root_core::{
-        requests::Status,
-        store::{Attestation, SecurityLevel},
-    },
+    root_core::store::{Attestation, SecurityLevel},
 };
 
 /// The escaping rule of 6.3. Letters outside ASCII are not marked here.
@@ -147,20 +144,6 @@ fn text(text: &Text) -> String {
     format!("{start} [{} bytes left out] {end}", text.omitted_bytes)
 }
 
-/// What became of a request on the phones, if the user can do something about it.
-pub fn reached(status: Status) -> &'static str {
-    match status {
-        Status::Asking | Status::Sent => "",
-        Status::Reached => " It has the request.",
-        Status::NotificationsOff => {
-            " It has the request, but its notifications are off. Open the app."
-        }
-        Status::NotReached => " It has not been reached yet. Open the app on it.",
-        Status::PushLimit => " No more push messages can be sent now. Open the app.",
-        Status::OutdatedKey => " Its key is outdated, so it cannot approve this.",
-    }
-}
-
 /// A request for the backup password: one line, and everything there is to know.
 pub struct Shown {
     /// In hexadecimal.
@@ -201,7 +184,7 @@ pub fn request(bytes: &[u8]) -> Option<Shown> {
     let targets = |targets: &[Target]| targets.iter().map(target).collect::<Vec<_>>();
     let quoted = |label: &str| format!("\"{}\"", escape(label.as_bytes()));
     let (title, mut details) = match request.action? {
-        Action::Sudo(sudo) => sudo_command(&sudo),
+        Action::Sudo(sudo) => sudo_command(&sudo)?,
         Action::Read(read) => ("Read secrets".to_owned(), targets(&read.targets)),
         Action::Delete(delete) => ("Delete".to_owned(), targets(&delete.targets)),
         Action::Write(write) => {
@@ -248,21 +231,53 @@ pub fn request(bytes: &[u8]) -> Option<Shown> {
     Some(Shown { id, title, details })
 }
 
-fn sudo_command(sudo: &alohomora_protocol::Sudo) -> (String, Vec<String>) {
+/// `None` if what it says of its arguments makes no sense.
+fn sudo_command(sudo: &Sudo) -> Option<(String, Vec<String>)> {
     let argv: Vec<_> = sudo.argv.iter().map(text).collect();
     let mut details = vec![format!("In {}", escape(&sudo.working_directory))];
     // Each by itself, so that a space cannot look like the end of one.
-    let arguments = argv.iter().enumerate();
-    details.extend(arguments.map(|(at, argument)| format!("  argument {at}: {argument}")));
+    let lines = |from: usize, arguments: &[String]| {
+        let lines = arguments.iter().zip(from..);
+        let lines = lines.map(|(argument, at)| format!("  argument {at}: {argument}"));
+        lines.collect::<Vec<_>>()
+    };
+    let title = match &sudo.omitted_arguments {
+        None => {
+            details.extend(lines(0, &argv));
+            argv.join(" ")
+        }
+        Some(omitted) => {
+            let (after, count) = (omitted.after.try_into().ok()?, omitted.count);
+            let (first, last) = argv.split_at_checked(after)?;
+            let gap = format!("[{count} arguments left out]");
+            details.extend(lines(0, first));
+            details.push(format!(
+                "  Warning: {count} arguments with {} bytes are left out here.",
+                omitted.bytes
+            ));
+            details.extend(lines(after.checked_add(count.try_into().ok()?)?, last));
+            [first, &[gap], last].concat().join(" ")
+        }
+    };
     let user = sudo.target_user.as_deref().unwrap_or("root");
     details.push(format!("As {}", escape(user.as_bytes())));
     if let Some(group) = &sudo.target_group {
         details.push(format!("As group {}", escape(group.as_bytes())));
     }
+    // It is certain only if nobody else than root decides what is there (6.1).
+    let command = sudo.resolved_command.as_ref();
+    let (command, target) = if command.is_some_and(|path| sudo.changeable_files.contains(path)) {
+        (
+            "Command, not verified",
+            "The command now leads to, not verified",
+        )
+    } else {
+        ("Command", "The command is a link to")
+    };
     let paths = [
         ("Shell", &sudo.shell),
-        ("Command", &sudo.resolved_command),
-        ("The command is a link to", &sudo.command_target),
+        (command, &sudo.resolved_command),
+        (target, &sudo.command_target),
         ("Input from", &sudo.input_path),
     ];
     for (name, path) in paths {
@@ -287,10 +302,6 @@ fn sudo_command(sudo: &alohomora_protocol::Sudo) -> (String, Vec<String>) {
             matches!(sudo.operation(), Operation::Shell | Operation::Login),
             "it opens a shell, and what is typed there is not shown",
         ),
-        (
-            sudo.resolved_command.is_none(),
-            "the command could not be found",
-        ),
     ];
     let warnings = warnings.into_iter().filter(|(is_so, _)| *is_so);
     details.extend(warnings.map(|(_, warning)| format!("Warning: {warning}.")));
@@ -301,6 +312,10 @@ fn sudo_command(sudo: &alohomora_protocol::Sudo) -> (String, Vec<String>) {
         let file = escape(file);
         details.push(format!("Warning: {file} can change after you approve."));
     }
+    if sudo.omitted_changeable_files > 0 {
+        let more = sudo.omitted_changeable_files;
+        details.push(format!("Warning: and {more} more files can."));
+    }
     for variable in &sudo.preserved_environment {
         let value = variable.value.as_ref().map(text).unwrap_or_default();
         details.push(format!(
@@ -308,7 +323,7 @@ fn sudo_command(sudo: &alohomora_protocol::Sudo) -> (String, Vec<String>) {
             escape(variable.name.as_bytes())
         ));
     }
-    (argv.join(" "), details)
+    Some((title, details))
 }
 
 #[cfg(test)]
@@ -351,6 +366,62 @@ mod tests {
         assert_eq!(
             hardware(&Attestation::Failed { warnings }),
             ["Warning: One.", "Warning: \\u{1b}Two."]
+        );
+    }
+
+    fn fixture(name: &str) -> Shown {
+        let path = format!(
+            "{}/protocol/fixtures/ApprovalRequest/{name}.binpb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        request(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn what_is_left_out_of_a_sudo_is_said_where_it_is() {
+        let Shown { title, details, .. } = fixture("sudo-more-arguments");
+        assert!(title.contains(" arguments left out]"), "{title}");
+        let at = details
+            .iter()
+            .position(|line| line.contains("are left out here"))
+            .unwrap();
+        // The numbers go on where the complete list does.
+        let number = |line: &str| {
+            let number = line.strip_prefix("  argument ").unwrap();
+            number.split_once(':').unwrap().0.parse::<u32>().unwrap()
+        };
+        let count = details[at].strip_prefix("  Warning: ").unwrap();
+        let count: u32 = count.split_once(' ').unwrap().0.parse().unwrap();
+        let (before, after) = (number(&details[at - 1]), number(&details[at + 1]));
+        assert_eq!(after, before + count + 1);
+
+        let Shown { details, .. } = fixture("sudo-more-files");
+        let is_more = |line: &String| line.starts_with("Warning: and ");
+        assert!(details.iter().any(is_more), "{details:?}");
+    }
+
+    #[test]
+    fn a_command_that_can_change_is_not_shown_as_certain() {
+        let sudo = |changeable: &[&[u8]]| Sudo {
+            argv: vec![Text {
+                start: b"sudo".to_vec(),
+                ..Text::default()
+            }],
+            resolved_command: Some(b"tool".to_vec()),
+            command_target: Some(b"/opt/tool".to_vec()),
+            changeable_files: changeable.iter().map(|file| file.to_vec()).collect(),
+            ..Sudo::default()
+        };
+        let shows = |sudo: &Sudo, line: &str| {
+            let (_, details) = sudo_command(sudo).unwrap();
+            assert!(details.iter().any(|shown| shown == line), "{details:?}");
+        };
+        shows(&sudo(&[]), "Command: tool");
+        shows(&sudo(&[]), "The command is a link to: /opt/tool");
+        shows(&sudo(&[b"tool"]), "Command, not verified: tool");
+        shows(
+            &sudo(&[b"tool"]),
+            "The command now leads to, not verified: /opt/tool",
         );
     }
 

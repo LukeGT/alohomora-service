@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use alohomora_protocol::{
-    host_message::Body, load, Answer, HostMessage, Outcome, PhoneHello, Settled, Shown,
+    host_message::Body, load, Answer, HostMessage, Outcome, Pending, PhoneHello, Settled, Shown,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rcgen::{CertificateParams, KeyPair};
@@ -230,13 +230,18 @@ impl Session<'_> {
         message.body
     }
 
+    /// What the phone shows of it, if it holds.
+    pub fn check(&self, pending: Pending) -> Shows {
+        check(self.phone, &self.host, pending).unwrap()
+    }
+
     /// Everything that waits for this phone.
     pub async fn list(&mut self) -> Vec<Shows> {
         let mut list = Vec::new();
         loop {
             match self.next().await.expect("the connection ended") {
                 Body::Pending(pending) => {
-                    list.push(check(self.phone, &self.host, pending).unwrap());
+                    list.push(self.check(pending));
                 }
                 Body::AllPendingSent(_) => return list,
                 other => panic!("{other:?}"),

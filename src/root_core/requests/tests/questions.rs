@@ -10,6 +10,10 @@ pub fn process(pid: u32) -> RequesterProcess {
     RequesterProcess::open(pid).unwrap()
 }
 
+pub fn own_process() -> RequesterProcess {
+    process(getpid().as_raw_nonzero().get().unsigned_abs())
+}
+
 fn question(action: Action) -> Question {
     let pid = getpid().as_raw_nonzero().get().unsigned_abs();
     Question {
@@ -27,6 +31,7 @@ fn question(action: Action) -> Question {
         action,
         process: process(pid),
         is_unchanged: Box::new(|| true),
+        seen: None,
         except: None,
     }
 }
@@ -43,6 +48,14 @@ pub fn true_as_root() -> Sudo {
 
 pub fn sudo() -> Question {
     question(Action::Sudo(true_as_root()))
+}
+
+/// One that can be asked again after a restart.
+pub fn lasting_sudo() -> Question {
+    Question {
+        seen: Some([7; 32]),
+        ..sudo()
+    }
 }
 
 /// Asks for the item "one" of [`crate::root_core::tests::support::Sample`].

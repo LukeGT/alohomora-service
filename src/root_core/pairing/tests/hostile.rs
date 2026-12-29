@@ -652,19 +652,19 @@ async fn the_passphrase_does_not_approve_a_pairing_like_another_request() {
             .unwrap();
         requests.approve_here(serde_json::from_str(number).unwrap(), device, master)
     };
-    assert_eq!(requests.list().await, []);
-    assert_eq!(approve("1").await, Settlement::NotWaiting);
+    assert_eq!(requests.list().await, Ok(vec![]));
+    assert_eq!(approve("1").await, Ok(Settlement::NotWaiting));
     // The number is right: the next one is the second.
     let _ticket = requests.ask(sudo()).await.unwrap();
-    assert!(matches!(approve("2").await, Settlement::Settled(_)));
+    assert!(matches!(approve("2").await, Ok(Settlement::Settled(_))));
     assert!(!running.result.is_finished());
     assert_eq!(host.phones(), 1);
     // Nor does it ask for its own successor.
     let action = Action::SetBackupPassword(SetBackupPassword {});
     let question = Question::by_root(sudo().requester, action, None).unwrap();
     let _ticket = requests.ask(question).await.unwrap();
-    assert_eq!(requests.list().await, []);
-    assert_eq!(approve("3").await, Settlement::NotWaiting);
+    assert_eq!(requests.list().await, Ok(vec![]));
+    assert_eq!(approve("3").await, Ok(Settlement::NotWaiting));
 }
 
 /// It came before the window was taken, and speaks afterwards.
@@ -1041,6 +1041,32 @@ fn an_old_backup_password_that_comes_back_does_not_count_and_goes_at_the_next_st
     assert!(disk.files().contains(&path));
     check(&open(disk).unwrap());
     assert!(!disk.files().contains(&path));
+}
+
+/// Only the current record says that the old one is outdated.
+#[test]
+fn an_old_backup_password_opens_if_the_current_record_cannot_be_read() {
+    for is_damaged in [true, false] {
+        let sample = Sample::new();
+        let (disk, path) = (&sample.disk, device_path(&sample.emergency));
+        let old = disk.contents(&path);
+        let master = PHONE.unlock(&sample.store).unwrap();
+        let new = passphrase(NEW_PASSWORD);
+        let store = &sample.store;
+        store
+            .replace_emergency(&master, "New".into(), &new)
+            .unwrap();
+        let current = device_path(&store.emergency_device().unwrap());
+        disk.put(&path, old);
+        assert!(store.open_with_password(&passphrase(PASSPHRASE)).is_err());
+        if is_damaged {
+            disk.put(&current, "damaged");
+        } else {
+            disk.fail_reads(Some(&current), 0, usize::MAX);
+        }
+        assert!(store.open_with_password(&passphrase(PASSPHRASE)).is_ok());
+        assert!(store.open_with_password(&new).is_err());
+    }
 }
 
 /// Two that nobody said anything about, as after a store was put together from backups.

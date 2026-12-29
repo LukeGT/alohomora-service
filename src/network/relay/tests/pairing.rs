@@ -56,29 +56,29 @@ with_each_relay!(
 );
 
 /// A phone that has scanned the code, connected and proved it.
-struct Joined<'a> {
+pub(super) struct Joined<'a> {
     new: NewPhone<'a>,
-    session: Session<'a>,
+    pub(super) session: Session<'a>,
     sent: Sent,
-    code: String,
+    pub(super) code: String,
 }
 
 impl World {
     /// What the command prints, and it has to succeed.
-    async fn says(&self, words: &[&str]) -> String {
+    pub(super) async fn says(&self, words: &[&str]) -> String {
         let said = runs(words, &self.commands).await;
         said.unwrap_or_else(|error| panic!("{words:?}: {error}"))
             .text
     }
 
-    async fn fails(&self, words: &[&str], text: &str) {
+    pub(super) async fn fails(&self, words: &[&str], text: &str) {
         let error = runs(words, &self.commands).await;
         let error = error.expect_err("it succeeded").to_string();
         assert!(error.contains(text), "{words:?}: {error}");
     }
 
     /// `status` says this. It may take a moment.
-    async fn stands(&self, exit: Exit, text: &str) -> String {
+    pub(super) async fn stands(&self, exit: Exit, text: &str) -> String {
         let mut last = String::new();
         for _ in 0..100 {
             let said = runs(&["status"], &self.commands).await.unwrap();
@@ -93,7 +93,7 @@ impl World {
     }
 
     /// The link that the command prints.
-    async fn link(&self, words: &[&str]) -> String {
+    pub(super) async fn link(&self, words: &[&str]) -> String {
         link_in(&self.says(words).await)
     }
 
@@ -109,7 +109,7 @@ impl World {
         }
     }
 
-    async fn joins<'a>(&self, phone: &'a TestPhone, link: &str) -> Joined<'a> {
+    pub(super) async fn joins<'a>(&self, phone: &'a TestPhone, link: &str) -> Joined<'a> {
         let new = NewPhone::new(phone, &self.maker, link);
         let mut session = self.connects(&new).await;
         let Some(Body::PairCommit(commit)) = session.next().await else {
@@ -136,7 +136,7 @@ impl World {
         phones.map(|(_, phone)| phone.name().to_owned()).collect()
     }
 
-    fn opens(&self, password: &str) -> bool {
+    pub(super) fn opens(&self, password: &str) -> bool {
         let device = self.store.emergency_device().unwrap();
         let opened = self.store.open_emergency(&device, &passphrase(password));
         opened.is_ok()
@@ -157,7 +157,7 @@ impl<'a> Joined<'a> {
     }
 
     /// The fingerprint. Then the phone is paired, and the connection goes on as that of a paired one.
-    async fn confirms(&mut self, world: &World) {
+    pub(super) async fn confirms(&mut self, world: &World) {
         let trial = self.trial().await;
         let answer = self.new.confirm(&world.way.host, &trial);
         self.session.say(answer).await;
@@ -187,7 +187,7 @@ impl<'a> Joined<'a> {
 }
 
 /// `PHONE`, on which the user types a code. As the app, it says no if that is not the right one.
-async fn approve_on(world: &World, code: &str) -> Outcome {
+pub(super) async fn approve_on(world: &World, code: &str) -> Outcome {
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let shows = session.fetch().await;
     let Some(Action::PairDevice(asked)) = &shows.request.action else {
@@ -201,7 +201,7 @@ async fn approve_on(world: &World, code: &str) -> Outcome {
     session.answer(answer).await
 }
 
-fn new_phone(name: &str) -> TestPhone {
+pub(super) fn new_phone(name: &str) -> TestPhone {
     let mut phone = OTHER_PHONE.with_another_transport_key();
     phone.phone.name = name.to_owned();
     phone.phone.model = "Example 12".to_owned();
@@ -416,7 +416,7 @@ async fn a_wrong_code_ends_it_wherever_it_is_typed(kind: Kind) {
     world.stands(Exit::Waiting, "paired already").await;
     let outcome = approve_on(&world, &wrong(&joined.code)).await;
     assert_eq!(outcome, Outcome::Denied);
-    let why = "a wrong code was typed there";
+    let why = "denied, or a wrong code was typed";
     world.stands(Exit::Failed, why).await;
     assert!(joined.session.next().await.is_none());
 
@@ -538,7 +538,7 @@ async fn a_core_that_restarts_ends_it(kind: Kind) {
     let link = world.link(&["pair"]).await;
     let mut joined = world.joins(&phone, &link).await;
     world.stands(Exit::Waiting, "paired already").await;
-    world.host.shutdown().await;
+    world.kill_core().await;
     assert!(joined.session.next().await.is_none());
     assert_eq!(world.phones(), ["Phone"]);
 }
@@ -722,7 +722,7 @@ async fn a_phone_replaces_the_backup_password(kind: Kind) {
                     let answer = shows.approve_with(&PHONE, "lamp river");
                     (answer, Outcome::Refused, "too weak")
                 }
-                _ => (shows.deny(false), Outcome::Denied, "said no"),
+                _ => (shows.deny(false), Outcome::Denied, "Failed: denied."),
             };
             assert_eq!(session.answer(answer).await, outcome);
             let text = world.stands(Exit::Failed, why).await;

@@ -28,10 +28,11 @@ use super::{
     ids::DeviceId,
     keys::Passphrase,
     pairing::{Approver, Pairing, PairingError, Wanted},
-    requests::{clock::BootTime, Approval, Ended, NotAsked, Question, Requests, Status},
+    requests::{clock::BootTime, Approval, Ended, NotAsked, Question, Requests, Status, Stopping},
     store::{apart, Attestation, Device, Replaced, Store},
     StoreError,
 };
+use crate::wording;
 
 /// How the backup password is called wherever the user sees who approved something.
 pub const BACKUP_PASSWORD: &str = "Backup password";
@@ -148,8 +149,10 @@ pub enum NotStarted {
     Pairing(#[from] PairingError),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("the phones cannot be asked: {0}")]
+    #[error("{what}: {0}", what = wording::NOT_ASKED)]
     NotAsked(#[from] NotAsked),
+    #[error(transparent)]
+    Stopping(#[from] Stopping),
 }
 
 impl Tasks {
@@ -219,10 +222,9 @@ impl Tasks {
                 };
                 let (master, password) = match ended {
                     Ended::Approved(Approval::NewPassword(master, password)) => (master, password),
-                    Ended::Denied => return Err("The phone said no.".to_owned()),
-                    Ended::Expired => return Err("Nobody chose one within an hour.".to_owned()),
-                    Ended::Refused => return Err("The password was too weak.".to_owned()),
-                    _ => return Err("The request on the phone ended without an answer.".to_owned()),
+                    // Nothing else can be wrong with it.
+                    Ended::Refused => return Err(wording::TOO_WEAK.to_owned()),
+                    ended => return Err(wording::ended(&ended).to_owned()),
                 };
                 let name = BACKUP_PASSWORD.to_owned();
                 let replaced =

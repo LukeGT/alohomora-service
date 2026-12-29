@@ -9,30 +9,64 @@ use rustix::{
 };
 use tokio::io::{unix::AsyncFd, Interest};
 
+use crate::process_tree::ProcTree;
+
 /// The process that asks. A request ends with it (6.6). A pidfd means this very process for good,
 /// also if its number is used again.
-pub struct RequesterProcess(OwnedFd);
+pub struct RequesterProcess {
+    pid: Pid,
+    pidfd: OwnedFd,
+}
+
+/// What tells a process from every other that has run since the machine was started: its number, and
+/// when it started, in ticks. A new core recognises it by this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub started: u64,
+}
 
 impl RequesterProcess {
     /// The caller has to make sure, after this, that the number still means the process that it
     /// looked at.
     pub fn open(pid: Pid) -> io::Result<Self> {
-        Ok(Self(pidfd_open(pid, PidfdFlags::NONBLOCK)?))
+        Ok(Self {
+            pid,
+            pidfd: pidfd_open(pid, PidfdFlags::NONBLOCK)?,
+        })
     }
 
     pub fn is_running(&self) -> bool {
-        let mut ended = [PollFd::new(&self.0, PollFlags::IN)];
+        let mut ended = [PollFd::new(&self.pidfd, PollFlags::IN)];
         // If it cannot be asked, the safe answer is that it is gone.
         matches!(poll(&mut ended, Some(&Timespec::default())), Ok(0))
     }
 
     /// Returns when it has ended, or if that cannot be watched.
     pub async fn ended(self) {
-        let _ = until_readable(self.0).await;
+        let _ = until_readable(self.pidfd).await;
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
-        self.0.as_fd().try_clone_to_owned().map(Self)
+        Ok(Self {
+            pid: self.pid,
+            pidfd: self.pidfd.as_fd().try_clone_to_owned()?,
+        })
+    }
+
+    pub fn number(&self) -> u32 {
+        self.pid.as_raw_nonzero().get().unsigned_abs()
+    }
+
+    pub fn identity(&self) -> io::Result<ProcessIdentity> {
+        let pid = self.number();
+        let started = ProcTree::system().started(pid);
+        // Its number was still its own while that was read, or this would say that it has ended.
+        let started = started.filter(|_| self.is_running());
+        Ok(ProcessIdentity {
+            pid,
+            started: started.ok_or(io::ErrorKind::NotFound)?,
+        })
     }
 }
 
