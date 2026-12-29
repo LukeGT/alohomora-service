@@ -40,6 +40,7 @@ with_each_relay!(
     a_second_device_in_the_window_is_refused,
     a_connection_that_drops_ends_it_at_every_step,
     a_command_that_ends_closes_the_window,
+    a_core_that_restarts_ends_it,
     a_phone_that_does_not_hear_the_end_finds_out,
     a_phone_replaces_another_one,
     a_key_may_take_half_a_minute,
@@ -380,6 +381,20 @@ async fn a_command_that_ends_closes_the_window(kind: Kind) {
     }
     let mut session = world.way.connect(&PHONE).await.unwrap();
     assert!(session.list().await.is_empty());
+}
+
+async fn a_core_that_restarts_ends_it(kind: Kind) {
+    let mut world = World::new(kind).await;
+    let phone = new_phone("Tablet");
+    let mut user = world.runs(&["pair"]);
+    let link = user.scans().await;
+    let mut joined = world.joins(&phone, &link).await;
+    user.sees("Now approve it").await;
+    world.host.abort_all();
+    let error = user.ends().await.1.unwrap_err().to_string();
+    assert!(error.contains("stopped or restarted"), "{error}");
+    assert!(joined.session.next().await.is_none());
+    assert_eq!(world.phones(), ["Phone"]);
 }
 
 async fn a_phone_that_does_not_hear_the_end_finds_out(kind: Kind) {

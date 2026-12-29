@@ -56,7 +56,7 @@ struct World {
     /// Whose keys count as genuine.
     maker: Maker,
     worker: JoinHandle<io::Result<()>>,
-    _host: JoinSet<()>,
+    host: JoinSet<()>,
     _directory: Directory,
 }
 
@@ -148,7 +148,7 @@ impl World {
             commands: directory.0.join(SOCKET_NAME),
             maker,
             worker,
-            _host: host,
+            host,
             _directory: directory,
         }
     }

@@ -368,6 +368,12 @@ async fn pair(
         ToolError::Failed(text) => ToolError::Failed(format!(
             "{text}\nNothing was paired. To try again with a new code, run: sudo alohomora pair"
         )),
+        // It could have happened right after the phone was stored.
+        ToolError::CoreGone => failed(
+            "\nThe Alohomora service stopped or restarted, which ends the pairing.\n\
+             To see whether the phone was paired, run: sudo alohomora devices\n\
+             To try again with a new code, run: sudo alohomora pair",
+        ),
         error => error,
     })
 }

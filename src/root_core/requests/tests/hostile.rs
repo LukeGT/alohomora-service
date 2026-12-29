@@ -263,6 +263,25 @@ async fn a_key_from_before_a_rotation_approves_nothing() {
 }
 
 #[tokio::test]
+async fn a_device_that_is_about_to_be_replaced_is_not_asked() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    let other = OTHER_PHONE.with_another_transport_key();
+    let add = sample.store.add_device(&master, other.new_device(), None);
+    add.unwrap();
+    let mut hostile = Hostile::with(Arc::new(sample.store)).await;
+    let question = Question {
+        except: Some(PHONE.id()),
+        ..read_one()
+    };
+    let _ticket = hostile.requests.ask(question).await.unwrap();
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    assert!(matches!(hostile.message().await, Body::AllPendingSent(_)));
+    hostile.connect(ConnectionId(2), &other).await;
+    assert!(matches!(hostile.message().await, Body::Pending(_)));
+}
+
+#[tokio::test]
 async fn a_phone_that_was_removed_approves_nothing() {
     let mut hostile = Hostile::new().await;
     hostile.connect(PHONES_CONNECTION, &PHONE).await;
