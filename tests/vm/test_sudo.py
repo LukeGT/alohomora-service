@@ -359,7 +359,7 @@ def the_command_as_typed():
             request = sudo.request()
             equal((request["command"], request["changeable"][0]), (typed, typed))
             print(f"    {command}: now {request['command_target']}")
-            os.kill(processes("sudo")[0], signal.SIGTERM)
+            os.kill(processes("sudo")[0], signal.SIGKILL)
             sudo.ends()
     finally:
         sudoers.write_text(original)
