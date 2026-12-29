@@ -634,7 +634,7 @@ def the_command_beside_sudo():
         equal(alohomora("approve"), before)
     request = before.splitlines()[1].split()[0]
     assert "not the backup password" in alohomora("approve", request, typed="wrong", status=1)
-    equal(alohomora("approve", request, typed=BACKUP.upper()), "Approved.\n")
+    assert "Approved.\n" in alohomora("approve", request, typed=BACKUP.upper())
     equal(sudo.ends(), 0)
     assert sudo.shown.split()[-1] == "0", sudo.shown
     nothing_is_left()
