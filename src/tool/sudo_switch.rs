@@ -196,8 +196,10 @@ pub fn state() -> io::Result<State> {
 /// Why sudo does not ask any more, and what to do, if nobody said `off`.
 pub fn why_off() -> io::Result<Option<String>> {
     let why = read_if_there(WHY_OFF)?;
-    let is_out = matches!(state()?, State::Off | State::Partly);
-    Ok((is_out && !why.is_empty()).then_some(why))
+    if why.is_empty() {
+        return Ok(None);
+    }
+    Ok(matches!(state()?, State::Off | State::Partly).then_some(why))
 }
 
 async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, ToolError> {

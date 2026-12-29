@@ -286,9 +286,11 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
     };
     let mut core = match Core::connect(socket).await {
         Err(error @ ToolError::NoCore) if matches!(command, Command::Status(_)) => {
-            let mut said = error.or_not_set_up().to_string();
-            said += &about_sudo();
-            return Err(failed(said));
+            let more = about_sudo();
+            return Err(match more.is_empty() {
+                true => error,
+                false => failed(format!("{}{more}", error.or_not_set_up())),
+            });
         }
         core => core?,
     };
