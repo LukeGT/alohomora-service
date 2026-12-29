@@ -170,7 +170,7 @@ def only_the_phone_ends_a_trial():
     the_phone("deny")
     sudo = Sudo(ON, user=CLOUD)
     sudo.shows("denied. Use your password or backup password.")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 1)
     assert "The trial goes on" in sudo.shown, sudo.shown
@@ -205,7 +205,7 @@ def every_way_into_sudo():
     assert sudo.ends() != 0 and "Alohomora: denied" in sudo.shown, sudo.shown
     sudo = Sudo("sudo id -u", user=CLOUD)
     sudo.shows("denied. Use your password or backup password.")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     # The other user of the machine is asked too.
@@ -219,7 +219,7 @@ def without_the_daemon():
     run("systemctl", "stop", *SOCKETS, "alohomora-core.service")
     sudo = Sudo("sudo id -u", user=CLOUD)
     sudo.shows("not running. Use your Linux password.")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     says("WRONG    Service", "doctor", status=1)
@@ -330,7 +330,7 @@ def without_a_linux_password():
     sudo = Sudo("sudo -n id -u", terminal=False, user=CLOUD)
     assert sudo.ends() != 0
     sudo = Sudo("sudo id -u")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     run("systemctl", "start", "alohomora-core.service")
@@ -461,7 +461,7 @@ def copied():
 def types_password_without_the_daemon():
     sudo = Sudo("sudo id -u", user=CLOUD)
     sudo.shows("Use your Linux password.", 90)
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     return sudo.ends()
 

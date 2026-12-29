@@ -44,7 +44,9 @@ sudo alohomora sudo on               # approve this one on your phone, and it st
 - `sudo alohomora doctor` says what works. Exit code 0: everything, 1: something is wrong, 2: sudo is on trial, 3: not finished.
 - Don't choose `--end-nopasswd` or `--without-linux-password` for the user. Say what they mean, and ask.
 
-**Copies of a machine.** Copy a server before `alohomora setup`, not after. A copy with another machine ID or TPM cannot open the store, and says so. It needs a TPM only to protect against a copied disk, and `setup` says if there is none.
+**Copies of a machine.** Copy a server before `alohomora setup`, not after. A copy with another machine ID or TPM cannot open the store, and says so: move `/var/lib/alohomora` away there, and set it up again. A copy with the same machine ID has the same keys, and your phone cannot tell the two apart.
+
+**Without a TPM**, which most hosted servers lack, everything works. But whoever copies the disk can read the names of your secrets, though not the secrets, and can pose as this machine to your phone. `setup` says so.
 
 ## How it works
 

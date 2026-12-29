@@ -82,7 +82,7 @@ def denied_then_password():
     the_phone("deny")
     sudo = Sudo("sudo id -u")
     sudo.shows("\r\nAlohomora: denied. Use your password or backup password.\r\n")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     assert sudo.shown.split()[-1] == "0", sudo.shown
@@ -94,7 +94,7 @@ def enter_then_password():
     request = sudo.request()
     sudo.shows("reached your phone")
     sudo.types("\n")
-    sudo.shows("assword")
+    sudo.asks()
     equal(sudo.outcome(request), "CANCELLED")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
@@ -107,7 +107,7 @@ def a_wrong_password_asks_again():
     sudo = Sudo("sudo id -u")
     sudo.shows("reached your phone")
     sudo.types("\n")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types("wrong\n")
     sudo.shows("reached your phone")
     the_phone("approve")
@@ -374,7 +374,7 @@ def either_password():
         sudo.shows("try again")
         sudo.shows("Press Enter for password: ")
         sudo.types("\n")
-        sudo.shows("assword")
+        sudo.asks()
         # The right one still works.
         sudo.types(BACKUP + "\n")
         equal(sudo.ends(), 0)
@@ -405,7 +405,7 @@ def too_many_guesses():
         for _ in range(2):
             sudo.shows("Press Enter for password: ")
             sudo.types("\n")
-            sudo.shows("assword")
+            sudo.asks()
             sudo.types("wrong\n")
         assert sudo.ends() != 0
     assert "too many wrong passwords. Use your Linux password." in sudo.shown, sudo.shown
@@ -413,7 +413,7 @@ def too_many_guesses():
     sudo.shows("too many wrong passwords")
     sudo.shows("Press Enter for password: ")
     sudo.types("\n")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
 
@@ -536,7 +536,7 @@ def stopped_for_good():
     first.shows("restarting")
     first.shows("Alohomora: stopped while you waited. Use your Linux password.", 70)
     assert 55 < time.monotonic() - start < 70
-    first.shows("assword")
+    first.asks()
     first.types(PASSWORD + "\n")
     equal(first.ends(), 0)
     assert second.ends() != 0
@@ -546,7 +546,7 @@ def stopped_for_good():
     # Only the daemon knows the backup password.
     sudo = Sudo("sudo id -u")
     sudo.shows("Alohomora: not running. Use your Linux password.")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(BACKUP + "\n")
     sudo.shows("try again")
     sudo.types("\x03")
@@ -556,7 +556,7 @@ def stopped_for_good():
     start = time.monotonic()
     sudo = Sudo("sudo id -u")
     sudo.shows("Alohomora: not running. Use your Linux password.")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     sudo = Sudo("sudo -n id -u", terminal=False)

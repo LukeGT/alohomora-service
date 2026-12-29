@@ -162,6 +162,12 @@ class Sudo:
             raise AssertionError(f"{error} in {self.shown!r}") from None
         self.shown = self.shown.split(text, 1)[1]
 
+    def asks(self):
+        """For the password. The older sudo forgets what is typed before that, and Alohomora's own line has the
+        word too."""
+        self.shows("[sudo")
+        self.shows("assword")
+
     def types(self, text):
         os.write(self.terminal, text.encode())
 
@@ -226,6 +232,6 @@ def types_password(password, command="sudo id -u", user=USER):
     sudo = Sudo(command, user=user)
     sudo.shows("Press Enter for password: ")
     sudo.types("\n")
-    sudo.shows("assword")
+    sudo.asks()
     sudo.types(password + "\n")
     return sudo
