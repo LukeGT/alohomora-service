@@ -57,6 +57,11 @@ pub enum StoreError {
     NoPhone,
     #[error("no such {0}")]
     NotFound(&'static str),
+    #[error(
+        "nothing was found, but not every secret can be read, so it may be there. `sudo alohomora devices` \
+         says what is wrong"
+    )]
+    MayBeUnreadable,
     #[error("a label must not be empty")]
     EmptyLabel,
     #[error("the alias is in use by another collection")]

@@ -24,7 +24,12 @@ mod state;
 pub(crate) mod tests;
 
 use std::{
-    collections::VecDeque, convert::Infallible, future::Future, io, sync::Arc, time::Duration,
+    collections::{BTreeMap, VecDeque},
+    convert::Infallible,
+    future::Future,
+    io,
+    sync::Arc,
+    time::Duration,
 };
 
 use alohomora_protocol::{
@@ -116,7 +121,7 @@ pub enum NotAsked {
     Store(#[from] StoreError),
     #[error("cannot watch the process that asks: {0}")]
     Process(#[from] io::Error),
-    /// The claim is not for this process and this question, or the request waits already.
+    /// The claim is not for this process and this question, or this core has had the request.
     #[error("what was asked has changed since")]
     NotTheSame,
     #[error("the request has expired")]
@@ -259,6 +264,7 @@ impl Requests {
             link: None,
             window: None,
             leaving: JoinSet::new(),
+            had: BTreeMap::new(),
         };
         (Self(calls), worker.run(waiting))
     }
@@ -358,7 +364,6 @@ impl Phones for Requests {
 
 /// What is kept for a request while it waits.
 struct Waiting {
-    id: RequestId,
     prepared: Prepared,
     process: RequesterProcess,
     is_unchanged: Box<dyn Fn() -> bool + Send>,
@@ -396,6 +401,10 @@ struct Worker<D: Disk> {
     window: Option<OpenWindow>,
     /// One for each request: ends when its requester has gone.
     leaving: JoinSet<RequestNumber>,
+    /// The ids that this core has had in the last hour, with when they were first asked. Each comes back
+    /// only to another core. Otherwise a program could ask again and again under the id of a request that
+    /// was denied, past every limit (6.7).
+    had: BTreeMap<RequestId, BootTime>,
 }
 
 /// What an answer comes to.
@@ -575,8 +584,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let Some(Claim { id, .. }) = claim else {
             return Ok((subject.new_id(&key)?, asked_at));
         };
-        let mut waiting = self.state.waiting(now);
-        if !subject.has(&key, id)? || waiting.any(|(_, waiting)| waiting.id == *id) {
+        if !subject.has(&key, id)? || self.had.contains_key(id) {
             return Err(NotAsked::NotTheSame);
         }
         if asked_at + self.lifetime <= now {
@@ -591,6 +599,9 @@ impl<D: Disk + Send + Sync> Worker<D> {
             self.state.may_ask(question.requester.uid, now)?;
         }
         let (id, asked_at) = self.identify(&question, claim.as_ref(), now)?;
+        self.had
+            .retain(|_, asked_at| *asked_at + self.lifetime > now);
+        self.had.insert(id, asked_at);
         let Question {
             requester,
             action,
@@ -632,7 +643,6 @@ impl<D: Disk + Send + Sync> Worker<D> {
             can_return: seen.is_some(),
             devices: prepared.copies.keys().copied().collect(),
             prepared: Waiting {
-                id,
                 prepared,
                 process,
                 is_unchanged,

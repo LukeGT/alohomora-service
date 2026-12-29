@@ -381,6 +381,7 @@ async fn an_approval_that_comes_right_after_the_requester_has_gone_does_not_coun
         link: None,
         window: None,
         leaving: JoinSet::new(),
+        had: std::collections::BTreeMap::new(),
     };
     let mut child = sleeping_process();
     let question = Question {

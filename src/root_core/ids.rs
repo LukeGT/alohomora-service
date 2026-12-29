@@ -143,7 +143,7 @@ macro_rules! define_text_form {
     };
 }
 
-define_text_form!(DeviceId, RequestId);
+define_text_form!(DeviceId, RequestId, ItemId, CollectionId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("not an id")]

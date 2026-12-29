@@ -37,7 +37,7 @@ The repository builds these programs:
 | `alohomora-local-device` | Registers a password-protected local device for emergencies. |
 | `alohomora-unlock` | Approves a waiting request with that local device. |
 | `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
-| `alohomora`, `alohomora-core`, `alohomora-network` | The next version. **Not in use yet**, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
+| `alohomora`, `alohomora-core`, `alohomora-network`, `alohomora-programs` | The next version. **Not in use yet**, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
 
 ## Known limitations
 
@@ -80,6 +80,7 @@ shellcheck pam/*.sh pam/sudo-alohomora-auth
 
 The Secret Service tests need `dbus-daemon`, `gpg`, `gpgconf` and `secret-tool` on the `PATH`, and are skipped without them.
 The tests of Protocol v2 against the real relay are ignored by default: see `src/network/relay/tests/mod.rs`.
+Those with programs also need Python with `secretstorage`, and the one with a real browser is ignored: see `src/network/relay/tests/programs.rs`.
 
 ## Install
 

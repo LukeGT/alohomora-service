@@ -1,0 +1,1352 @@
+//! Real programs on a session bus of their own, the go-between as a process of its own, the core and a
+//! phone behind a relay (6.16). The go-between is this very test program ([`act_as_the_go_between`]).
+//!
+//! It needs `dbus-daemon`, `secret-tool`, and Python with `secretstorage` (`ALOHOMORA_TEST_PYTHON` names
+//! another one). CI has them. Without them, these tests say that they are skipped.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::process::CommandExt,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use alohomora_protocol::{
+    approval_request::Action, host_message::Body, Answer, Outcome, Settled, Shown, Target,
+};
+use futures_util::StreamExt;
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+use zbus::{
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    Connection, MatchRule, MessageStream,
+};
+
+use super::{
+    phone::Session,
+    restarts::{connect, is_next_version, slow_to_gather},
+    scenarios::within_time,
+    with_each_relay, Kind, World,
+};
+use crate::{
+    go_between::{run, Patience, NAME},
+    root_core::{
+        requests::{tests::phone::Shows, Settings},
+        store::{Item, Store},
+        tests::{
+            sim_disk::SimDisk,
+            support::{collection_path, create, item_path, open, Sample, PHONE},
+        },
+    },
+};
+
+with_each_relay!(
+    secret_tool_stores_and_finds,
+    a_restart_changes_nothing_for_a_program,
+    a_store_and_a_deletion_survive_a_restart_too,
+    a_program_that_goes_ends_its_request,
+    a_program_that_goes_while_there_is_no_core,
+    two_programs_that_want_the_same,
+    a_denial_and_the_hour_end_it,
+    the_core_may_come_later,
+    a_new_go_between_starts_anew,
+    what_is_not_certain_is_never_nothing,
+    before_the_setup_nothing_is_said_to_be_missing,
+    python_does_everything,
+    an_approval_is_for_one_call,
+    labels_change_only_with_an_approval,
+    prompts_belong_to_their_program,
+    what_a_program_can_look_at,
+);
+
+const SOCKET: &str = "ALOHOMORA_TEST_SOCKET";
+const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+const LIMIT: Duration = Duration::from_secs(30);
+
+#[test]
+#[ignore = "the tests here start it"]
+fn act_as_the_go_between() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let end = runtime.block_on(async {
+        let bus = std::env::var(ADDRESS).unwrap();
+        let bus = zbus::connection::Builder::address(bus.as_str()).unwrap();
+        let socket = std::env::var_os(SOCKET).unwrap();
+        let patience = Patience {
+            look: Duration::from_secs(5),
+            back: Duration::from_secs(15),
+        };
+        let ready = std::future::pending();
+        run(bus.build().await.unwrap(), socket.into(), patience, ready).await
+    });
+    panic!("{end:?}");
+}
+
+/// Ends with the test, whatever happens to that.
+fn tied(command: &mut Command) -> &mut Command {
+    // SAFETY: only this one call, which is allowed there.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        })
+    }
+}
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// What a program came to.
+#[derive(Debug, PartialEq, Eq)]
+struct End {
+    is_success: bool,
+    output: String,
+    errors: String,
+}
+
+impl Process {
+    fn program(&mut self) -> &mut Child {
+        &mut self.0
+    }
+
+    async fn ends(mut self) -> End {
+        let end = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < end, "it goes on");
+            sleep(Duration::from_millis(10)).await;
+        };
+        let mut texts = [String::new(), String::new()];
+        let child = self.program();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut texts[0])
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut texts[1])
+            .unwrap();
+        let [output, errors] = texts;
+        End {
+            is_success: status.success(),
+            output,
+            errors,
+        }
+    }
+}
+
+struct Programs {
+    world: World,
+    go_between: Process,
+    address: String,
+    _bus: Process,
+}
+
+const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=PATH</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+fn python() -> String {
+    std::env::var("ALOHOMORA_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned())
+}
+
+/// In CI, a test that does nothing is a failure.
+fn has_tools() -> bool {
+    let works = |name: &str, arguments: &[&str]| {
+        let mut command = Command::new(name);
+        command
+            .args(arguments)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.status().is_ok()
+    };
+    let has_library = Command::new(python())
+        .args(["-I", "-c", "import secretstorage"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    // `secret-tool` without arguments only says how it is used.
+    let has_all = works("dbus-daemon", &["--version"]) && works("secret-tool", &[]) && has_library;
+    if !has_all {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI has to install the programs"
+        );
+        eprintln!("SKIPPED: dbus-daemon, secret-tool or secretstorage is missing");
+    }
+    has_all
+}
+
+fn settings() -> Settings {
+    Settings {
+        requests_per_minute: 1000,
+        ..slow_to_gather()
+    }
+}
+
+impl Programs {
+    async fn new(kind: Kind) -> Option<Self> {
+        Self::with(kind, Sample::new().store, settings()).await
+    }
+
+    async fn with(kind: Kind, store: Store<SimDisk>, settings: Settings) -> Option<Self> {
+        if !has_tools() {
+            return None;
+        }
+        let world = World::with(kind, store, settings, None).await;
+        let directory = &world.directory.0;
+        let config = directory.join("bus.conf");
+        let path = directory.join("bus");
+        fs::write(&config, BUS.replace("PATH", path.to_str().unwrap())).unwrap();
+        // Nothing can be started by it, since it knows no services.
+        let mut bus = Command::new("dbus-daemon");
+        bus.arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut bus = Process(tied(&mut bus).spawn().unwrap());
+        let mut address = String::new();
+        let mut output = BufReader::new(bus.program().stdout.take().unwrap());
+        output.read_line(&mut address).unwrap();
+        let address = address.trim().to_owned();
+        let go_between = Self::start(&world, &address);
+        let programs = Self {
+            world,
+            go_between,
+            address,
+            _bus: bus,
+        };
+        programs.is_ready().await;
+        Some(programs)
+    }
+
+    fn start(world: &World, address: &str) -> Process {
+        let test = "network::relay::tests::programs::act_as_the_go_between";
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", test])
+            .env(SOCKET, world.directory.0.join("programs"))
+            .env(ADDRESS, address)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Process(tied(&mut command).spawn().unwrap())
+    }
+
+    async fn is_ready(&self) {
+        let bus = self.connect().await;
+        let bus = zbus::fdo::DBusProxy::new(&bus).await.unwrap();
+        let end = Instant::now() + LIMIT;
+        while !bus.name_has_owner(NAME.try_into().unwrap()).await.unwrap() {
+            assert!(Instant::now() < end, "there is no go-between");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn connect(&self) -> Connection {
+        let bus = zbus::connection::Builder::address(self.address.as_str()).unwrap();
+        bus.build().await.unwrap()
+    }
+
+    /// **Never without the address of this test's own bus**, or it would reach the user's.
+    fn program(&self, name: &str) -> Command {
+        let mut command = Command::new(name);
+        command
+            .env(ADDRESS, &self.address)
+            .env("XDG_RUNTIME_DIR", &self.world.directory.0)
+            .env("HOME", &self.world.directory.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn secret_tool(&self, arguments: &[&str]) -> Process {
+        self.secret_tool_with(arguments, "")
+    }
+
+    fn secret_tool_with(&self, arguments: &[&str], input: &str) -> Process {
+        let mut command = self.program("secret-tool");
+        let mut child = tied(command.args(arguments)).spawn().unwrap();
+        // Dropping it ends the input.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        Process(child)
+    }
+
+    fn look_up_one(&self) -> Process {
+        self.secret_tool(&["lookup", "service", "one"])
+    }
+
+    fn value_of(&self, label: &str) -> Option<Vec<u8>> {
+        let master = PHONE.unlock(&self.world.store).unwrap();
+        let attributes = [("service".to_owned(), label.to_owned())].into();
+        let items = self.world.store.search(&attributes).unwrap();
+        let item = items.first()?;
+        Some(
+            self.world
+                .store
+                .read_secret(&master, &item.id)
+                .unwrap()
+                .to_vec(),
+        )
+    }
+
+    async fn approves(&self, session: &mut Session<'_>) -> Action {
+        let shows = asked(session).await;
+        assert_eq!(
+            answer(session, shows.approve(&PHONE)).await,
+            Outcome::Approved
+        );
+        shows.request.action.unwrap()
+    }
+}
+
+async fn settled(session: &mut Session<'_>) -> Settled {
+    loop {
+        match session.next().await.expect("the connection ended") {
+            Body::Settled(settled) => return settled,
+            Body::AllPendingSent(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+async fn answer(session: &mut Session<'_>, answer: Answer) -> Outcome {
+    let hash = answer.request_hash.clone();
+    session.say(answer).await;
+    let settled = settled(session).await;
+    assert_eq!(settled.request_hash, hash);
+    settled.outcome()
+}
+
+/// The next request that comes, of which the phone posts a notification.
+async fn asked(session: &mut Session<'_>) -> Shows {
+    loop {
+        match session.next().await.expect("the connection ended") {
+            Body::Pending(pending) => {
+                let shows = session.check(pending);
+                session.say(shows.received(Shown::Notified)).await;
+                return shows;
+            }
+            Body::AllPendingSent(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn shown_label(target: &Target) -> &str {
+    target.label.as_deref().unwrap_or("(none)")
+}
+
+fn read_labels(action: &Action) -> Vec<&str> {
+    let Action::Read(read) = action else {
+        panic!("{action:?}");
+    };
+    read.targets.iter().map(shown_label).collect()
+}
+
+fn found(value: &str) -> End {
+    End {
+        is_success: true,
+        output: value.to_owned(),
+        errors: String::new(),
+    }
+}
+
+/// How `secret-tool` ends if there is nothing, or if it was denied.
+fn nothing() -> End {
+    End {
+        is_success: false,
+        ..found("")
+    }
+}
+
+async fn secret_tool_stores_and_finds(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    // Nobody is asked for what is not there.
+    let look_up = || programs.secret_tool(&["lookup", "service", "new"]);
+    assert_eq!(look_up().ends().await, nothing());
+
+    let store = |label: &str, value: &str| {
+        let label = format!("--label={label}");
+        programs.secret_tool_with(&["store", &label, "service", "new"], value)
+    };
+    let tool = store("New", "first value");
+    let mut session = connect(&programs.world).await;
+    let Action::Write(write) = programs.approves(&mut session).await else {
+        panic!("it does not write");
+    };
+    let target = write.target.unwrap();
+    assert_eq!(
+        (target.collection.as_str(), shown_label(&target)),
+        ("Default", "New")
+    );
+    assert!(target
+        .attributes
+        .iter()
+        .any(|one| one.key == "service" && one.value == "new"));
+    assert!(!write.replaces);
+    assert_eq!(tool.ends().await, found(""));
+
+    let tool = look_up();
+    assert_eq!(read_labels(&programs.approves(&mut session).await), ["New"]);
+    assert_eq!(tool.ends().await, found("first value"));
+
+    // The same attributes: the same item.
+    let tool = store("Newer", "second value");
+    let Action::Write(write) = programs.approves(&mut session).await else {
+        panic!("it does not write");
+    };
+    assert!(write.replaces);
+    assert_eq!(tool.ends().await, found(""));
+    let search = programs.secret_tool(&["search", "service", "new"]);
+    assert_eq!(
+        read_labels(&programs.approves(&mut session).await),
+        ["Newer"]
+    );
+    let shown = search.ends().await;
+    assert!(
+        shown.is_success && shown.output.contains("secret = second value"),
+        "{shown:?}"
+    );
+    assert!(shown.output.contains("label = Newer"), "{shown:?}");
+
+    // It only looks for items that are unlocked, and nothing is before it is approved (libsecret 0.21).
+    let tool = programs.secret_tool(&["clear", "service", "new"]);
+    assert_eq!(tool.ends().await, nothing());
+    assert_eq!(programs.value_of("new").unwrap(), b"second value");
+}
+
+async fn a_restart_changes_nothing_for_a_program(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tool = programs.look_up_one();
+    let mut session = connect(&programs.world).await;
+    let first = asked(&mut session).await;
+    let requester = first.request.requester.as_ref().unwrap();
+    assert_eq!(requester.uid, rustix::process::getuid().as_raw());
+    assert_eq!(requester.chain[0].comm, "secret-tool");
+    assert_eq!(requester.chain[0].pid, tool.0.id());
+    let line = requester.chain[0].command_line.as_ref().unwrap();
+    assert_eq!(line.start, b"secret-tool lookup service one");
+
+    programs.world.stop_core().await;
+    assert!(session.next().await.is_none());
+    sleep(Duration::from_millis(500)).await;
+    programs.world.start_core();
+    let mut session = connect(&programs.world).await;
+    let second = asked(&mut session).await;
+    is_next_version(&first, &second);
+    // What was meant for the version before is nothing now.
+    session.say(first.approve(&PHONE)).await;
+
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    let mut session = connect(&programs.world).await;
+    let third = asked(&mut session).await;
+    is_next_version(&second, &third);
+    assert_eq!(
+        answer(&mut session, third.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    assert_eq!(tool.ends().await, found("secret value one"));
+    // One request, and one push message at most.
+    let pushes = programs.world.relay.pushes.lock().unwrap().len();
+    assert!(pushes <= 1, "{pushes} push messages");
+}
+
+async fn a_store_and_a_deletion_survive_a_restart_too(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let arguments = ["store", "--label=New", "service", "new"];
+    let tool = programs.secret_tool_with(&arguments, "the value");
+    let mut session = connect(&programs.world).await;
+    let first = asked(&mut session).await;
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    let mut session = connect(&programs.world).await;
+    let second = asked(&mut session).await;
+    is_next_version(&first, &second);
+    assert_eq!(
+        answer(&mut session, second.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    assert_eq!(tool.ends().await, found(""));
+    assert_eq!(programs.value_of("new").unwrap(), b"the value");
+
+    let bus = programs.connect().await;
+    let (item, _) = find(&bus, "new").await;
+    let deleted = tokio::spawn(async move { call(&bus, &item, ITEM, "Delete", &()).await });
+    let first = asked(&mut session).await;
+    assert!(matches!(first.request.action, Some(Action::Delete(_))));
+    programs.world.stop_core().await;
+    programs.world.start_core();
+    let mut session = connect(&programs.world).await;
+    let second = asked(&mut session).await;
+    is_next_version(&first, &second);
+    assert_eq!(
+        answer(&mut session, second.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    // Without a prompt.
+    let (prompt,): (OwnedObjectPath,) = deleted
+        .await
+        .unwrap()
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_eq!(prompt.as_str(), "/");
+    assert_eq!(programs.value_of("new"), None);
+}
+
+async fn a_program_that_goes_ends_its_request(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let mut session = None;
+    for arguments in [
+        &["lookup", "service", "one"][..],
+        &["store", "--label=New", "service", "new"],
+    ] {
+        let tool = programs.secret_tool_with(arguments, "value");
+        if session.is_none() {
+            session = Some(connect(&programs.world).await);
+        }
+        let session = session.as_mut().unwrap();
+        let shows = asked(session).await;
+        drop(tool);
+        let settled = settled(session).await;
+        assert_eq!(settled.outcome(), Outcome::Cancelled);
+        assert_eq!(settled.request_hash, shows.hash.as_bytes());
+    }
+    assert_eq!(programs.value_of("new"), None);
+}
+
+async fn a_program_that_goes_while_there_is_no_core(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tool = programs.look_up_one();
+    programs.world.relay.pushed(1).await;
+    let mut session = connect(&programs.world).await;
+    asked(&mut session).await;
+    session.leave().await;
+    // The go-between has been told that the phone shows it.
+    sleep(Duration::from_millis(500)).await;
+    programs.world.kill_core().await;
+    // The go-between has noticed.
+    sleep(Duration::from_millis(500)).await;
+    drop(tool);
+    sleep(Duration::from_millis(500)).await;
+    programs.world.start_core();
+    // The quiet one, with which the notification goes.
+    let pushes = programs.world.relay.pushed(2).await;
+    assert!(!pushes[1].is_urgent);
+    let mut session = connect(&programs.world).await;
+    assert!(session.list().await.is_empty());
+}
+
+async fn two_programs_that_want_the_same(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tools = [programs.look_up_one(), programs.look_up_one()];
+    let mut session = connect(&programs.world).await;
+    let mut requests = HashMap::new();
+    for _ in 0..2 {
+        let shows = asked(&mut session).await;
+        let pid = shows.request.requester.as_ref().unwrap().chain[0].pid;
+        requests.insert(pid, shows);
+    }
+    let [first, second] = tools;
+    let [allowed, denied] = [&first, &second].map(|tool| requests.remove(&tool.0.id()).unwrap());
+    // Each has an answer of its own.
+    assert_eq!(
+        answer(&mut session, allowed.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    assert_eq!(first.ends().await, found("secret value one"));
+    assert_eq!(
+        answer(&mut session, denied.deny(false)).await,
+        Outcome::Denied
+    );
+    assert_eq!(second.ends().await, nothing());
+}
+
+async fn a_denial_and_the_hour_end_it(kind: Kind) {
+    let settings = Settings {
+        lifetime: Duration::from_secs(4),
+        ..settings()
+    };
+    let Some(programs) = Programs::with(kind, Sample::new().store, settings).await else {
+        return;
+    };
+    let arguments = ["store", "--label=New", "service", "new"];
+    let tools = [
+        programs.look_up_one(),
+        programs.secret_tool_with(&arguments, "value"),
+    ];
+    let mut session = connect(&programs.world).await;
+    let shown = [asked(&mut session).await, asked(&mut session).await];
+    for shows in shown {
+        assert_eq!(
+            answer(&mut session, shows.deny(false)).await,
+            Outcome::Denied
+        );
+    }
+    for tool in tools {
+        let end = tool.ends().await;
+        assert!(!end.is_success && end.output.is_empty(), "{end:?}");
+    }
+    let tool = programs.look_up_one();
+    asked(&mut session).await;
+    assert_eq!(settled(&mut session).await.outcome(), Outcome::Expired);
+    assert_eq!(tool.ends().await, nothing());
+    assert_eq!(programs.value_of("new"), None);
+}
+
+async fn the_core_may_come_later(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    programs.world.kill_core().await;
+    programs.go_between = Programs::start(&programs.world, &programs.address);
+    programs.is_ready().await;
+    // It waits in the socket.
+    let mut tool = programs.look_up_one();
+    sleep(Duration::from_secs(1)).await;
+    assert!(tool.program().try_wait().unwrap().is_none());
+    programs.world.start_core();
+    let mut session = connect(&programs.world).await;
+    programs.approves(&mut session).await;
+    assert_eq!(tool.ends().await, found("secret value one"));
+
+    // It never comes: that is an error, and not an answer.
+    programs.world.kill_core().await;
+    let end = programs.look_up_one().ends().await;
+    assert!(!end.is_success);
+    assert!(end.errors.contains("Alohomora does not answer"), "{end:?}");
+    // Nobody listens at all: Alohomora is stopped, or was never there.
+    fs::remove_file(programs.world.directory.0.join("programs")).unwrap();
+    for arguments in [
+        &["lookup", "service", "nothing"][..],
+        &["store", "--label=New", "service", "new"],
+    ] {
+        let end = programs.secret_tool_with(arguments, "value").ends().await;
+        assert!(!end.is_success);
+        assert!(end.errors.contains("Alohomora is not running"), "{end:?}");
+    }
+}
+
+async fn a_new_go_between_starts_anew(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tool = programs.look_up_one();
+    let mut session = connect(&programs.world).await;
+    asked(&mut session).await;
+    let old = std::mem::replace(
+        &mut programs.go_between,
+        Programs::start(&programs.world, &programs.address),
+    );
+    drop(old);
+    // Known and accepted: whoever waits has to ask again. libsecret does not even notice.
+    assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
+    drop(tool);
+    // The other one was still there when this one began.
+    programs.go_between = Programs::start(&programs.world, &programs.address);
+    programs.is_ready().await;
+    let tool = programs.look_up_one();
+    programs.approves(&mut session).await;
+    assert_eq!(tool.ends().await, found("secret value one"));
+}
+
+/// What a browser does first: if it was told that there is no key, it would make a new one.
+async fn what_is_not_certain_is_never_nothing(kind: Kind) {
+    let Sample {
+        disk,
+        store,
+        collections,
+        items,
+        ..
+    } = Sample::new();
+    drop(store);
+    let damage = [
+        vec![item_path(&items[0])],
+        vec![collection_path(&collections[0])],
+        vec![item_path(&items[0]), collection_path(&collections[0])],
+    ];
+    for paths in damage {
+        let disk = disk.copy();
+        for path in &paths {
+            disk.put(path, "damaged");
+        }
+        let has_item = !paths.contains(&item_path(&items[0]));
+        let Some(programs) = Programs::with(kind, open(&disk).unwrap(), settings()).await else {
+            return;
+        };
+        if has_item {
+            // Without its collection, a secret can still be found and read.
+            let tool = programs.look_up_one();
+            let mut session = connect(&programs.world).await;
+            programs.approves(&mut session).await;
+            assert_eq!(tool.ends().await, found("secret value one"));
+        } else {
+            for name in ["one", "nothing"] {
+                let end = programs
+                    .secret_tool(&["lookup", "service", name])
+                    .ends()
+                    .await;
+                assert!(!end.is_success);
+                assert!(
+                    end.errors.contains("not every secret can be read"),
+                    "{end:?}"
+                );
+            }
+        }
+        let bus = programs.connect().await;
+        let alias = call(&bus, BASE, SERVICE, "ReadAlias", &("default",)).await;
+        let is_readable = !paths.contains(&collection_path(&collections[0]));
+        match alias {
+            Ok(_) => assert!(is_readable),
+            // Not "NoSuchObject", on which libraries make a new one.
+            Err(name) => {
+                assert!(!is_readable);
+                assert_eq!(name, "org.freedesktop.DBus.Error.Failed");
+            }
+        }
+        // Nor did the core make one.
+        let (readable, unreadable) = programs.world.store.all_collections().unwrap();
+        assert_eq!(readable.len() + unreadable.len(), 2);
+    }
+}
+
+async fn before_the_setup_nothing_is_said_to_be_missing(kind: Kind) {
+    let store = create(&SimDisk::default()).unwrap();
+    let Some(programs) = Programs::with(kind, store, settings()).await else {
+        return;
+    };
+    for arguments in [
+        &["lookup", "service", "one"][..],
+        &["search", "service", "one"],
+        &["store", "--label=New", "service", "new"],
+    ] {
+        let end = programs.secret_tool_with(arguments, "value").ends().await;
+        assert!(!end.is_success);
+        assert!(end.errors.contains("not set up yet"), "{end:?}");
+    }
+    assert!(programs.world.store.collections().unwrap().is_empty());
+}
+
+async fn python_does_everything(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
+    let mut session = None;
+    for transfer in ["dh", "plain"] {
+        let mut command = programs.program(&python());
+        let child = tied(command.args(["-I", script, transfer]))
+            .spawn()
+            .unwrap();
+        let tool = Process(child);
+        if session.is_none() {
+            session = Some(connect(&programs.world).await);
+        }
+        let session = session.as_mut().unwrap();
+        let mut kinds = Vec::new();
+        while kinds.last() != Some(&"delete collection") {
+            kinds.push(match programs.approves(session).await {
+                Action::Read(_) => "read",
+                Action::Write(_) => "write",
+                Action::ChangeMetadata(_) => "change",
+                Action::CreateCollection(_) => "create collection",
+                Action::RenameCollection(_) => "rename collection",
+                Action::Delete(delete) => match delete.targets[0].label {
+                    Some(_) => "delete",
+                    None => "delete collection",
+                },
+                other => panic!("{other:?}"),
+            });
+        }
+        let end = tool.ends().await;
+        assert!(end.is_success, "{end:?}");
+        assert_eq!(end.output, "done\n");
+        assert_eq!(
+            kinds,
+            [
+                "create collection",
+                // One to unlock for each use. To change or delete something takes an approval of its
+                // own, and leaves the one for its use as it is.
+                "read",
+                "read",
+                "read",
+                "read",
+                "read",
+                "read",
+                "change",
+                "change",
+                "delete",
+                "read",
+                "rename collection",
+                "delete collection",
+            ]
+        );
+    }
+}
+
+// ---- Without a library ----
+
+const BASE: &str = "/org/freedesktop/secrets";
+const SERVICE: &str = "org.freedesktop.Secret.Service";
+const COLLECTION: &str = "org.freedesktop.Secret.Collection";
+const ITEM: &str = "org.freedesktop.Secret.Item";
+const PROMPT: &str = "org.freedesktop.Secret.Prompt";
+
+/// The answer, or the name of the error.
+async fn call<B>(
+    bus: &Connection,
+    path: &str,
+    interface: &str,
+    method: &str,
+    body: &B,
+) -> Result<zbus::Message, String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let name = Some("org.freedesktop.secrets");
+    let called = bus.call_method(name, path, Some(interface), method, body);
+    match called.await {
+        Ok(answer) => Ok(answer),
+        Err(zbus::Error::MethodError(name, _, _)) => Err(name.to_string()),
+        Err(other) => panic!("{other}"),
+    }
+}
+
+async fn session_of(bus: &Connection) -> OwnedObjectPath {
+    let body = ("plain", Value::from(""));
+    let answer = call(bus, BASE, SERVICE, "OpenSession", &body)
+        .await
+        .unwrap();
+    let (_, session): (OwnedValue, OwnedObjectPath) = answer.body().deserialize().unwrap();
+    session
+}
+
+/// The path of the item with that service, whether or not it is unlocked for this program.
+async fn find(bus: &Connection, service: &str) -> (OwnedObjectPath, bool) {
+    let attributes = HashMap::from([("service", service)]);
+    let answer = call(bus, BASE, SERVICE, "SearchItems", &(attributes,))
+        .await
+        .unwrap();
+    let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+        answer.body().deserialize().unwrap();
+    match (&unlocked[..], &locked[..]) {
+        ([item], []) => (item.clone(), true),
+        ([], [item]) => (item.clone(), false),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn unlock(bus: &Connection, paths: &[&OwnedObjectPath]) -> OwnedObjectPath {
+    let answer = call(bus, BASE, SERVICE, "Unlock", &(paths,)).await.unwrap();
+    let (_, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = answer.body().deserialize().unwrap();
+    prompt
+}
+
+/// Starts it. What is returned ends with whether it was dismissed.
+async fn start(
+    bus: &Connection,
+    prompt: &OwnedObjectPath,
+) -> impl std::future::Future<Output = bool> {
+    let rule = MatchRule::builder()
+        .interface(PROMPT)
+        .unwrap()
+        .member("Completed")
+        .unwrap()
+        .path(prompt.clone())
+        .unwrap()
+        .build();
+    let mut signals = MessageStream::for_match_rule(rule, bus, None)
+        .await
+        .unwrap();
+    call(bus, prompt, PROMPT, "Prompt", &("",)).await.unwrap();
+    async move {
+        let signal = signals.next().await.unwrap().unwrap();
+        let (is_dismissed, _): (bool, OwnedValue) = signal.body().deserialize().unwrap();
+        is_dismissed
+    }
+}
+
+type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
+
+async fn get(
+    bus: &Connection,
+    item: &OwnedObjectPath,
+    session: &OwnedObjectPath,
+) -> Result<Vec<u8>, String> {
+    let answer = call(bus, item, ITEM, "GetSecret", &(session,)).await?;
+    let (secret,): (Secret,) = answer.body().deserialize().unwrap();
+    Ok(secret.2)
+}
+
+async fn an_approval_is_for_one_call(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let (own, other) = (programs.connect().await, programs.connect().await);
+    let session = session_of(&own).await;
+    let others_session = session_of(&other).await;
+    let (one, _) = find(&own, "one").await;
+    let (two, _) = find(&own, "two").await;
+    let ended = start(&own, &unlock(&own, &[&one]).await).await;
+    let mut phone = connect(&programs.world).await;
+    programs.approves(&mut phone).await;
+    assert!(!ended.await);
+    assert!(find(&own, "one").await.1);
+    // Not for another program, not with its session, and not for another item.
+    assert!(!find(&other, "one").await.1);
+    assert!(!find(&own, "two").await.1);
+    let error = get(&own, &one, &others_session).await.unwrap_err();
+    assert_eq!(error, "org.freedesktop.Secret.Error.NoSession");
+    assert!(find(&own, "one").await.1);
+
+    assert_eq!(
+        get(&own, &one, &session).await.unwrap(),
+        b"secret value one"
+    );
+    assert!(!find(&own, "one").await.1);
+    // Once more, or for another: the phone is asked, while the call waits.
+    for (item, name) in [(&one, "one"), (&two, "two")] {
+        let (secret, action) =
+            tokio::join!(get(&own, item, &session), programs.approves(&mut phone));
+        assert_eq!(read_labels(&action), [name]);
+        assert_eq!(secret.unwrap(), format!("secret value {name}").as_bytes());
+    }
+
+    // `Lock` ends it.
+    let ended = start(&own, &unlock(&own, &[&one]).await).await;
+    programs.approves(&mut phone).await;
+    assert!(!ended.await);
+    call(&own, BASE, SERVICE, "Lock", &(vec![&one],))
+        .await
+        .unwrap();
+    assert!(!find(&own, "one").await.1);
+
+    // And so does time.
+    let ended = start(&own, &unlock(&own, &[&one]).await).await;
+    programs.approves(&mut phone).await;
+    assert!(!ended.await);
+    sleep(crate::program_socket::GRANT + Duration::from_millis(500)).await;
+    assert!(!find(&own, "one").await.1);
+
+    // An approval that the core has forgotten is asked for again.
+    let mut programs = programs;
+    let ended = start(&own, &unlock(&own, &[&one]).await).await;
+    // The host was not reachable any more.
+    let mut phone = connect(&programs.world).await;
+    programs.approves(&mut phone).await;
+    assert!(!ended.await);
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    let read = async {
+        let mut phone = connect(&programs.world).await;
+        programs.approves(&mut phone).await
+    };
+    let (secret, _) = tokio::join!(get(&own, &one, &session), read);
+    assert_eq!(secret.unwrap(), b"secret value one");
+}
+
+async fn labels_change_only_with_an_approval(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let (item, _) = find(&bus, "one").await;
+    let label = |item: OwnedObjectPath, interface: &'static str, label: &'static str| {
+        let bus = bus.clone();
+        async move {
+            let body = (interface, "Label", Value::from(label));
+            call(&bus, &item, "org.freedesktop.DBus.Properties", "Set", &body).await
+        }
+    };
+    let denies = async {
+        let mut phone = connect(&programs.world).await;
+        let shows = asked(&mut phone).await;
+        let Some(Action::ChangeMetadata(change)) = &shows.request.action else {
+            panic!("not a change");
+        };
+        assert_eq!(shown_label(change.before.as_ref().unwrap()), "one");
+        assert_eq!(shown_label(change.after.as_ref().unwrap()), "npm token");
+        assert_eq!(answer(&mut phone, shows.deny(false)).await, Outcome::Denied);
+        phone
+    };
+    let (changed, mut phone) = tokio::join!(label(item.clone(), ITEM, "npm token"), denies);
+    assert_eq!(
+        changed.unwrap_err(),
+        "org.freedesktop.DBus.Error.AccessDenied"
+    );
+    let labels = || {
+        let items = programs.world.store.items().unwrap().into_iter();
+        let mut labels: Vec<_> = items
+            .map(|item| item.metadata.label.unwrap().as_str().to_owned())
+            .collect();
+        labels.sort();
+        labels
+    };
+    assert_eq!(labels(), ["one", "three", "two"]);
+    // Nothing to ask.
+    label(item.clone(), ITEM, "one").await.unwrap();
+    let (changed, _) = tokio::join!(label(item, ITEM, "first"), programs.approves(&mut phone));
+    changed.unwrap();
+    assert_eq!(labels(), ["first", "three", "two"]);
+
+    // An alias cannot be moved behind the user's back either.
+    let collections = programs.world.store.collections().unwrap();
+    let other = collections
+        .iter()
+        .find(|one| one.info.aliases.is_empty())
+        .unwrap();
+    let path = crate::go_between::path_of(&other.id);
+    for path in [path, OwnedObjectPath::try_from("/").unwrap()] {
+        let moved = call(&bus, BASE, SERVICE, "SetAlias", &("default", path)).await;
+        assert_eq!(
+            moved.unwrap_err(),
+            "org.freedesktop.DBus.Error.NotSupported"
+        );
+    }
+}
+
+async fn prompts_belong_to_their_program(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let (own, other) = (programs.connect().await, programs.connect().await);
+    let (item, _) = find(&own, "one").await;
+    let prompt = unlock(&own, &[&item]).await;
+    for method in ["Prompt", "Dismiss"] {
+        let error = match method {
+            "Prompt" => call(&other, &prompt, PROMPT, method, &("",)).await,
+            _ => call(&other, &prompt, PROMPT, method, &()).await,
+        };
+        assert_eq!(
+            error.unwrap_err(),
+            "org.freedesktop.DBus.Error.UnknownObject"
+        );
+    }
+    let ended = start(&own, &prompt).await;
+    let mut phone = connect(&programs.world).await;
+    asked(&mut phone).await;
+    let twice = call(&own, &prompt, PROMPT, "Prompt", &("",)).await;
+    assert_eq!(twice.unwrap_err(), "org.freedesktop.DBus.Error.Failed");
+    call(&own, &prompt, PROMPT, "Dismiss", &()).await.unwrap();
+    assert!(ended.await);
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+
+    // There is a limit, and it is each program's own.
+    for _ in 0..8 {
+        unlock(&own, &[&item]).await;
+    }
+    let ninth = call(&own, BASE, SERVICE, "Unlock", &(vec![&item],)).await;
+    assert_eq!(ninth.unwrap_err(), "org.freedesktop.DBus.Error.Failed");
+    unlock(&other, &[&item]).await;
+}
+
+async fn what_a_program_can_look_at(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let properties = "org.freedesktop.DBus.Properties";
+    let all = |path: String, interface: &'static str| {
+        let bus = bus.clone();
+        async move {
+            let answer = call(&bus, &path, properties, "GetAll", &(interface,)).await?;
+            let all: HashMap<String, OwnedValue> = answer.body().deserialize().unwrap();
+            Ok::<_, String>(all)
+        }
+    };
+    let default = format!("{BASE}/aliases/default");
+    let collection = all(default.clone(), COLLECTION).await.unwrap();
+    assert_eq!(
+        collection["Label"],
+        Value::from("Default").try_into().unwrap()
+    );
+    assert_eq!(collection["Locked"], Value::from(true).try_into().unwrap());
+    let items: Vec<OwnedObjectPath> = collection["Items"].try_clone().unwrap().try_into().unwrap();
+    assert_eq!(items.len(), 2);
+    let item = all(items[0].to_string(), ITEM).await.unwrap();
+    assert!(item.contains_key("Attributes"));
+    // Through the alias too, but not through another collection.
+    let id = items[0].rsplit('/').next().unwrap();
+    all(format!("{default}/{id}"), ITEM).await.unwrap();
+    let collections = programs.world.store.collections().unwrap();
+    let other = collections
+        .iter()
+        .find(|one| one.info.aliases.is_empty())
+        .unwrap();
+    let other = format!("{BASE}/collection/{}", other.id);
+    let unknown = "org.freedesktop.DBus.Error.UnknownObject";
+    for (path, interface) in [
+        (format!("{other}/{id}"), ITEM),
+        (format!("{BASE}/collection/Default"), COLLECTION),
+        (format!("{BASE}/aliases/nothing"), COLLECTION),
+        (format!("{BASE}/collection/{}", "0".repeat(32)), COLLECTION),
+    ] {
+        assert_eq!(all(path, interface).await.unwrap_err(), unknown);
+    }
+    // What is too large fails at once, and is no reason to wait for a core.
+    let attributes = HashMap::from([("service", "x".repeat(300 * 1024))]);
+    let start = Instant::now();
+    let found = call(&bus, BASE, SERVICE, "SearchItems", &(attributes,)).await;
+    assert_eq!(found.unwrap_err(), "org.freedesktop.DBus.Error.Failed");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // Everything can be walked through from the root.
+    let mut paths = vec!["/".to_owned()];
+    let mut count = 0;
+    while let Some(path) = paths.pop() {
+        count += 1;
+        let introspectable = "org.freedesktop.DBus.Introspectable";
+        let answer = call(&bus, &path, introspectable, "Introspect", &())
+            .await
+            .unwrap();
+        let xml: String = answer.body().deserialize().unwrap();
+        for line in xml.lines().filter(|line| line.starts_with("  <node name=")) {
+            let name = line.split('"').nth(1).unwrap();
+            paths.push(format!("{}/{name}", path.trim_end_matches('/')));
+        }
+    }
+    // Above: 3. The service, two folders, two collections, three items, and an alias with two items.
+    assert_eq!(count, 14);
+}
+
+// ---- A real browser ----
+
+/// Chrome or Chromium, with a profile, a home and a bus of its own. It opens a page that sets a cookie.
+struct Browser {
+    program: String,
+    address: SocketAddr,
+    /// The cookies of each request for the page.
+    cookies: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
+}
+
+impl Browser {
+    fn new() -> Self {
+        let page = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = page.local_addr().unwrap();
+        let (tell, cookies) = mpsc::unbounded_channel();
+        // The browser opens some connections before it needs them, so each is served by itself.
+        std::thread::spawn(move || {
+            for stream in page.incoming().map_while(Result::ok) {
+                let tell = tell.clone();
+                std::thread::spawn(move || show_page(stream, &tell));
+            }
+        });
+        Self {
+            program: std::env::var("ALOHOMORA_TEST_BROWSER").unwrap(),
+            address,
+            cookies: cookies.into(),
+        }
+    }
+
+    fn start(&self, programs: &Programs) -> Process {
+        let mut command = programs.program(&self.program);
+        let home = &programs.world.directory.0;
+        for (name, place) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            command.env(name, home.join(place));
+        }
+        command
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .arg(format!(
+                "--user-data-dir={}",
+                home.join("profile").display()
+            ))
+            .args(["--headless=new", "--password-store=gnome-libsecret"])
+            .args(["--no-first-run", "--disable-background-networking"])
+            .arg(format!("http://{}/", self.address))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Process(tied(&mut command).spawn().unwrap())
+    }
+
+    /// As when its window is closed, so that it saves everything.
+    async fn stop(&self, mut browser: Process) {
+        let pid = rustix::process::Pid::from_child(&browser.0);
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let end = Instant::now() + LIMIT;
+        while browser.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it goes on");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn show_page(mut stream: TcpStream, tell: &mpsc::UnboundedSender<String>) {
+    let mut request = String::new();
+    let mut lines = BufReader::new(stream.try_clone().unwrap());
+    // Up to the empty line.
+    while lines.read_line(&mut request).is_ok_and(|count| count > 2) {}
+    let answer =
+        "HTTP/1.1 200 OK\r\nSet-Cookie: kept=yes; Max-Age=100000\r\nCache-Control: no-store\r\n\
+                  Content-Length: 2\r\nConnection: close\r\n\r\nhi";
+    let _ = stream.write_all(answer.as_bytes());
+    if request.starts_with("GET / ") {
+        let cookies = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Cookie: "));
+        let _ = tell.send(cookies.unwrap_or_default().to_owned());
+    }
+}
+
+impl Programs {
+    /// The value and the times of the key that the browser made.
+    fn browser_key(&self) -> Option<(Vec<u8>, u64)> {
+        let master = PHONE.unlock(&self.world.store).unwrap();
+        let items = self.world.store.items().unwrap().into_iter();
+        let is_key = |item: &Item| {
+            let label = item.metadata.label.as_ref().unwrap();
+            label.as_str().ends_with("Safe Storage")
+        };
+        let keys: Vec<_> = items.filter(is_key).collect();
+        assert!(keys.len() <= 1, "{keys:?}");
+        let key = keys.first()?;
+        let value = self.world.store.read_secret(&master, &key.id).unwrap();
+        Some((value.to_vec(), key.metadata.modified))
+    }
+
+    /// Opens the page, and closes the browser again. Whatever it asks for is approved, or denied. Returns
+    /// its cookies, and what it asked for.
+    async fn browse(&self, browser: &Browser, is_approved: bool) -> (String, Vec<Action>) {
+        let open_for = Duration::from_secs(match self.browser_key() {
+            None => 35,
+            Some(_) => 2,
+        });
+        let process = browser.start(self);
+        let mut asked = Vec::new();
+        let answers = async {
+            loop {
+                let Ok(mut session) = self.world.way.connect(&PHONE).await else {
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                while let Some(message) = session.next().await {
+                    if let Body::Pending(pending) = message {
+                        let shows = session.check(pending);
+                        session
+                            .say(match is_approved {
+                                true => shows.approve(&PHONE),
+                                false => shows.deny(false),
+                            })
+                            .await;
+                        asked.push(shows.request.action.unwrap());
+                    }
+                }
+            }
+        };
+        let cookies = async {
+            let mut requests = browser.cookies.lock().await;
+            let cookies = timeout(LIMIT, requests.recv()).await;
+            let cookies = cookies.expect("it did not open the page").unwrap();
+            // It writes cookies to the disk every 30 s.
+            sleep(open_for).await;
+            browser.stop(process).await;
+            cookies
+        };
+        let cookies = tokio::select! {
+            cookies = cookies => cookies,
+            () = answers => unreachable!(),
+        };
+        (cookies, asked)
+    }
+}
+
+/// ```sh
+/// ALOHOMORA_TEST_BROWSER=chromium cargo test --lib a_real_browser -- --ignored
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium"]
+async fn a_real_browser_never_loses_its_key() {
+    let sample = Sample::new();
+    let (disk, collection) = (sample.disk.clone(), sample.collections[0]);
+    let programs = Programs::with(Kind::StandIn, sample.store, settings()).await;
+    let mut programs = programs.expect("the programs are missing");
+    let browser = Browser::new();
+
+    let (cookies, asked) = programs.browse(&browser, true).await;
+    assert_eq!((cookies.as_str(), asked.len()), ("", 1));
+    let key = programs.browser_key();
+    assert!(key.is_some());
+
+    // The key is found again: what was encrypted with it can be read.
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    let (cookies, asked) = programs.browse(&browser, true).await;
+    assert_eq!((cookies.as_str(), asked.len()), ("kept=yes", 1));
+    assert_eq!(programs.browser_key(), key);
+
+    // Without the core, without an approval, and with a damaged collection, it makes no new one.
+    programs.world.kill_core().await;
+    let (_, asked) = programs.browse(&browser, true).await;
+    assert!(asked.is_empty());
+    assert_eq!(programs.browser_key(), key);
+    programs.world.start_core();
+
+    let (_, asked) = programs.browse(&browser, false).await;
+    assert!(
+        asked.iter().all(|action| matches!(action, Action::Read(_))),
+        "{asked:?}"
+    );
+    assert_eq!(programs.browser_key(), key);
+
+    let path = collection_path(&collection);
+    let intact = disk.contents(&path);
+    disk.put(&path, "damaged");
+    let (_, asked) = programs.browse(&browser, true).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(programs.browser_key(), key);
+    disk.put(&path, intact);
+
+    let (_, asked) = programs.browse(&browser, true).await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(programs.browser_key(), key);
+}
