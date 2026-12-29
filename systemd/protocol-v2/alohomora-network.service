@@ -1,6 +1,8 @@
 # The network process: it reads hostile input, so it has no privileges and sees no keys or files.
 [Unit]
 Description=Alohomora network process
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
 Wants=network-online.target
 After=network-online.target alohomora-core.socket
 # It ends with the core's connection, and always comes back.
@@ -8,7 +10,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-ExecStart=/usr/local/lib/alohomora/alohomora-network --core-socket /run/alohomora-network.sock
+ExecStart=/usr/lib/alohomora/alohomora-network
 User=alohomora-network
 Group=alohomora-network
 Restart=always
@@ -45,7 +47,7 @@ InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/ru
 InaccessiblePaths=-/run/dbus -/run/user -/var/lib/systemd
 # Nothing but its own binary and the directories of shared libraries can be executed.
 NoExecPaths=/
-ExecPaths=/usr/local/lib/alohomora/alohomora-network
+ExecPaths=/usr/lib/alohomora/alohomora-network
 ExecPaths=-/usr/lib/x86_64-linux-gnu -/usr/lib/aarch64-linux-gnu -/usr/lib64
 PrivateTmp=yes
 PrivateDevices=yes

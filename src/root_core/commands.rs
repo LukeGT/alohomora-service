@@ -19,6 +19,7 @@ use super::{
     pairing::{is_name, open_emergency, Approver, Pairing, PairingError, Wanted},
     requests::{text, RequestNumber, Settlement},
     store::{Device, Store},
+    sudo::ApprovedSudos,
     tasks::{minutes_left, phones, NotStarted, Tasks},
     StoreError,
 };
@@ -46,6 +47,7 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
     listener: &UnixListener,
     user: u32,
     pairing: Arc<Pairing<D>>,
+    approved: ApprovedSudos,
 ) -> Infallible {
     let tasks = Arc::new(Tasks::default());
     let mut connections = JoinSet::new();
@@ -57,8 +59,9 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
         match listener.accept().await {
             Ok((stream, _)) => {
                 let (pairing, tasks) = (pairing.clone(), tasks.clone());
+                let approved = approved.clone();
                 connections.spawn(async move {
-                    if let Err(error) = converse(stream, user, &pairing, &tasks).await {
+                    if let Err(error) = converse(stream, user, &pairing, &tasks, &approved).await {
                         warn!("A command's connection ended: {error}");
                     }
                 });
@@ -76,6 +79,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     user: u32,
     pairing: &Arc<Pairing<D>>,
     tasks: &Tasks,
+    approved: &ApprovedSudos,
 ) -> io::Result<()> {
     let peer = stream.peer_cred()?;
     if peer.uid() != user {
@@ -84,7 +88,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     let command = peer.pid().and_then(Pid::from_raw);
     let command = command.ok_or_else(|| io::Error::other("it does not say which process it is"))?;
     while let Some(ask) = control::read::<Ask>(&mut stream).await? {
-        let reply = reply_to(pairing, tasks, command, ask).await;
+        let reply = reply_to(pairing, tasks, approved, command, ask).await;
         let reply = reply.unwrap_or_else(|error| match error {
             NotStarted::Store(StoreError::Refused) => Reply::WrongPassword,
             NotStarted::Store(error) | NotStarted::Pairing(PairingError::Store(error)) => {
@@ -100,6 +104,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
 async fn reply_to<D: Disk + Send + Sync + 'static>(
     pairing: &Arc<Pairing<D>>,
     tasks: &Tasks,
+    approved: &ApprovedSudos,
     command: Pid,
     ask: Ask,
 ) -> Result<Reply, NotStarted> {
@@ -176,6 +181,8 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             requests.removed(device).await;
             Reply::Done
         }
+        Ask::Relay => Reply::Relay(pairing.settings.relay.as_str().to_owned()),
+        Ask::IsApproved => Reply::IsApproved(approved.started(command)),
         Ask::Requests => {
             let requests = requests.list().await?.into_iter();
             let waiting = requests.map(|listed| Waiting {

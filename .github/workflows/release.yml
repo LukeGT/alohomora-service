@@ -1,35 +1,36 @@
-name: Build and Release
+# A tag makes a release with both packages. No key signs them: GitHub vouches that this workflow built exactly
+# these files from this commit, which `gh attestation verify` checks.
+name: Release
 
 on:
   push:
     tags:
       - "v*.*"
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  package:
+    uses: ./.github/workflows/package.yml
+
+  release:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
-    strategy:
-      matrix:
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+      id-token: write
+      attestations: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          submodules: true
-      - name: Setup rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Build
-        run: |
-          cargo install cross
-          cross build --release --target ${{ matrix.target }}
-      - name: Rename binary
-        run: |
-          mkdir -p dist
-          arch=$(echo "${{ matrix.target }}" | cut -d'-' -f1)
-          cp target/${{ matrix.target }}/release/pass-secret-service dist/pass-secret-service-$arch
+          pattern: alohomora_*
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "*.deb"
       - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/pass-secret-service-*
+        run: gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --generate-notes -- *.deb
+        env:
+          GH_TOKEN: ${{ github.token }}

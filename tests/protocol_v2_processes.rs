@@ -277,16 +277,6 @@ fn ask_as_helper(socket: &Path, question: &FromHelper) -> (BufReader<UnixStream>
     }
 }
 
-/// Makes what the two units need, for `systemd/protocol-v2/test-units.sh`.
-#[test]
-#[ignore = "run by that script, in a virtual machine"]
-fn make_a_dummy_store() {
-    let target = PathBuf::from(std::env::var_os("DUMMY_STORE").unwrap());
-    let keep = Keep::default();
-    drop(Store::create(PrivateDirectory::open(&target).unwrap(), &keep).unwrap());
-    fs::write(target.join("dummy_local_key"), &*keep.0.borrow()).unwrap();
-}
-
 #[test]
 fn the_network_process_tells_systemd_that_it_is_alive() {
     let scratch = Scratch::new();
@@ -438,22 +428,5 @@ fn the_units_keep_what_the_design_needs() {
             .collect();
         let once: std::collections::BTreeSet<_> = names.iter().collect();
         assert_eq!(names.len(), once.len(), "{unit} repeats a setting");
-    }
-}
-
-#[test]
-fn nothing_installs_the_new_units() {
-    let scripts = fs::read_dir(repository().join("pam")).unwrap();
-    let scripts = scripts.map(|entry| entry.unwrap().path());
-    for script in scripts.filter(|path| path.is_file()) {
-        let text = fs::read_to_string(&script).unwrap();
-        for new in [
-            "protocol-v2",
-            "alohomora-core",
-            "alohomora-network",
-            "alohomora-sudo.",
-        ] {
-            assert!(!text.contains(new), "{script:?} mentions {new}");
-        }
     }
 }

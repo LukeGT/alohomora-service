@@ -33,7 +33,7 @@ use pass_secret_service::{
         process::protect_memory,
         requests::{Requests, Settings},
         store::Store,
-        sudo,
+        sudo::{self, ApprovedSudos},
     },
     service_manager,
 };
@@ -96,10 +96,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 requests: requests.clone(),
                 settings: pairing,
             });
+            let approved = ApprovedSudos::default();
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
-                never = sudo::serve(&helpers, &requests, store.clone(), geteuid()) => match never {},
-                never = commands::serve(&commands, geteuid().as_raw(), pairing) => match never {},
+                never = sudo::serve(&helpers, &requests, store.clone(), geteuid(), &approved) => match never {},
+                never = commands::serve(&commands, geteuid().as_raw(), pairing, approved.clone()) => match never {},
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},

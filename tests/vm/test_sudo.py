@@ -1,241 +1,57 @@
 #!/usr/bin/python3
-"""Tests sudo with Protocol v2 as it will really run: the real sudo, PAM, helper, core and units.
+"""Tests sudo with Protocol v2 as it will really run: the real sudo, PAM, helper, core and units, from the
+package. ONLY FOR A THROWAWAY VIRTUAL MACHINE, which `run.py` starts.
 
-ONLY FOR A THROWAWAY VIRTUAL MACHINE named `alohomora-throwaway`: it rewrites PAM and sudoers, and
-leaves everything there.
-
-Usage, as root: test_sudo.py BIN_DIR REPOSITORY [NAME...]
-  BIN_DIR     holds alohomora, alohomora-core, alohomora-sudo, and the library's test program as `phone`, which
-              takes the place of the network process (src/network/relay/tests/virtual_machine.rs)
-  REPOSITORY  this repository's directory, for the files that it installs
+Usage, as root: test_sudo.py [NAME...]
   NAME        only the tests whose names contain one of these
 """
 
-import json
 import os
 import pathlib
-import pty
 import re
-import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
 
-BIN, REPOSITORY = map(pathlib.Path, sys.argv[1:3])
-ONLY = sys.argv[3:]
-STATE = pathlib.Path("/var/lib/alohomora/current")
-PHONE = pathlib.Path("/run/alohomora-test")
-LIB = pathlib.Path("/usr/local/lib/alohomora")
-UNITS = REPOSITORY / "systemd/protocol-v2"
-PASSWORD = "throwaway-password"
+from common import (
+    HOME, PASSWORD, SOCKETS, STATE, TEST_PROGRAM, TESTS as PROGRAM_TESTS, USER, Sudo, alohomora,
+    as_user, core, equal, events, install_package, linux_password, log, nothing_is_left,
+    only_in_a_throwaway_machine, phone_in_place_of_the_network, processes, run, the_phone, types_password,
+    wait_until,
+)
+
+ONLY = sys.argv[1:]
 # As virtual_machine.rs has it.
 BACKUP = "backup of the tests"
-HOME = "/home/tester"
-SOCKETS = ["alohomora-core.socket", "alohomora-sudo.socket"]
-# A user with nothing of root's, as somebody who is logged in.
-AS_USER = ["setpriv", "--reuid=tester", "--regid=tester", "--init-groups", "--inh-caps=-all"]
-
-
-def run(*command, **options):
-    return subprocess.run(command, check=True, text=True, capture_output=True, **options).stdout
 
 
 def install():
-    # From an earlier run, or from test-units.sh, whose network process would take the phone's place.
-    units = [*SOCKETS, "alohomora-core.service", "alohomora-network.service"]
-    subprocess.run(["systemctl", "stop", *units], capture_output=True)
-    pathlib.Path("/etc/systemd/system/alohomora-network.service").unlink(missing_ok=True)
-    shutil.rmtree("/etc/systemd/system/alohomora-core.service.d", ignore_errors=True)
-    LIB.mkdir(parents=True, exist_ok=True)
-    for name in ("alohomora", "alohomora-core", "alohomora-sudo"):
-        shutil.copy(BIN / name, LIB / name)
-    for unit in ("alohomora-core.service", *SOCKETS):
-        shutil.copy(UNITS / unit, "/etc/systemd/system")
-    pathlib.Path("/etc/sysusers.d").mkdir(exist_ok=True)
-    shutil.copy(UNITS / "alohomora.sysusers", "/etc/sysusers.d/alohomora.conf")
-    run("systemd-sysusers")
-    settings = pathlib.Path("/etc/systemd/system/alohomora-core.service.d")
-    settings.mkdir(exist_ok=True)
-    # The stand-in for the relay, and enough requests for these tests.
-    (settings / "test.conf").write_text(
-        "[Service]\nEnvironment=ALOHOMORA_RELAY=127.0.0.1 ALOHOMORA_REQUESTS_PER_MINUTE=1000\n"
-    )
-    for name in ("sudo", "sudo-i"):
-        shutil.copy(REPOSITORY / "pam/protocol-v2" / name, "/etc/pam.d")
+    install_package()
+    phone_in_place_of_the_network()
     rules = pathlib.Path("/etc/sudoers.d/tester")
     rules.write_text("tester ALL=(ALL:ALL) ALL\n")
     rules.chmod(0o440)
-    shutil.copy(REPOSITORY / "pam/protocol-v2/sudoers", "/etc/sudoers.d/alohomora")
-    os.chmod("/etc/sudoers.d/alohomora", 0o440)
     linux_password(PASSWORD)
     os.chmod(HOME, 0o700)
 
-    shutil.rmtree(STATE.parent, ignore_errors=True)
+    # A store with a phone, without a pairing.
     STATE.mkdir(parents=True, mode=0o700)
     STATE.parent.chmod(0o700)
-    tests = "network::relay::tests::virtual_machine::"
-    make = [BIN / "phone", "--ignored", "--exact", tests + "make_a_store_with_a_phone"]
+    make = [TEST_PROGRAM, "--ignored", "--exact", PROGRAM_TESTS + "make_a_store_with_a_phone"]
     run(*make, env={**os.environ, "ALOHOMORA_TEST_DIRECTORY": str(STATE)})
     key = STATE / "dummy_local_key"
     run("systemd-creds", "encrypt", "--with-key=host", "--name=local_key", key, STATE / "local_key.cred")
     key.unlink()
-
-    PHONE.mkdir(exist_ok=True)
-    (PHONE / "log").write_text("")
-    (PHONE / "phone").write_text("away")
-    shutil.move(STATE / "host_public_key", PHONE / "host_public_key")
-    run("chown", "-R", "alohomora-network", PHONE)
-    run("systemctl", "daemon-reload")
-    run("systemctl", "start", *SOCKETS, "alohomora-core.service")
-    act = ["--ignored", "--exact", tests + "act_as_the_network_and_a_phone"]
-    user = ["setpriv", "--reuid=alohomora-network", "--regid=alohomora-network", "--clear-groups"]
-    phone = subprocess.Popen(
-        [*user, BIN / "phone", *act],
-        env={"ALOHOMORA_TEST_DIRECTORY": str(PHONE), "PATH": os.environ["PATH"]},
-        stdout=open("/root/phone.log", "w"),
-        stderr=subprocess.STDOUT,
-    )
+    run("systemctl", "start", "alohomora-core.service")
     wait_until(lambda: events("ready"), "the phone")
-    return phone
 
-
-def linux_password(password):
-    """`None` for an account without one."""
-    if password is None:
-        run("usermod", "--password", "!", "tester")
-    else:
-        run("chpasswd", input=f"tester:{password}\n")
-
-
-# ---- The phone ----
-
-
-def the_phone(habit):
-    new = PHONE / "phone.new"
-    new.write_text(habit)
-    new.chmod(0o644)
-    new.rename(PHONE / "phone")
-
-
-def log():
-    return [json.loads(line) for line in (PHONE / "log").read_text().splitlines()]
-
-
-def events(kind, since=0):
-    return [event for event in log()[since:] if event["event"] == kind]
-
-
-def wait_until(is_so, what, seconds=20):
-    end = time.monotonic() + seconds
-    while True:
-        found = is_so()
-        if found:
-            return found
-        if time.monotonic() > end:
-            raise AssertionError(f"waited in vain for {what}")
-        time.sleep(0.02)
-
-
-# ---- sudo ----
-
-
-class Sudo:
-    """A command line of the user's, at a terminal of its own or without one."""
-
-    def __init__(self, command, terminal=True, env=None):
-        self.since = len(log())
-        self.shown = ""
-        base = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": HOME, "SHELL": "/bin/bash", "TERM": "xterm"}
-        options = {"cwd": HOME, "env": {**base, **(env or {})}}
-        self.terminal = None
-        if terminal:
-            pid, self.terminal = pty.fork()
-            if pid == 0:
-                os.chdir(HOME)
-                os.execvpe("setpriv", [*AS_USER, "bash", "-c", command], options["env"])
-            self.pid, self.process = pid, None
-        else:
-            self.process = subprocess.Popen(
-                [*AS_USER, "bash", "-c", command], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, **options)
-            self.pid = self.process.pid
-        self.output = self.terminal if terminal else self.process.stdout.fileno()
-        self.status = None
-
-    def read(self):
-        while select.select([self.output], [], [], 0)[0]:
-            try:
-                text = os.read(self.output, 65536)
-            except OSError:
-                return False
-            if not text:
-                return False
-            self.shown += text.decode(errors="replace")
-        return True
-
-    def shows(self, text, seconds=20):
-        def is_so():
-            self.read()
-            return text in self.shown
-        try:
-            wait_until(is_so, repr(text), seconds)
-        except AssertionError as error:
-            raise AssertionError(f"{error} in {self.shown!r}") from None
-        self.shown = self.shown.split(text, 1)[1]
-
-    def types(self, text):
-        os.write(self.terminal, text.encode())
-
-    def ends(self, seconds=20):
-        """Its exit status, and what it had shown."""
-        def is_so():
-            self.read()
-            if self.process:
-                self.status = self.process.poll()
-            else:
-                pid, status = os.waitpid(self.pid, os.WNOHANG)
-                self.status = os.waitstatus_to_exitcode(status) if pid else None
-            return self.status is not None
-        try:
-            wait_until(is_so, "its end", seconds)
-        except AssertionError as error:
-            raise AssertionError(f"{error}, {self.shown!r}") from None
-        self.read()
-        return self.status
-
-    def request(self, seconds=20):
-        """What the phone was asked."""
-        return wait_until(lambda: events("request", self.since), "a request", seconds)[0]
-
-    def outcome(self, request):
-        settled = lambda: [e for e in events("settled", self.since) if e["hash"] == request["hash"]]
-        return wait_until(settled, "its end on the phone")[0]["outcome"]
-
-
-def processes(name):
-    found = subprocess.run(["pgrep", "-x", name], text=True, capture_output=True).stdout.split()
-    return [int(pid) for pid in found]
-
-
-def nothing_is_left():
-    names = ("alohomora-sudo", "sudo")
-    left = lambda: [(name, pid) for name in names for pid in processes(name)]
-    wait_until(lambda: not left(), f"nothing left, but there is {left()}", 2)
-
-
-def equal(found, expected):
-    assert found == expected, f"{found!r} and not {expected!r}"
-
-
-def core(action):
-    if action == "killed":
-        main = run("systemctl", "show", "-P", "MainPID", "alohomora-core.service").strip()
-        os.kill(int(main), signal.SIGKILL)
-    else:
-        subprocess.Popen(["systemctl", "restart", "alohomora-core.service"])
+    alohomora("sudo", "on", "--user", USER)
+    the_phone("approve")
+    sudo = Sudo("sudo alohomora sudo on")
+    equal(sudo.ends(), 0)
+    assert "Done: sudo asks your phone" in sudo.shown, sudo.shown
 
 
 # ---- The tests ----
@@ -479,7 +295,7 @@ def scripts_may_not_change():
 def the_command_as_typed():
     """sudo has found its command before the helper runs. So the user can stop the helper, and make the
     name mean something harmless before it looks."""
-    run(*AS_USER, "sh", "-c", f"cd {HOME} && mkdir -p evil && ln -sfn evil l && "
+    run(*as_user(USER), "sh", "-c", f"cd {HOME} && mkdir -p evil && ln -sfn evil l && "
         "printf '#!/bin/sh\\necho hostile\\n' > evil/id && chmod 755 evil/id && cp evil/id evil/bash")
     attack = f"""
         ln -sfn evil {HOME}/l; {{}} & sudo=$!
@@ -540,16 +356,6 @@ def the_command_as_typed():
     equal((sudo.request()["command"], sudo.request()["changeable"]), ("/usr/bin/id", []))
 
 
-def types_password(password, command="sudo id -u"):
-    """Past the phone, and then this. The next prompt or the end follows."""
-    sudo = Sudo(command)
-    sudo.shows("Press Enter for password: ")
-    sudo.types("\n")
-    sudo.shows("assword")
-    sudo.types(password + "\n")
-    return sudo
-
-
 def either_password():
     the_phone("hold")
     for linux in (PASSWORD, None):
@@ -608,13 +414,6 @@ def too_many_guesses():
     sudo.shows("assword")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
-
-
-def alohomora(*words, typed="", status=0):
-    """The command, as root and without a terminal."""
-    end = subprocess.run([LIB / "alohomora", *words], input=typed, text=True, capture_output=True)
-    assert end.returncode == status, f"{words}: {end}"
-    return end.stdout + end.stderr
 
 
 def the_command_beside_sudo():
@@ -775,11 +574,8 @@ TESTS = [
 
 
 def main():
-    if os.geteuid() != 0 or socket.gethostname() != "alohomora-throwaway":
-        sys.exit("not the throwaway machine")
-    if subprocess.run(["systemd-detect-virt", "--quiet", "--vm"]).returncode:
-        sys.exit("not a virtual machine")
-    phone = install()
+    only_in_a_throwaway_machine()
+    install()
     failed = []
     for test in TESTS:
         if ONLY and not any(name in test.__name__ for name in ONLY):
@@ -794,7 +590,6 @@ def main():
             print(f"FAILED  {test.__name__}: {error}", flush=True)
             subprocess.run(["pkill", "-KILL", "-x", "sudo"])
             run("systemctl", "start", *SOCKETS, "alohomora-core.service")
-    phone.kill()
     print(f"{len(failed)} failed: {failed}" if failed else "ALL PASSED")
     sys.exit(bool(failed))
 

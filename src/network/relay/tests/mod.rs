@@ -44,7 +44,7 @@ use crate::{
         },
         requests::{Question, Requests, Settings, Status, Ticket},
         store::Store,
-        sudo,
+        sudo::{self, ApprovedSudos},
         tests::{sim_disk::SimDisk, support::Sample},
     },
 };
@@ -195,8 +195,10 @@ impl World {
             match serve(&network, user, &*store, &relay, &requests).await {}
         });
         let (store, requests) = (self.store.clone(), self.requests.clone());
+        let approved = ApprovedSudos::default();
+        let same = approved.clone();
         self.core.spawn(async move {
-            match sudo::serve(&helpers, &requests, store, geteuid()).await {}
+            match sudo::serve(&helpers, &requests, store, geteuid(), &same).await {}
         });
         let commands = commands::listen(&self.directory.0).unwrap();
         let pairing = Arc::new(Pairing {
@@ -205,8 +207,9 @@ impl World {
             settings: pairing_settings(RELAY, &self.maker, self.window),
         });
         let user = geteuid().as_raw();
-        self.core
-            .spawn(async move { match commands::serve(&commands, user, pairing).await {} });
+        self.core.spawn(async move {
+            match commands::serve(&commands, user, pairing, approved).await {}
+        });
     }
 
     async fn ask(&self, question: Question) -> Ticket {

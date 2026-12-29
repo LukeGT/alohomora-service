@@ -9,7 +9,7 @@ use std::{
 use pass_secret_service::{
     control::SOCKET_NAME,
     root_core::process::protect_memory,
-    tool::{self, Args, Console, Said, ToolError},
+    tool::{self, Args, Console, Exit, Said, ToolError},
 };
 
 /// `RuntimeDirectory=` of the core's unit.
@@ -31,6 +31,7 @@ async fn main() -> ExitCode {
             eprintln!("{error}");
             match error {
                 ToolError::Interrupted => ExitCode::from(INTERRUPTED),
+                ToolError::NotSetUp => ExitCode::from(Exit::Nothing as u8),
                 _ => ExitCode::FAILURE,
             }
         }
@@ -43,8 +44,11 @@ async fn run(args: Args) -> Result<Said, ToolError> {
     }
     // The backup password passes through here.
     protect_memory()?;
+    let note = args.prepare()?;
+    print!("{note}");
     let caller = std::env::var("SUDO_USER").ok();
     let caller = caller.filter(|user| user != "root");
     let console = Console::new(&stdin(), &stderr(), &stdout(), caller, SUDO.into())?;
-    tool::run(args, &PathBuf::from(DIRECTORY).join(SOCKET_NAME), &console).await
+    let end = tool::run(args, &PathBuf::from(DIRECTORY).join(SOCKET_NAME), &console).await;
+    end.map_err(ToolError::or_not_set_up)
 }

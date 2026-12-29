@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ]; then
+    # If this fails, nothing is removed: sudo's files would still name what is gone.
+    alohomora sudo off
+    if [ -d /run/systemd/system ]; then
+        systemctl stop @UNITS@ alohomora-undo.timer
+    fi
+fi

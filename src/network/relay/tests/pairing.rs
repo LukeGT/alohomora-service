@@ -24,8 +24,8 @@ use crate::{
         tests::support::*,
     },
     tool::{
-        tests::{runs, runs_as, runs_with},
-        Exit, Said,
+        tests::{runs, runs_with},
+        Exit,
     },
 };
 
@@ -299,14 +299,7 @@ async fn setting_up_pairs_the_first_phone(kind: Kind) {
     assert!(world.opens(NEW_PASSWORD) && world.opens("  LAMP river cloud basket window pencil"));
     can_approve(&world, &phone).await;
 
-    let rules = "User alice may run the following commands on host:\n    (ALL) NOPASSWD: ALL";
-    let said = runs_as(Some(rules), "", &["status"], &world.commands).await;
-    let Said { text, exit } = said.unwrap();
-    print("sudo alohomora status", &text);
-    assert!(text.contains("Warning: alice can run sudo without a password"));
-    assert!(text.contains("  (ALL) NOPASSWD: ALL\n") && exit == Exit::Done);
-    let said = runs_as(Some("nothing"), "", &["status"], &world.commands).await;
-    assert_eq!(said.unwrap().text.lines().count(), 2);
+    assert!(text.ends_with("\nNext, let sudo ask your phone: sudo alohomora sudo on"));
 
     world.fails(&["setup"], "set up already").await;
     let list = world.says(&["devices"]).await;

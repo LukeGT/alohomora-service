@@ -1,0 +1,14 @@
+# Puts sudo back as it was if a trial was not confirmed (src/tool/sudo_switch.rs): when its time is up, or
+# when the machine starts, before anybody can log in. It needs nothing of the other units.
+[Unit]
+Description=Alohomora: put sudo back after a trial
+ConditionPathExists=/var/lib/alohomora/sudo-trial
+After=local-fs.target
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/alohomora sudo off
+
+[Install]
+WantedBy=multi-user.target

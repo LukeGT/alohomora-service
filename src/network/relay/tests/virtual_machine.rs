@@ -1,6 +1,13 @@
-//! The phone's end for `pam/protocol-v2/test_sudo.py`, which tests the real sudo, the real core and its
-//! units in a throwaway virtual machine. This takes the place of the network process there, with a
-//! stand-in for the relay and a simulated phone.
+//! The phone's end for `tests/vm/test_sudo.py` and `tests/vm/test_install.py`, which test the real
+//! sudo, the real core and its units in a throwaway virtual machine. This takes the place of the network process there, with a
+//! stand-in for the relay and a simulated phone. The files in its directory are how the scripts talk to it:
+//!
+//! | File | What it holds |
+//! | --- | --- |
+//! | `phone` | A [`Habit`] |
+//! | `link` | What `alohomora setup` printed, if the phone is to be paired |
+//! | `token` | What the phone keeps from that pairing |
+//! | `log` | One line of JSON for everything that happens |
 
 use std::{
     fs::{self, OpenOptions},
@@ -22,11 +29,13 @@ use crate::{
     root_core::{
         disk::PrivateDirectory,
         keys::{LocalKey, LocalKeySealer, Passphrase},
+        pairing::{attestation::tests::Maker, tests::phone::NewPhone},
         requests::tests::phone::{check, Shows},
         store::{NewDevice, Store},
-        tests::support::PHONE,
+        tests::support::{NEW_PASSWORD, PHONE},
         Result,
     },
+    service_manager::ready_and_alive,
 };
 
 const DIRECTORY: &str = "ALOHOMORA_TEST_DIRECTORY";
@@ -69,8 +78,6 @@ fn make_a_store_with_a_phone() {
     store.add_device(&master, PHONE.new_device(), None).unwrap();
     let address = &PHONE.firebase_id;
     store.set_push_address(&PHONE.id(), address).unwrap();
-    let key = store.host_key().public_key().unwrap();
-    fs::write(place.join("host_public_key"), key).unwrap();
 }
 
 /// What the phone does with a request, as the file `phone` says.
@@ -152,16 +159,12 @@ async fn act_as_the_network_and_a_phone() {
     let directory = directory();
     let log = Log(directory.join("log"));
     let relay = Relay::start(Kind::StandIn, None).await;
-    let way = Way {
-        host: fs::read(directory.join("host_public_key")).unwrap(),
-        relay: relay.address,
-    };
     let address = relay.address;
     tokio::spawn(async move {
         loop {
             let socket = Path::new("/run/alohomora-network.sock");
             let transport = RelayTransport::local(address);
-            let _ = network::run(socket, 0, transport, std::future::pending()).await;
+            let _ = network::run(socket, 0, transport, ready_and_alive()).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
@@ -183,13 +186,52 @@ async fn act_as_the_network_and_a_phone() {
     });
     log.note(&serde_json::json!({ "event": "ready" }));
     loop {
-        if Habit::now(&directory) != Habit::Away {
-            if let Ok(session) = way.connect(&PHONE).await {
-                visit(session, &way, &directory, &log).await;
-            }
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let host = relay.host_key.lock().unwrap().clone();
+        let Some(host) = host.filter(|_| Habit::now(&directory) != Habit::Away) else {
+            continue;
+        };
+        let relay = relay.address;
+        let way = Way { host, relay };
+        let link = fs::read_to_string(directory.join("link")).ok();
+        let token = fs::read(directory.join("token")).ok();
+        let session = match (link, token) {
+            (Some(link), None) => pair(&way, &link, &directory, &log).await,
+            (_, Some(token)) => way.connect_with(&PHONE, &token).await.ok(),
+            (None, None) => way.connect(&PHONE).await.ok(),
+        };
+        if let Some(session) = session {
+            visit(session, &way, &directory, &log).await;
+        }
     }
+}
+
+/// Opens the link, shows the code, and chooses the backup password once the code was passed on. `None` if
+/// the host does not go on with it.
+async fn pair(way: &Way, link: &str, directory: &Path, log: &Log) -> Option<Session<'static>> {
+    let new = NewPhone::new(&PHONE, &Maker::new(), link.trim());
+    let mut session = way.connect_to_pair(&PHONE, &new.pair_token()).await.ok()?;
+    let Some(Body::PairCommit(commit)) = session.next().await else {
+        return None;
+    };
+    let sent = new.request(&commit);
+    session.say(sent.request.clone()).await;
+    let Some(Body::PairReveal(reveal)) = session.next().await else {
+        return None;
+    };
+    let code = new.code(&sent, &reveal).unwrap();
+    log.note(&serde_json::json!({ "event": "code", "code": code, "host": reveal.host_name }));
+    let Some(Body::PairTrial(trial)) = session.next().await else {
+        return None;
+    };
+    let answer = new.trial(&way.host, &trial);
+    session.say(answer.approve_with(&PHONE, NEW_PASSWORD)).await;
+    let Some(Body::PairComplete(_)) = session.next().await else {
+        return None;
+    };
+    fs::write(directory.join("token"), &trial.relay_token).unwrap();
+    log.note(&serde_json::json!({ "event": "paired" }));
+    Some(session)
 }
 
 /// Until the host closes the connection, or the phone is to be away.

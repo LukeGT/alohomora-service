@@ -1,0 +1,7 @@
+# `alohomora sudo on` starts it, and nothing else. A restart of the machine ends the trial at once.
+[Unit]
+Description=Alohomora: the end of a trial of sudo
+
+[Timer]
+OnActiveSec=10min
+AccuracySec=1s

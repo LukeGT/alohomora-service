@@ -60,6 +60,11 @@ pub enum Ask {
     Revoke { device: DeviceId },
     /// [`Reply::Requests`]
     Requests,
+    /// Whether this command runs in a sudo that was approved as a request, and not with a password.
+    /// [`Reply::IsApproved`]
+    IsApproved,
+    /// Which relay it uses. [`Reply::Relay`]
+    Relay,
     /// [`Reply::Settled`] or [`Reply::WrongPassword`]. The number is one of [`Reply::Requests`] on
     /// this same connection.
     Approve {
@@ -83,6 +88,8 @@ pub enum Reply {
     /// Of what was started last. `None` if that was before the core started.
     Status(Option<Standing>),
     Requests(Vec<Waiting>),
+    IsApproved(bool),
+    Relay(String),
     Settled(Settled),
 }
 
