@@ -58,7 +58,7 @@ fn make_a_store_with_a_phone() {
         &Leave(place.clone()),
     );
     let store = store.unwrap();
-    let passphrase = || Passphrase::new(Zeroizing::new("dummy".to_owned()));
+    let passphrase = || Passphrase::new(Zeroizing::new("backup of the tests".to_owned()));
     let emergency = store.enrol_first_device(NewDevice::Emergency {
         name: "Emergency".into(),
         passphrase: passphrase(),
@@ -138,6 +138,7 @@ impl Log {
             "terminal": sudo.terminal,
             "grace": sudo.grace_seconds,
             "non_interactive": sudo.non_interactive,
+            "more_changeable": sudo.omitted_changeable_files,
             "changeable": sudo.changeable_files.iter().map(|file| text(file)).collect::<Vec<_>>(),
             "kept": kept.collect::<Vec<_>>(),
         }));

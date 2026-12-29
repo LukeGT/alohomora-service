@@ -6,6 +6,7 @@ pub struct Account {
     pub name: String,
     pub group: u32,
     pub shell: Vec<u8>,
+    pub home: Vec<u8>,
 }
 
 /// As much as any entry should need.
@@ -43,12 +44,13 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 fn account(entry: &libc::passwd) -> Account {
-    // SAFETY: both are texts of an entry that was filled in.
+    // SAFETY: these are texts of an entry that was filled in.
     unsafe {
         Account {
             name: lossy(&bytes(entry.pw_name)),
             group: entry.pw_gid,
             shell: bytes(entry.pw_shell),
+            home: bytes(entry.pw_dir),
         }
     }
 }

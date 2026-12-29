@@ -79,7 +79,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let (requests, worker) = Requests::new(store.clone(), settings);
             tokio::select! {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
-                never = sudo::serve(&helpers, &requests) => match never {},
+                never = sudo::serve(&helpers, &requests, store.clone()) => match never {},
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},

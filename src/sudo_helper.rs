@@ -10,12 +10,12 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -24,9 +24,11 @@ use rustix::{
     process::{getppid, pidfd_getfd, pidfd_open, Pid, PidfdFlags, PidfdGetfdFlags},
 };
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::{
     root_core::{requests::Status, sudo::options::Options},
-    sudo_socket::{End, FromHelper, ToHelper, Token},
+    sudo_socket::{End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
 };
 
 /// How often it looks for Ctrl+C, and for a core that is not there.
@@ -87,6 +89,75 @@ pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience) -> bo
     };
     user.ends(&stop);
     matches!(stop, Stop::Ended(End::Approved))
+}
+
+/// How long checking a password may take: others may be before it.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether what PAM passes on standard input is the backup password. The user typed it for sudo, and
+/// it was not the Linux password.
+pub fn check_password(socket: &Path, terminal: Option<PathBuf>) -> bool {
+    let Some(sudo) = SudoProcess::parent() else {
+        return false;
+    };
+    // sudo does not ask for one then, so this would be from somewhere else.
+    if sudo.is_non_interactive() {
+        return false;
+    }
+    // Not through `io::stdin()`, whose buffer would keep a copy.
+    let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let mut typed = Zeroizing::new([0; MAX_PASSWORD_BYTES + 2]);
+    let mut input = File::from(input);
+    let mut length = 0;
+    while length < typed.len() {
+        match input.read(&mut typed[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(_) => return false,
+        }
+    }
+    // Some versions of PAM send the zero at the end too.
+    let typed = &typed[..length];
+    let typed = typed.strip_suffix(b"\0").unwrap_or(typed);
+    if typed.is_empty() || typed.len() > MAX_PASSWORD_BYTES {
+        return false;
+    }
+    match ask_about(socket, typed, &sudo) {
+        Some(End::Approved) => !sudo.is_over(),
+        Some(End::TooMany) => {
+            let text = "\nAlohomora: too many wrong passwords. Use your Linux password.\n";
+            User::of(&sudo, terminal).says(text);
+            false
+        }
+        // sudo says that it was wrong. That Alohomora is not there was said before.
+        _ => false,
+    }
+}
+
+/// `None` if the core does not answer, or sudo is over before that.
+fn ask_about(socket: &Path, typed: &[u8], sudo: &SudoProcess) -> Option<End> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let question = FromHelper::Password {
+        length: typed.len(),
+    };
+    let line = serde_json::to_string(&question).ok()? + "\n";
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.write_all(typed).ok()?;
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    while !is_readable(stream.as_fd()) {
+        if sudo.is_over() || Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(TICK);
+    }
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).ok()?;
+    match serde_json::from_str(&answer).ok()? {
+        ToHelper::Ended(end) => Some(end),
+        ToHelper::Keep(_) | ToHelper::Is(_) => None,
+    }
 }
 
 struct SudoProcess {
@@ -307,6 +378,18 @@ impl Shown {
 }
 
 impl Stop {
+    /// Which passwords work. Only the core knows the backup password.
+    fn passwords(&self) -> &'static str {
+        match self {
+            Self::NotRunning | Self::NotAnswering | Self::NotBack | Self::NotUnderstood => {
+                "your Linux password"
+            }
+            Self::SudoIsOver | Self::Password | Self::Ended(_) => {
+                "your password or backup password"
+            }
+        }
+    }
+
     /// `None` if there is nothing to say.
     fn text(&self) -> Option<&'static str> {
         Some(match self {
@@ -320,6 +403,7 @@ impl Stop {
             Self::Ended(End::Cancelled) => "cancelled",
             Self::Ended(End::Changed) => "refused, something changed after you were asked",
             Self::Ended(End::TooMany) => "too many requests",
+            Self::Ended(End::NoPhone) => "no phone is paired",
             Self::Ended(End::Blocked) => "blocked for a few minutes after a denial",
             Self::Ended(End::Failed) => "could not ask your phone",
         })
@@ -400,6 +484,13 @@ impl User {
         }
     }
 
+    fn says(&mut self, text: &str) {
+        match self {
+            Self::AtTerminal { terminal, .. } => say(Some(terminal), text),
+            Self::Elsewhere { errors, .. } => say(errors.as_mut(), text),
+        }
+    }
+
     /// Whatever was typed before Enter is dropped.
     fn wants_password(&mut self) -> bool {
         let Self::AtTerminal { terminal, .. } = self else {
@@ -410,7 +501,7 @@ impl User {
         let typed = &mut typed[..count];
         let is_enter = typed.contains(&b'\n');
         // It may be a password.
-        zeroize::Zeroize::zeroize(typed);
+        typed.zeroize();
         is_enter
     }
 
@@ -420,7 +511,8 @@ impl User {
             // The user's own Enter has ended the line.
             Self::AtTerminal { .. } if matches!(stop, Stop::Password) => {}
             Self::AtTerminal { terminal, .. } => {
-                let text = text.map(|text| format!("Alohomora: {text}. Use your password.\n"));
+                let text =
+                    text.map(|text| format!("Alohomora: {text}. Use {}.\n", stop.passwords()));
                 say(Some(terminal), &format!("\n{}", text.unwrap_or_default()));
             }
             Self::Elsewhere { errors, .. } => {

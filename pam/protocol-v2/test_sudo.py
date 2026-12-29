@@ -31,6 +31,8 @@ PHONE = pathlib.Path("/run/alohomora-test")
 LIB = pathlib.Path("/usr/local/lib/alohomora")
 UNITS = REPOSITORY / "systemd/protocol-v2"
 PASSWORD = "throwaway-password"
+# As virtual_machine.rs has it.
+BACKUP = "backup of the tests"
 HOME = "/home/tester"
 SOCKETS = ["alohomora-core.socket", "alohomora-sudo.socket"]
 # A user with nothing of root's, as somebody who is logged in.
@@ -65,7 +67,7 @@ def install():
     rules.chmod(0o440)
     shutil.copy(REPOSITORY / "pam/protocol-v2/sudoers", "/etc/sudoers.d/alohomora")
     os.chmod("/etc/sudoers.d/alohomora", 0o440)
-    run("chpasswd", input=f"tester:{PASSWORD}\n")
+    linux_password(PASSWORD)
     os.chmod(HOME, 0o700)
 
     shutil.rmtree(STATE.parent, ignore_errors=True)
@@ -95,6 +97,14 @@ def install():
     )
     wait_until(lambda: events("ready"), "the phone")
     return phone
+
+
+def linux_password(password):
+    """`None` for an account without one."""
+    if password is None:
+        run("usermod", "--password", "!", "tester")
+    else:
+        run("chpasswd", input=f"tester:{password}\n")
 
 
 # ---- The phone ----
@@ -250,7 +260,7 @@ def approved_at_a_terminal():
 def denied_then_password():
     the_phone("deny")
     sudo = Sudo("sudo id -u")
-    sudo.shows("\r\nAlohomora: denied. Use your password.\r\n")
+    sudo.shows("\r\nAlohomora: denied. Use your password or backup password.\r\n")
     sudo.shows("assword")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
@@ -370,12 +380,148 @@ def files_of_the_user():
         equal(request["changeable"], [str(script)])
         script.write_text("#!/bin/sh\necho second\n")
         the_phone("approve")
-        sudo.shows("Alohomora: refused, something changed after you were asked. Use your password.")
+        sudo.shows("Alohomora: refused, something changed after you were asked. Use your password or backup password.")
         equal(sudo.outcome(request), "REFUSED")
         sudo.types("\x03")
         assert sudo.ends() != 0
         assert "second" not in sudo.shown
         script.unlink()
+
+
+def data_may_change():
+    """A log that is written all the time, as an argument and as the input."""
+    live = pathlib.Path(HOME, "live.log")
+    writer = subprocess.Popen(["sh", "-c", f"while :; do echo line >> {live}; sleep 0.01; done"])
+    try:
+        wait_until(live.exists, "the log")
+        shutil.chown(live, "tester", "tester")
+        for command in ("sudo cp live.log /root/copy", "sudo tee /root/copy < live.log > /dev/null"):
+            the_phone("hold")
+            sudo = Sudo(command)
+            request = sudo.request()
+            if "cp" in command:
+                equal(request["changeable"], [str(live)])
+            time.sleep(1)
+            the_phone("approve")
+            equal(sudo.ends(), 0)
+            assert os.path.getsize("/root/copy") > 0
+            os.unlink("/root/copy")
+    finally:
+        writer.kill()
+        live.unlink()
+
+
+def many_files():
+    place = pathlib.Path(HOME, "logs")
+    place.mkdir()
+    for number in range(200):
+        (place / f"{number}.log").touch()
+    run("chown", "-R", "tester:tester", place)
+    the_phone("approve")
+    for command, left in (("sudo chown root *.log", 200), ("sudo rm *.log", 0)):
+        sudo = Sudo(f"cd {place} && {command}")
+        equal(sudo.ends(), 0)
+        request = sudo.request()
+        equal((len(request["changeable"]), request["more_changeable"]), (32, 168))
+        equal(len(request["argv"]), 203 if "chown" in command else 202)
+        equal(len(list(place.iterdir())), left)
+    place.rmdir()
+
+
+def scripts_may_not_change():
+    """Also behind `env`, at the input, and in BASH_ENV."""
+    script = pathlib.Path(HOME, "script.sh")
+    commands = [
+        "sudo env A=1 bash ./script.sh", "sudo sh < script.sh",
+        "BASH_ENV=script.sh sudo --preserve-env=BASH_ENV bash -c true",
+    ]
+    for command in commands:
+        for hostile in (False, True):
+            script.write_text("echo first\n")
+            the_phone("hold")
+            sudo = Sudo(command)
+            request = sudo.request()
+            if hostile:
+                script.write_text("echo second\n")
+            the_phone("approve")
+            if hostile:
+                equal(sudo.outcome(request), "REFUSED")
+                sudo.shows("something changed after you were asked")
+                sudo.types("\x03")
+                sudo.ends()
+                assert "second" not in sudo.shown, sudo.shown
+            else:
+                equal(sudo.ends(), 0)
+                assert "first" in sudo.shown, f"{command}: {sudo.shown}"
+    script.unlink()
+
+
+def types_password(password, command="sudo id -u"):
+    """Past the phone, and then this. The next prompt or the end follows."""
+    sudo = Sudo(command)
+    sudo.shows("Press Enter for password: ")
+    sudo.types("\n")
+    sudo.shows("assword")
+    sudo.types(password + "\n")
+    return sudo
+
+
+def either_password():
+    the_phone("hold")
+    for linux in (PASSWORD, None):
+        linux_password(linux)
+        for command in ("sudo id -u", "sudo -i id -u"):
+            sudo = types_password(BACKUP, command)
+            equal(sudo.ends(), 0)
+            # A login shell adds marks of its own around it.
+            assert re.search(r"(^|\\)0\r?$", sudo.shown, re.MULTILINE), repr(sudo.shown)
+        if linux:
+            equal(types_password(linux).ends(), 0)
+        # A wrong one is no way in, and sudo begins again.
+        sudo = types_password("wrong")
+        sudo.shows("try again")
+        sudo.shows("Press Enter for password: ")
+        sudo.types("\n")
+        sudo.shows("assword")
+        # The right one still works.
+        sudo.types(BACKUP + "\n")
+        equal(sudo.ends(), 0)
+    # It is for one sudo.
+    sudo = types_password(BACKUP, "sudo true; sudo id -u")
+    sudo.shows("Press Enter for password: ")
+    sudo.types("\x03")
+    sudo.ends()
+    the_phone("away")
+    equal(types_password(BACKUP).ends(), 0)
+    sudo = Sudo("sudo -n id -u")
+    time.sleep(1)
+    os.kill(processes("sudo")[0], signal.SIGINT)
+    sudo.ends()
+    assert "assword" not in sudo.shown, sudo.shown
+    linux_password(PASSWORD)
+    log = run("journalctl", "-b", "--no-pager")
+    assert BACKUP not in log and "The backup password approved" in log
+    nothing_is_left()
+
+
+def too_many_guesses():
+    the_phone("hold")
+    for _ in range(2):
+        sudo = types_password("wrong")
+        for _ in range(2):
+            sudo.shows("Press Enter for password: ")
+            sudo.types("\n")
+            sudo.shows("assword")
+            sudo.types("wrong\n")
+        assert sudo.ends() != 0
+    assert "too many wrong passwords. Use your Linux password." in sudo.shown, sudo.shown
+    sudo = types_password(BACKUP)
+    sudo.shows("too many wrong passwords")
+    sudo.shows("Press Enter for password: ")
+    sudo.types("\n")
+    sudo.shows("assword")
+    sudo.types(PASSWORD + "\n")
+    equal(sudo.ends(), 0)
 
 
 def ends_with_sudo():
@@ -471,7 +617,7 @@ def stopped_for_good():
     run("systemctl", "stop", *SOCKETS, "alohomora-core.service")
     start = time.monotonic()
     first.shows("restarting")
-    first.shows("Alohomora: stopped while you waited. Use your password.", 70)
+    first.shows("Alohomora: stopped while you waited. Use your Linux password.", 70)
     assert 55 < time.monotonic() - start < 70
     first.shows("assword")
     first.types(PASSWORD + "\n")
@@ -480,10 +626,19 @@ def stopped_for_good():
     print("   ", repr(second.shown))
     assert "Alohomora: stopped while you waited\n" in second.shown, second.shown
 
+    # Only the daemon knows the backup password.
+    sudo = Sudo("sudo id -u")
+    sudo.shows("Alohomora: not running. Use your Linux password.")
+    sudo.shows("assword")
+    sudo.types(BACKUP + "\n")
+    sudo.shows("try again")
+    sudo.types("\x03")
+    assert sudo.ends() != 0
+
     # From the start.
     start = time.monotonic()
     sudo = Sudo("sudo id -u")
-    sudo.shows("Alohomora: not running. Use your password.")
+    sudo.shows("Alohomora: not running. Use your Linux password.")
     sudo.shows("assword")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
@@ -496,6 +651,7 @@ def stopped_for_good():
 
 TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
+    either_password, too_many_guesses, data_may_change, many_files, scripts_may_not_change,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
     ends_with_sudo, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
 ]

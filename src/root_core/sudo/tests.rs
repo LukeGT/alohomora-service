@@ -26,12 +26,13 @@ impl Drop for Waiting {
 }
 
 impl Waiting {
-    /// A shell under the name of sudo, which ignores these arguments.
-    fn start(directory: &Path, input: Stdio, arguments: &[&str]) -> Self {
-        let script = directory.join("wait");
+    /// A shell under the name of sudo. It runs a script with the name of the command, and ignores the
+    /// arguments.
+    fn start(directory: &Path, input: Stdio, name: &str, arguments: &[&str]) -> Self {
+        let script = directory.join(name);
         fs::write(&script, "sleep 60 &\nwait\n").unwrap();
         let mut command = Command::new("bash");
-        command.arg0("sudo").arg(&script).args(arguments);
+        command.arg0("sudo").arg(name).args(arguments);
         command.current_dir(directory).stdin(input);
         command.env("KEPT", "a value").env("PATH", "/usr/bin:/bin");
         Self(command.spawn().unwrap())
@@ -63,7 +64,13 @@ impl Waiting {
 }
 
 fn waiting(directory: &TempDir, input: Stdio) -> Waiting {
-    Waiting::start(directory.path(), input, &["x", ""])
+    let script = directory.path().join("wait");
+    Waiting::start(
+        directory.path(),
+        input,
+        script.to_str().unwrap(),
+        &["x", ""],
+    )
 }
 
 #[test]
@@ -72,7 +79,7 @@ fn it_reads_who_asks_for_what() {
     let sudo = waiting(&directory, Stdio::null());
     let request = sudo.request();
     let place = directory.path().canonicalize().unwrap();
-    let script = place.join("wait");
+    let script = directory.path().join("wait");
     let script = script.to_str().unwrap();
     let arguments = ["sudo", script, "x", ""];
     assert_eq!(
@@ -167,40 +174,113 @@ fn every_kind_of_input_is_told_apart() {
     assert_eq!(sudo.read().seen(), before);
 }
 
+/// Whether an approval would still count after each change.
+fn still(sudo: &Waiting, changes: &[(&str, &dyn Fn(), bool)]) {
+    let mut before = sudo.read().seen();
+    for (what, change, expected) in changes {
+        change();
+        let now = sudo.read().seen();
+        assert_eq!(now == before, *expected, "{what}");
+        before = now;
+    }
+}
+
+fn append(path: &Path) {
+    let file = fs::OpenOptions::new().append(true).create(true).open(path);
+    file.unwrap().write_all(b"\n").unwrap();
+}
+
 #[test]
-fn what_changes_is_seen() {
+fn data_may_change_and_the_program_may_not() {
     let directory = TempDir::new();
     let place = directory.path().canonicalize().unwrap();
-    let write = |name: &str, contents: &str| fs::write(place.join(name), contents).unwrap();
-    write("argument", "one");
-    write("input", "one");
-    let input = File::open(place.join("input")).unwrap();
-    let sudo = Waiting::start(&place, input.into(), &["argument", "missing"]);
-    let mut before = sudo.read().seen();
-    assert_eq!(sudo.read().seen(), before);
-    let mut changes = |what: &str| {
-        let now = sudo.read().seen();
-        assert_ne!(now, before, "{what}");
-        before = now;
-    };
-    write("argument", "two");
-    changes("an argument's file");
-    write("input", "two");
-    changes("the input");
-    write("missing", "");
-    changes("a file that was not there");
-    write("wait", "sleep 60 &\nwait\n# \n");
-    changes("the command");
-    fs::rename(place.join("argument"), place.join("other")).unwrap();
-    changes("a file that is gone");
-    fs::rename(&place, place.with_extension("moved")).unwrap();
-    changes("the directory");
-    fs::rename(place.with_extension("moved"), &place).unwrap();
+    let [log, input, missing, program] =
+        ["live.log", "input", "missing", "tool"].map(|name| place.join(name));
+    append(&log);
+    append(&input);
+    let command = program.to_str().unwrap();
+    let from = File::open(&input).unwrap().into();
+    let sudo = Waiting::start(&place, from, command, &["live.log", "missing"]);
+    assert!(sudo
+        .request()
+        .changeable_files
+        .contains(&log.into_os_string().into_encoded_bytes()));
+    let log = place.join("live.log");
+    still(
+        &sudo,
+        &[
+            ("a log", &|| append(&log), true),
+            ("the input", &|| append(&input), true),
+            ("a new file", &|| append(&missing), true),
+            (
+                "a file that is gone",
+                &|| fs::remove_file(&log).unwrap(),
+                true,
+            ),
+            ("the program", &|| append(&program), false),
+        ],
+    );
+}
 
-    // Nothing that has nothing to do with it.
-    let before = sudo.read().seen();
-    write("unrelated", "");
-    assert_eq!(sudo.read().seen(), before);
+#[test]
+fn a_script_may_not_change() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let [script, data, input] = ["script", "data", "input"].map(|name| place.join(name));
+    for path in [&script, &data, &input] {
+        append(path);
+    }
+    let null = Stdio::null();
+    let sudo = Waiting::start(&place, null, "sh", &["-e", "script", "data"]);
+    still(
+        &sudo,
+        &[
+            ("its data", &|| append(&data), true),
+            ("the script", &|| append(&script), false),
+        ],
+    );
+    let from = || File::open(&input).unwrap().into();
+    let sudo = Waiting::start(&place, from(), "sh", &["script"]);
+    still(&sudo, &[("the script's input", &|| append(&input), true)]);
+    let sudo = Waiting::start(&place, from(), "sh", &[]);
+    still(
+        &sudo,
+        &[("the script at the input", &|| append(&input), false)],
+    );
+
+    // The file that BASH_ENV names is listed too.
+    let sudo = Waiting::start(&place, Stdio::null(), "BASH_ENV=data", &["true"]);
+    let listed = data.clone().into_os_string().into_encoded_bytes();
+    assert_eq!(sudo.request().changeable_files, [listed]);
+    still(&sudo, &[("a file in BASH_ENV", &|| append(&data), false)]);
+}
+
+#[test]
+fn two_hundred_files_are_counted() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let names: Vec<_> = (0..200).map(|number| format!("{number}.log")).collect();
+    names.iter().for_each(|name| append(&place.join(name)));
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let sudo = Waiting::start(&place, Stdio::null(), "rm", &names);
+    let request = sudo.request();
+    assert_eq!(request.argv.len(), 202);
+    assert_eq!(request.changeable_files.len(), 32);
+    assert_eq!(request.omitted_changeable_files, 168);
+    assert!(request.changeable_files[0].ends_with(b"/0.log"));
+
+    // Long paths leave room for the rest of the request.
+    let deep = place.join("d".repeat(250)).join("d".repeat(250));
+    fs::create_dir_all(&deep).unwrap();
+    let paths: Vec<_> = (0..200)
+        .map(|number| deep.join(format!("{number}")))
+        .collect();
+    paths.iter().for_each(|path| append(path));
+    let paths: Vec<_> = paths.iter().map(|path| path.to_str().unwrap()).collect();
+    let request = Waiting::start(&place, Stdio::null(), "rm", &paths).request();
+    let listed = request.changeable_files.len();
+    assert!((20..32).contains(&listed), "{listed}");
+    assert_eq!(request.omitted_changeable_files as usize, 200 - listed);
 }
 
 #[test]

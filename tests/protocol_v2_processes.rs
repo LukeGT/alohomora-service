@@ -19,8 +19,8 @@ use pass_secret_service::{
     boundary::{Message, ToNetwork},
     root_core::{
         disk::PrivateDirectory,
-        keys::{LocalKey, LocalKeySealer},
-        store::Store,
+        keys::{FingerprintKey, LocalKey, LocalKeySealer, Passphrase, TransportKey},
+        store::{Attestation, NewDevice, Phone, Store},
         Result,
     },
     sudo_socket::{FromHelper, ToHelper, Token},
@@ -156,7 +156,7 @@ fn either_process_can_end_and_come_back() {
     let current = scratch.directory("state/current");
     let credentials = scratch.directory("credentials");
     let keep = Keep::default();
-    drop(Store::create(PrivateDirectory::open(&current).unwrap(), &keep).unwrap());
+    pair_a_phone(&Store::create(PrivateDirectory::open(&current).unwrap(), &keep).unwrap());
     fs::write(credentials.join("local_key"), &*keep.0.borrow()).unwrap();
     let socket = scratch.0.join("socket");
     let sudo_socket = scratch.0.join("sudo");
@@ -218,6 +218,29 @@ fn either_process_can_end_and_come_back() {
     assert!(core.child.wait().unwrap().success());
     // That is no answer.
     assert_eq!(next(&mut helper), None);
+}
+
+/// One that never comes. Without any, the core would not ask.
+fn pair_a_phone(store: &Store<PrivateDirectory>) {
+    let keys = include_str!("../protocol/vectors/keys.json");
+    let keys: serde_json::Value = serde_json::from_str(keys).unwrap();
+    let key = |key: &serde_json::Value| hex::decode(key["publicSpki"].as_str().unwrap()).unwrap();
+    let passphrase = || Passphrase::new(Zeroizing::new("dummy".to_owned()));
+    let emergency = store.enrol_first_device(NewDevice::Emergency {
+        name: "Emergency".into(),
+        passphrase: passphrase(),
+    });
+    let master = store.open_emergency(&emergency.unwrap(), &passphrase());
+    let phone = NewDevice::Phone(Phone {
+        name: "Phone".into(),
+        model: "Model".into(),
+        transport_key: TransportKey::from_spki(&key(&keys["transport"])).unwrap(),
+        fingerprint_key: FingerprintKey::from_spki(&key(&keys["fingerprint"]["rsa2048"])).unwrap(),
+        relay_token: [1; 16],
+        push_id: [2; 16],
+        attestation: Attestation::Failed { warnings: vec![] },
+    });
+    store.add_device(&master.unwrap(), phone, None).unwrap();
 }
 
 /// What the core says next, leaving out how it goes. `None` once it has ended.

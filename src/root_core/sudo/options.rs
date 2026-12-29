@@ -24,6 +24,8 @@ pub struct Options {
     pub directory: Option<String>,
     /// The names in `--preserve-env=`. The arguments do not have their values.
     pub preserved: Vec<String>,
+    /// `NAME=value` before the command.
+    pub assignments: Vec<(String, Vec<u8>)>,
     pub non_interactive: bool,
     pub command: Vec<Vec<u8>>,
     shell: bool,
@@ -57,7 +59,9 @@ impl Options {
                 options.long(text(long)?, &mut arguments)?;
             } else if let Some(short) = argument.strip_prefix(b"-") {
                 options.short(text(short)?, &mut arguments)?;
-            } else if !is_assignment(argument)? {
+            } else if let Some(assignment) = assignment(argument)? {
+                options.assignments.push(assignment);
+            } else {
                 options.command = [argument].into_iter().chain(arguments).cloned().collect();
                 break;
             }
@@ -166,13 +170,14 @@ fn is_sudoedit(path: &[u8]) -> bool {
     matches!(name, Some(b"sudoedit" | b"sudoedit-rs"))
 }
 
-/// `NAME=value` before the command. The arguments show it as it is.
-fn is_assignment(argument: &[u8]) -> Result<bool> {
+fn assignment(argument: &[u8]) -> Result<Option<(String, Vec<u8>)>> {
     if !argument.contains(&b'=') {
-        return Ok(false);
+        return Ok(None);
     }
-    let name = text(argument)?.split('=').next().unwrap_or_default();
-    Ok(name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    let assignment = text(argument)?.split_once('=');
+    let is_name = |name: &str| name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let assignment = assignment.filter(|(name, _)| is_name(name));
+    Ok(assignment.map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec())))
 }
 
 #[cfg(test)]

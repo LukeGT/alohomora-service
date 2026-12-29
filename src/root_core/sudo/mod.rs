@@ -5,23 +5,27 @@
 //! | --- | --- |
 //! | [`reading`] | Reads the sudo process, for the phone and for the second check |
 //! | [`options`] | sudo's own options |
+//! | [`runs`] | Which files decide what the command does |
 //! | [`files`] | Files as that process sees them |
 //! | [`processes`], [`accounts`] | Who asks, and who writes to its input |
+//! | [`password`] | The backup password in the place of the Linux password |
 //! | [`sudoers`] | Two settings of the sudoers file |
 
 mod accounts;
 mod files;
 pub mod options;
+mod password;
 mod processes;
 mod reading;
+mod runs;
 mod sudoers;
 
-use std::{convert::Infallible, future::pending, io, time::Duration};
+use std::{convert::Infallible, future::pending, io, sync::Arc, time::Duration};
 
 use log::{info, warn};
 use rustix::process::{geteuid, Pid};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
         UnixListener, UnixStream,
@@ -30,21 +34,23 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+use zeroize::Zeroizing;
 
-use self::reading::Reading;
+use self::{password::Passwords, reading::Reading};
 use super::requests::{
     claim::Claim, Action, Ended, NotAsked, Question, RequesterProcess, Requests, Status, Ticket,
     TooMany,
 };
+use super::{disk::Disk, store::Store};
 use crate::{
     process_tree::ProcTree,
-    sudo_socket::{End, FromHelper, ToHelper, Token},
+    sudo_socket::{End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
 };
 
 /// More than there can be requests. Whoever comes next waits.
 const MAX_CONNECTIONS: usize = 100;
 /// Longer than any claim.
-const MOST_BYTES: u64 = 64 * 1024;
+const MOST_BYTES: usize = 64 * 1024;
 /// How long a helper may take to say what it wants.
 const SAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long reading a sudo process may take, for example if a file is on a network that hangs.
@@ -53,7 +59,12 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Serves every helper that connects, forever.
-pub async fn serve(listener: &UnixListener, requests: &Requests) -> Infallible {
+pub async fn serve<D: Disk + Send + Sync + 'static>(
+    listener: &UnixListener,
+    requests: &Requests,
+    store: Arc<Store<D>>,
+) -> Infallible {
+    let passwords = Arc::new(Passwords::new(store));
     let mut helpers = JoinSet::new();
     loop {
         while helpers.try_join_next().is_some() {}
@@ -62,9 +73,9 @@ pub async fn serve(listener: &UnixListener, requests: &Requests) -> Infallible {
         }
         match listener.accept().await {
             Ok((stream, _)) => {
-                let requests = requests.clone();
+                let (requests, passwords) = (requests.clone(), passwords.clone());
                 helpers.spawn(async move {
-                    match converse(stream, &requests).await {
+                    match converse(stream, &requests, &passwords).await {
                         // It has gone, which is how most requests are cancelled.
                         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
                         Err(error) => warn!("sudo's helper: {error}"),
@@ -80,7 +91,11 @@ pub async fn serve(listener: &UnixListener, requests: &Requests) -> Infallible {
     }
 }
 
-async fn converse(stream: UnixStream, requests: &Requests) -> io::Result<()> {
+async fn converse<D: Disk + Send + Sync + 'static>(
+    stream: UnixStream,
+    requests: &Requests,
+    passwords: &Passwords<D>,
+) -> io::Result<()> {
     let peer = stream.peer_cred()?;
     // The core runs as root, and so do sudo's helpers.
     if peer.uid() != geteuid().as_raw() {
@@ -88,14 +103,34 @@ async fn converse(stream: UnixStream, requests: &Requests) -> io::Result<()> {
     }
     let helper = peer.pid().and_then(Pid::from_raw);
     let helper = helper.ok_or_else(|| io::Error::other("it does not say which process it is"))?;
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader.take(MOST_BYTES));
-    let mut line = String::new();
-    timeout(SAY_TIMEOUT, reader.read_line(&mut line)).await??;
-    let claim = match serde_json::from_str(&line)? {
+    let (mut reader, mut writer) = stream.into_split();
+    let line = timeout(SAY_TIMEOUT, read_line(&mut reader)).await??;
+    let claim = match serde_json::from_slice(&line)? {
         FromHelper::Ask => None,
         FromHelper::AskAgain(Token(token)) => Some(serde_json::from_str::<Claim>(&token)?),
+        FromHelper::Password { length } => {
+            if length > MAX_PASSWORD_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut typed = Zeroizing::new(vec![0; length]);
+            timeout(SAY_TIMEOUT, reader.read_exact(&mut typed)).await??;
+            let (sudo, process) = sudo_of(helper)?;
+            let uid = processes::real_uid(sudo)?;
+            let end = passwords.check(uid, typed).await;
+            // It was for this sudo and for no other.
+            let end = if process.is_running() {
+                end
+            } else {
+                End::Cancelled
+            };
+            return say(&mut writer, &ToHelper::Ended(end)).await;
+        }
     };
+    // Nobody could answer, and the password works at once. One that waited since before a restart may
+    // still be on a phone that was removed, which finds out by itself.
+    if !passwords.has_phone().map_err(io::Error::other)? {
+        return say(&mut writer, &ToHelper::Ended(End::NoPhone)).await;
+    }
 
     let ended = match ask(helper, requests, claim.clone()).await {
         Ok(ticket) => match wait(ticket, &mut reader, &mut writer).await? {
@@ -135,6 +170,18 @@ async fn converse(stream: UnixStream, requests: &Requests) -> io::Result<()> {
     say(&mut writer, &ToHelper::Ended(end)).await
 }
 
+/// One byte after the other, so that nothing that follows the line is in a buffer.
+async fn read_line(reader: &mut OwnedReadHalf) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        match reader.read_u8().await? {
+            b'\n' => return Ok(line),
+            _ if line.len() >= MOST_BYTES => return Err(io::ErrorKind::InvalidData.into()),
+            byte => line.push(byte),
+        }
+    }
+}
+
 async fn say(writer: &mut OwnedWriteHalf, message: &ToHelper) -> io::Result<()> {
     let line = serde_json::to_string(message)? + "\n";
     writer.write_all(line.as_bytes()).await
@@ -155,13 +202,8 @@ async fn ask(helper: Pid, requests: &Requests, claim: Option<Claim>) -> Result<T
 
 /// Everything about the sudo process that started this helper.
 fn question(helper: Pid) -> io::Result<Question> {
-    let tree = ProcTree::system();
-    let gone = || io::Error::from(io::ErrorKind::NotFound);
-    let parent = || tree.parent_pid(number(helper)).ok_or_else(gone);
     let helper_process = RequesterProcess::open(helper)?;
-    let sudo = parent()?;
-    let pid = i32::try_from(sudo).ok().and_then(Pid::from_raw);
-    let process = RequesterProcess::open(pid.ok_or_else(gone)?)?;
+    let (sudo, process) = sudo_of(helper)?;
     let reading = Reading::of(sudo)?;
     let seen = reading.seen();
     let writers = match reading.reads_a_pipe() {
@@ -176,8 +218,22 @@ fn question(helper: Pid) -> io::Result<Question> {
         seen: Some(seen),
     };
     // All of that was about one process, if it still runs and still is the parent.
-    let is_same = helper_process.is_running() && parent()? == sudo && question.process.is_running();
-    is_same.then_some(question).ok_or_else(gone)
+    let is_same = helper_process.is_running()
+        && ProcTree::system().parent_pid(number(helper)) == Some(sudo)
+        && question.process.is_running();
+    is_same
+        .then_some(question)
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+/// The process that started this helper.
+fn sudo_of(helper: Pid) -> io::Result<(u32, RequesterProcess)> {
+    let gone = || io::Error::from(io::ErrorKind::NotFound);
+    let sudo = ProcTree::system()
+        .parent_pid(number(helper))
+        .ok_or_else(gone)?;
+    let pid = i32::try_from(sudo).ok().and_then(Pid::from_raw);
+    Ok((sudo, RequesterProcess::open(pid.ok_or_else(gone)?)?))
 }
 
 fn number(pid: Pid) -> u32 {
@@ -199,7 +255,7 @@ fn is_still(sudo: u32, seen: [u8; 32]) -> bool {
 /// the request.
 async fn wait(
     ticket: Ticket,
-    reader: &mut BufReader<tokio::io::Take<OwnedReadHalf>>,
+    reader: &mut OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
 ) -> io::Result<Option<Ended>> {
     let mut status = ticket.status();

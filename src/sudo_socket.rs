@@ -26,7 +26,13 @@ pub enum FromHelper {
     Ask,
     /// The same again, because the core that was asked has ended.
     AskAgain(Token),
+    /// Whether what the user typed is the backup password. That many bytes follow the line, as they
+    /// were typed. They are never part of a line, which would leave copies of them.
+    Password { length: usize },
 }
+
+/// A longer password is wrong.
+pub const MAX_PASSWORD_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,9 +53,12 @@ pub enum End {
     Cancelled,
     /// It was approved, or should have come back, but something about it had changed.
     Changed,
+    /// Requests or passwords.
     TooMany,
     /// After denials.
     Blocked,
+    /// There is none that could approve.
+    NoPhone,
     /// Nobody was asked. The log says why.
     Failed,
 }

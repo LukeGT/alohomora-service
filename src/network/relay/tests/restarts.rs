@@ -32,9 +32,9 @@ use crate::{
             },
             Ended, NotAsked, Question, Settings,
         },
-        tests::support::{Sample, PHONE},
+        tests::support::{Sample, PASSPHRASE, PHONE},
     },
-    sudo_helper::{run, Patience},
+    sudo_helper::{check_password, run, Patience},
 };
 
 with_each_relay!(
@@ -51,6 +51,8 @@ with_each_relay!(
     nobody_can_present_the_id_of_another,
     an_old_answer_counts_for_nothing,
     a_denial_and_the_hour_end_sudo,
+    the_backup_password_approves_one_sudo,
+    without_a_phone_there_is_no_wait,
 );
 
 const SOCKET: &str = "ALOHOMORA_TEST_SOCKET";
@@ -69,6 +71,15 @@ fn act_as_the_helper() {
     std::process::exit(i32::from(!run(socket.into(), terminal, patience)));
 }
 
+#[test]
+#[ignore = "the tests here start it"]
+fn act_as_the_password_check() {
+    let terminal = std::env::var_os("PAM_TTY").map(PathBuf::from);
+    let socket = std::env::var_os(SOCKET).unwrap();
+    let is_approved = check_password(socket.as_ref(), terminal);
+    std::process::exit(i32::from(!is_approved));
+}
+
 /// A stand-in for a sudo that runs a script of its user's.
 struct Sudo {
     child: Child,
@@ -83,12 +94,26 @@ impl Sudo {
     }
 
     fn waiting_for_the_core(world: &World, back: Duration) -> Self {
+        Self::with_helper(world, back, "act_as_the_helper", Stdio::null())
+    }
+
+    /// After the phones: what somebody typed.
+    async fn password(world: &World, typed: &[u8]) -> bool {
+        let back = Duration::ZERO;
+        let test = "act_as_the_password_check";
+        let mut sudo = Self::with_helper(world, back, test, Stdio::piped());
+        // Dropping it ends the input.
+        sudo.child.stdin.take().unwrap().write_all(typed).unwrap();
+        sudo.ends().await
+    }
+
+    fn with_helper(world: &World, back: Duration, test: &str, input: Stdio) -> Self {
         let (controller, path) = terminal();
         let script = world.directory.0.join(uuid::Uuid::new_v4().to_string());
         let helper = std::env::current_exe().unwrap();
         // No `exec`: the shell has to stay the parent.
         let text = format!(
-            "{} --ignored --exact network::relay::tests::restarts::act_as_the_helper >/dev/null 2>&1\nexit $?\n",
+            "{} --ignored --exact network::relay::tests::restarts::{test} >/dev/null 2>&1\nexit $?\n",
             helper.display()
         );
         fs::write(&script, text).unwrap();
@@ -99,7 +124,7 @@ impl Sudo {
             .env(SOCKET, world.directory.0.join("sudo"))
             .env(BACK, back.as_millis().to_string())
             .env("PAM_TTY", path)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // SAFETY: only this one call, which is allowed there. sudo does the same while PAM runs.
@@ -406,7 +431,7 @@ async fn a_core_that_does_not_come_back(kind: Kind) {
     let mut sudo = Sudo::waiting_for_the_core(&world, Duration::from_secs(1));
     first_version(&world, &mut sudo).await;
     world.kill_core().await;
-    sudo.shows("Alohomora: stopped while you waited. Use your password.")
+    sudo.shows("Alohomora: stopped while you waited. Use your Linux password.")
         .await;
     assert!(!sudo.ends().await);
     sudo.leaves_nothing(&world).await;
@@ -473,7 +498,7 @@ async fn a_file_that_changes_ends_it(kind: Kind) {
         let file = fs::OpenOptions::new().append(true).open(&sudo.script);
         file.unwrap().write_all(b"# something else\n").unwrap();
     };
-    let refused = "Alohomora: refused, something changed after you were asked. Use your password.";
+    let refused = "Alohomora: refused, something changed after you were asked. Use your password or backup password.";
     world.kill_core().await;
     change(&sudo);
     world.start_core();
@@ -574,7 +599,8 @@ async fn a_denial_and_the_hour_end_sudo(kind: Kind) {
     world.kill_core().await;
     sleep(Duration::from_secs(1)).await;
     world.start_core();
-    sudo.shows("Alohomora: expired. Use your password.").await;
+    sudo.shows("Alohomora: expired. Use your password or backup password.")
+        .await;
     assert!(start.elapsed() < Duration::from_secs(6));
     assert!(!sudo.ends().await);
 
@@ -583,6 +609,41 @@ async fn a_denial_and_the_hour_end_sudo(kind: Kind) {
     let mut session = connect(&world).await;
     let shows = session.fetch().await;
     assert_eq!(session.answer(shows.deny(false)).await, Outcome::Denied);
-    sudo.shows("Alohomora: denied. Use your password.").await;
+    sudo.shows("Alohomora: denied. Use your password or backup password.")
+        .await;
     assert!(!sudo.ends().await);
+}
+
+/// With the relay gone, too.
+async fn the_backup_password_approves_one_sudo(kind: Kind) {
+    let mut world = world(kind).await;
+    world.relay.stop();
+    let right = PASSPHRASE.as_bytes();
+    assert!(Sudo::password(&world, right).await);
+    let with_zero = [right, b"\0"].concat();
+    assert!(Sudo::password(&world, &with_zero).await);
+    for wrong in [&b"wrong"[..], b"", &[b'x'; 5000], &[right, b"\n"].concat()] {
+        assert!(!Sudo::password(&world, wrong).await);
+    }
+    // The next sudo asks again.
+    let mut sudo = Sudo::start(&world);
+    sudo.shows("asking your phone").await;
+    sudo.terminal.write_all(b"\n").unwrap();
+    assert!(!sudo.ends().await);
+
+    // Without the core, nobody knows it.
+    world.kill_core().await;
+    fs::remove_file(world.directory.0.join("sudo")).unwrap();
+    assert!(!Sudo::password(&world, right).await);
+}
+
+async fn without_a_phone_there_is_no_wait(kind: Kind) {
+    let sample = Sample::new();
+    sample.store.revoke_device(&PHONE.id()).unwrap();
+    let world = World::with(kind, sample.store, slow_to_gather(), None).await;
+    let mut sudo = Sudo::start(&world);
+    sudo.shows("Alohomora: no phone is paired. Use your password or backup password.")
+        .await;
+    assert!(!sudo.ends().await);
+    assert!(Sudo::password(&world, PASSPHRASE.as_bytes()).await);
 }

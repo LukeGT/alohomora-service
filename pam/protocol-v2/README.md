@@ -9,7 +9,8 @@
 
 Each sudo starts `/usr/local/lib/alohomora/alohomora-sudo`, which asks the root core through `/run/alohomora-sudo.sock`.
 
-- **At a terminal**, one line says how it goes. Enter, a denial or any failure leads to the password.
+- **At a terminal**, one line says how it goes. Enter, a denial or any failure leads to a password prompt.
+- **That prompt accepts the Linux password or the backup password** of Alohomora, so it also works for an account without a password, and if every phone is lost. The backup password needs the daemon. **It also opens the secrets, so type the Linux password if you have one.** After 5 wrong passwords in 10 minutes, only the Linux password works for that user.
 - **Without a terminal**, sudo fails if no phone approves, and says why on its standard error.
 - **`sudo -n`** waits like any other, for up to an hour, and never asks for a password.
 - **Ctrl+C**, or the end of sudo for any other reason, cancels the request.

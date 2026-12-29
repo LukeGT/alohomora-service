@@ -56,7 +56,10 @@ use sealing::{HostKeys, ItemRecord};
 use crate::boundary::FirebaseId;
 
 pub use folder::{CheckConflict, CheckCopy, Kind, Problem};
-pub use records::{Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone};
+pub use records::{
+    Attestation, Collection, CollectionInfo, Device, Item, ItemMetadata, Label, Phone,
+    SecurityLevel,
+};
 pub use rotation::RotatedPassphrase;
 
 /// The folder with every record.

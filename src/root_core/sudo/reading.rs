@@ -2,6 +2,7 @@
 //! changes anything. sudo runs as root, so its user cannot rewrite its arguments or environment.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     io,
     os::unix::ffi::OsStrExt,
@@ -14,9 +15,10 @@ use sha2::{Digest, Sha256};
 
 use super::{
     accounts::{group_named, group_with_gid, Account},
-    files::{facts, resolve, Budget, Found, Root},
+    files::{facts, resolve, Budget, Found, Root, Running},
     options::{Options, UnknownOptions},
     processes,
+    runs::Runs,
     sudoers::{SecurePath, Sudoers},
 };
 use crate::{process_tree::ProcTree, root_core::requests::text};
@@ -26,6 +28,10 @@ const NULL: (u32, u32) = (1, 3);
 const FULL: (u32, u32) = (1, 7);
 /// Consoles, `/dev/tty` and its like, and pseudo-terminals.
 const TERMINALS: [std::ops::RangeInclusive<u32>; 2] = [4..=5, 136..=143];
+/// How many changeable files a request lists, by the schema.
+const MOST_FILES: usize = 32;
+/// As much room as they get, so that they never keep a request from being sent.
+const MOST_PATH_BYTES: usize = 16 * 1024;
 const PSEUDO_TERMINALS: std::ops::RangeInclusive<u32> = 136..=143;
 
 pub struct Reading {
@@ -33,29 +39,27 @@ pub struct Reading {
     arguments: Vec<Vec<u8>>,
     environment: Vec<Vec<u8>>,
     options: Result<Options, UnknownOptions>,
-    working: Place,
+    working: PathBuf,
     input: InputReading,
-    /// How the command is called, and the file that this is now.
+    /// How the command is called, and the file behind that.
     command: Option<(PathBuf, Option<Found>)>,
     shell: Option<Vec<u8>>,
-    /// Files among the arguments of the command that the requester can change.
-    changeable: Vec<Found>,
+    /// What decides what the command does. If any of it changes, an approval does not count.
+    running: Vec<Running>,
+    runs_input: bool,
+    /// The directory of `--chdir`, which is looked up only once PAM is done.
+    chosen_directory: Option<[i128; 2]>,
+    /// Every file that the command names and the requester can change. Those that run come first.
+    changeable: Vec<PathBuf>,
     terminal: Option<String>,
     grace_seconds: u32,
-}
-
-struct Place {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
 }
 
 struct InputReading {
     kind: Input,
     path: PathBuf,
-    /// Which one it is. For a file also its version, and how much of it was read. What waits in a
-    /// pipe may grow at any time, so that is no change.
-    identity: Vec<i128>,
+    /// For a file: its version, and how much of it was read.
+    version: Option<([i128; 7], i128)>,
 }
 
 impl Reading {
@@ -64,7 +68,7 @@ impl Reading {
         let arguments = list(&std::fs::read(directory.join("cmdline"))?);
         let environment = list(&std::fs::read(directory.join("environ"))?);
         let uid = processes::real_uid(pid)?;
-        let working = Place::of(&directory.join("cwd"))?;
+        let working = std::fs::read_link(directory.join("cwd"))?;
         let options = Options::read(&arguments);
         let sudoers = Sudoers::read();
         let mut reading = Self {
@@ -72,6 +76,9 @@ impl Reading {
             input: InputReading::of(&directory)?,
             command: None,
             shell: None,
+            running: Vec::new(),
+            runs_input: false,
+            chosen_directory: None,
             changeable: Vec::new(),
             terminal: terminal(pid),
             grace_seconds: sudoers.grace_seconds,
@@ -107,31 +114,78 @@ impl Reading {
             SecurePath::Unset => own_path.as_deref(),
             SecurePath::Unknown => None,
         };
-        let mut budget = Budget::new();
-        let command = command.and_then(|command| resolve(root, command, &self.working.path, path));
+        let command = command.and_then(|command| resolve(root, command, &self.working, path));
         // sudo changes the directory only after it has found the command.
-        let working = options.directory.as_ref().map_or_else(
-            || self.working.path.clone(),
-            |directory| self.working.path.join(directory),
-        );
+        let working = match (&options.directory, options.operation()) {
+            (Some(directory), _) => self.working.join(directory),
+            (None, Operation::Login) => target(options, self.uid).map_or_else(
+                || self.working.clone(),
+                |target| PathBuf::from(OsStr::from_bytes(&target.home)),
+            ),
+            (None, _) => self.working.clone(),
+        };
+        self.chosen_directory = options
+            .directory
+            .as_ref()
+            .and_then(|_| root.identity(&working).ok());
         let arguments = match options.operation() {
             Operation::Run => options.command.get(1..).unwrap_or_default(),
             // The files that it edits, or what the shell is to run.
             _ => &options.command[..],
         };
-        let files = arguments.iter().filter_map(|argument| {
-            let path = working.join(OsStr::from_bytes(argument));
-            root.find(&path, self.uid, &mut budget)
-        });
-        self.changeable = files.filter(|file| file.is_changeable).collect();
+        let mut runs = Runs {
+            root,
+            uid: self.uid,
+            working: working.clone(),
+            path,
+            budget: Budget::new(),
+            files: Vec::new(),
+            reads_input: false,
+        };
+        let program = command.as_deref();
+        match (options.operation(), &shell) {
+            (Operation::Run, _) => {
+                if let Some(name) = options.command.first() {
+                    runs.program(name, program, arguments, 0);
+                }
+            }
+            (_, Some(shell)) if arguments.is_empty() => runs.program(shell, program, &[], 0),
+            // The shell gets the command as text.
+            (_, Some(shell)) => {
+                runs.program(shell, program, &[b"-c".to_vec()], 0);
+                runs.command(arguments, 0);
+            }
+            (_, None) => {}
+        }
+        for (name, value) in &options.assignments {
+            runs.variable(name, value);
+        }
+        for name in &options.preserved {
+            if let Some(value) = variable(&self.environment, name) {
+                runs.variable(name, value);
+            }
+        }
+        let named = arguments
+            .iter()
+            .filter_map(|argument| root.find(&working.join(OsStr::from_bytes(argument)), self.uid));
+        let running = runs.files.iter().map(|running| running.file.clone());
+        let mut listed = BTreeSet::new();
+        self.changeable = running
+            .chain(named)
+            .filter(|file| file.is_changeable && listed.insert(file.path.clone()))
+            .map(|file| file.path)
+            .collect();
         self.command = command.map(|command| {
-            let file = root.find(&command, self.uid, &mut budget);
+            let file = root.find(&command, self.uid);
             (command, file)
         });
+        self.runs_input = runs.reads_input;
+        self.running = runs.files;
         self.shell = shell;
     }
 
-    /// What must still be so when an approval counts (6.6).
+    /// What must still be so when an approval counts (6.6): everything that decides what will run, as
+    /// far as [`super::runs`] finds it. Files that are only data may change.
     ///
     /// A request that waits while Alohomora is upgraded ends as changed if this is worked out in
     /// another way by the new version.
@@ -145,24 +199,38 @@ impl Reading {
         for argument in &self.arguments {
             add(argument);
         }
-        add(self.working.path.as_os_str().as_bytes());
-        add(&self.working.device.to_be_bytes());
-        add(&self.working.inode.to_be_bytes());
-        for number in &self.input.identity {
-            add(&number.to_be_bytes());
-        }
-        if let Some((path, _)) = &self.command {
-            add(path.as_os_str().as_bytes());
-        }
-        let command = self.command.iter().filter_map(|(_, file)| file.as_ref());
-        for file in command.chain(&self.changeable) {
-            add(file.path.as_os_str().as_bytes());
-            for fact in file.version.facts {
+        // sudo has worked this out already, and runs whatever is there.
+        let command = self.command.as_ref().map(|(path, _)| bytes(path));
+        add(&command.unwrap_or_default());
+        add(&(self.running.len() as u64).to_be_bytes());
+        for Running { version, .. } in &self.running {
+            for fact in version.facts {
                 add(&fact.to_be_bytes());
             }
-            add(file.version.hash.as_ref().map_or(&[], |hash| &hash[..]));
+            add(version.hash.as_ref().map_or(&[], |hash| &hash[..]));
+        }
+        let input = self.input.version.filter(|_| self.runs_input);
+        let input = input
+            .into_iter()
+            .flat_map(|(facts, position)| facts.into_iter().chain([position]));
+        for number in self.chosen_directory.into_iter().flatten().chain(input) {
+            add(&number.to_be_bytes());
         }
         hasher.finalize().into()
+    }
+
+    /// The first files, and how many more there are. The list has to leave room for the arguments.
+    fn listed_files(&self) -> (Vec<Vec<u8>>, u32) {
+        let mut room = MOST_PATH_BYTES;
+        let fits = |path: &&PathBuf| {
+            let left = usize::checked_sub(room, path.as_os_str().len());
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let files = self.changeable.iter().take(MOST_FILES).take_while(fits);
+        let files: Vec<_> = files.map(|path| bytes(path)).collect();
+        let more = self.changeable.len() - files.len();
+        (files, u32::try_from(more).unwrap_or(u32::MAX))
     }
 
     /// For the phone (6.1). `writers` is not read here, because it takes longest and cannot change
@@ -174,7 +242,7 @@ impl Reading {
                 .iter()
                 .map(|argument| text(argument))
                 .collect(),
-            working_directory: bytes(&self.working.path),
+            working_directory: bytes(&self.working),
             standard_input: self.input.kind.into(),
             input_path: (self.input.kind == Input::File).then(|| bytes(&self.input.path)),
             terminal: self.terminal.clone(),
@@ -211,12 +279,7 @@ impl Reading {
                 .filter(|target| *target != path)
                 .map(|path| bytes(path));
         }
-        let command = self.command.iter().filter_map(|(_, file)| file.as_ref());
-        let command = command.filter(|file| file.is_changeable);
-        let mut changeable: Vec<_> = command.chain(&self.changeable).collect();
-        let mut listed = std::collections::BTreeSet::new();
-        changeable.retain(|file| listed.insert(&file.path));
-        sudo.changeable_files = changeable.iter().map(|file| bytes(&file.path)).collect();
+        (sudo.changeable_files, sudo.omitted_changeable_files) = self.listed_files();
         sudo
     }
 
@@ -255,18 +318,6 @@ fn variable<'a>(environment: &'a [Vec<u8>], name: &str) -> Option<&'a [u8]> {
     values.next()
 }
 
-impl Place {
-    fn of(link: &Path) -> io::Result<Self> {
-        let stat = rustix::fs::stat(link)?;
-        #[allow(clippy::unnecessary_cast)]
-        Ok(Self {
-            path: std::fs::read_link(link)?,
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-        })
-    }
-}
-
 impl InputReading {
     fn of(process: &Path) -> io::Result<Self> {
         let link = process.join("fd/0");
@@ -275,18 +326,14 @@ impl InputReading {
             let mode = rustix::fs::lstat(&link).map(|link| link.st_mode);
             mode.is_ok_and(|mode| mode & 0o400 != 0)
         });
-        let facts = facts(&stat);
-        let identity = match kind {
-            Input::File => {
-                let position = position(&process.join("fdinfo/0"))?;
-                facts.into_iter().chain([position]).collect()
-            }
-            _ => facts[..2].to_vec(),
+        let version = match kind {
+            Input::File => Some((facts(&stat), position(&process.join("fdinfo/0"))?)),
+            _ => None,
         };
         Ok(Self {
             kind,
             path: std::fs::read_link(&link)?,
-            identity,
+            version,
         })
     }
 }

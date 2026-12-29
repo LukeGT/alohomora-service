@@ -17,9 +17,11 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 
-/// How much of changeable files is read for one request, all of them together. Beyond that only
+/// How much is read of changeable files that will run for one request, all of them together. Beyond that only
 /// what the file system says about a file tells that it changed.
 const MOST_READ: u64 = 16 * 1024 * 1024;
+/// As much of the first line of a script as Linux reads.
+const FIRST_LINE: u64 = 256;
 const WRITABLE_BY_OTHERS: u32 = 0o022;
 const STICKY: u32 = 0o1000;
 
@@ -47,7 +49,14 @@ pub struct Found {
     pub path: PathBuf,
     /// The requester could change it, or put another one in its place.
     pub is_changeable: bool,
+}
+
+/// One that will run, and what it is now.
+pub struct Running {
+    pub file: Found,
     pub version: Version,
+    /// Its first bytes. They say what runs a script.
+    pub start: Vec<u8>,
 }
 
 /// How much may still be read.
@@ -105,7 +114,34 @@ impl Root {
     }
 
     /// `None` if there is no such regular file. `path` is absolute.
-    pub fn find(&self, path: &Path, uid: u32, budget: &mut Budget) -> Option<Found> {
+    pub fn find(&self, path: &Path, uid: u32) -> Option<Found> {
+        self.look(path, uid).map(|(found, _, _)| found)
+    }
+
+    /// The same, for one that will run.
+    pub fn find_running(&self, path: &Path, uid: u32, budget: &mut Budget) -> Option<Running> {
+        let (found, file, stat) = self.look(path, uid)?;
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        let hash = if found.is_changeable && size <= budget.0 {
+            budget.0 -= size;
+            hash_of(&file, size).ok()
+        } else {
+            None
+        };
+        let mut start = Vec::new();
+        // One that cannot be read says nothing about what runs it.
+        let _ = reopen(&file).and_then(|file| file.take(FIRST_LINE).read_to_end(&mut start));
+        Some(Running {
+            file: found,
+            version: Version {
+                facts: facts(&stat),
+                hash,
+            },
+            start,
+        })
+    }
+
+    fn look(&self, path: &Path, uid: u32) -> Option<(Found, OwnedFd, Stat)> {
         let file = self.open(path).ok()?;
         let stat = fs::fstat(&file).ok()?;
         if !is_file(&stat) {
@@ -114,21 +150,17 @@ impl Root {
         let real = self.path_in(&file).ok()?;
         // Also the way to it: a link on it could be made to lead elsewhere.
         let is_changeable = self.can_change(&real, uid) || self.can_change(path, uid);
-        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-        let hash = if is_changeable && size <= budget.0 {
-            budget.0 -= size;
-            hash_of(&file, size).ok()
-        } else {
-            None
-        };
-        Some(Found {
+        let found = Found {
             path: real,
             is_changeable,
-            version: Version {
-                facts: facts(&stat),
-                hash,
-            },
-        })
+        };
+        Some((found, file, stat))
+    }
+
+    /// Which directory this is, whatever its name.
+    pub fn identity(&self, path: &Path) -> io::Result<[i128; 2]> {
+        let [device, inode, ..] = facts(&self.stat(path)?);
+        Ok([device, inode])
     }
 
     /// Whether this user can change the file, or any directory on the way to it. In a sticky
@@ -169,11 +201,15 @@ pub fn facts(stat: &Stat) -> [i128; 7] {
     ]
 }
 
+/// For reading what was opened only to look at it.
+fn reopen(file: &OwnedFd) -> io::Result<File> {
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Of the first `size` bytes. One that has grown since has another size next time.
 fn hash_of(file: &OwnedFd, size: u64) -> io::Result<[u8; 32]> {
-    let file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file.take(size), &mut hasher)?;
+    io::copy(&mut reopen(file)?.take(size), &mut hasher)?;
     Ok(hasher.finalize().into())
 }
 
@@ -214,7 +250,12 @@ mod tests {
     }
 
     fn find(path: &Path) -> Option<Found> {
-        own().find(path, uid(), &mut Budget::new())
+        own().find(path, uid())
+    }
+
+    fn version(path: &Path) -> Version {
+        let found = own().find_running(path, uid(), &mut Budget::new());
+        found.unwrap().version
     }
 
     #[test]
@@ -222,17 +263,17 @@ mod tests {
         let directory = TempDir::new();
         let file = directory.path().join("script");
         std::fs::write(&file, "one").unwrap();
-        let first = find(&file).unwrap();
-        assert!(first.is_changeable);
-        assert_eq!(find(&file).unwrap(), first);
+        assert!(find(&file).unwrap().is_changeable);
+        let first = version(&file);
+        assert_eq!(version(&file), first);
 
         std::fs::write(&file, "two").unwrap();
-        let second = find(&file).unwrap();
-        assert_ne!(second.version.hash, first.version.hash);
+        let second = version(&file);
+        assert_ne!(second.hash, first.hash);
         // The same contents in another file.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "two").unwrap();
-        assert_ne!(find(&file).unwrap(), second);
+        assert_ne!(version(&file), second);
     }
 
     #[test]
@@ -266,7 +307,7 @@ mod tests {
         let directory = TempDir::new();
         let file = directory.path().join("large");
         File::create(&file).unwrap().set_len(MOST_READ + 1).unwrap();
-        assert_eq!(find(&file).unwrap().version.hash, None);
+        assert_eq!(version(&file).hash, None);
     }
 
     #[test]
