@@ -53,6 +53,8 @@ def install_package(package=PACKAGE):
     # `run.py` can be given that.
     if recommended := [file for file in FILES.glob("*.deb") if "alohomora" not in file.name]:
         run("dpkg", "--install", *recommended)
+        for file in recommended:
+            file.unlink()
     options = ["-y", "--reinstall", "--allow-downgrades", "--no-install-recommends"]
     return run("apt-get", "install", *options, package, env=environment)
 
