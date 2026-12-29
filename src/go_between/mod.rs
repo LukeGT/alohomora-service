@@ -29,14 +29,12 @@ use std::{
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 use futures_util::StreamExt;
 use log::{info, warn};
 use serde::Serialize;
 use tokio::time::sleep;
-use tokio::time::sleep_until;
 use zbus::{
     fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
     message::{Flags, Type as MessageType},
@@ -58,7 +56,10 @@ use crate::{
     dbus_server::secret_transfer::{
         DhIetf1024Sha256Aes128CbcPkcs7Transfer, PlainTextTransfer, Secret, SessionTransfer,
     },
-    program_socket::{Answer, Collection, Item, Question, Refusal, Target, Use, Wanted, Write},
+    program_socket::{
+        unreadable_label, Answer, Collection, Item, Question, Refusal, Target, Use, Wanted, Write,
+        DEFAULT_ALIAS,
+    },
     root_core::ids::{CollectionId, ItemId},
     secret_store::slugify,
 };
@@ -66,9 +67,6 @@ use crate::{
 pub use self::core::Patience;
 
 pub(crate) const NAME: &str = "org.freedesktop.secrets";
-/// A prompt that its program never starts is taken away after this.
-const PROMPT_IDLE: Duration = Duration::from_secs(60);
-
 /// What a program is told when something fails.
 #[derive(Debug)]
 struct Fault {
@@ -249,7 +247,13 @@ impl GoBetween {
         }
         let header = call.header();
         let sender = header.sender().ok_or_else(Fault::unknown_object)?;
-        let found = Caller::find(&self.proxy, sender.as_str()).await?;
+        self.keep(Caller::find(&self.proxy, sender.as_str()).await?)
+            .await
+    }
+
+    /// For as long as the program is on the bus.
+    async fn keep(&self, found: Caller) -> Result<Arc<Caller>, Fault> {
+        let name = BusName::try_from(found.name.clone()).map_err(zbus::Error::from)?;
         let caller = {
             let mut callers = self.callers();
             let caller = callers.entry(found.name.clone());
@@ -258,7 +262,7 @@ impl GoBetween {
         // It may have left before it was in the list, and then nobody would take it out.
         if !self
             .proxy
-            .name_has_owner(sender.to_owned().into())
+            .name_has_owner(name)
             .await
             .is_ok_and(|is_there| is_there)
         {
@@ -394,6 +398,12 @@ impl GoBetween {
         let (readable, unreadable) = self.collections().await?;
         let mut readable = readable.into_iter();
         let found = readable.find(|one| one.aliases.iter().any(|own| own == alias));
+        // The core makes a default collection as long as nothing is stored. If there is none, it is lost.
+        if found.is_none() && unreadable.is_empty() && alias == DEFAULT_ALIAS {
+            return Err(Fault::failed(
+                "Alohomora: there is no default collection any more, only others",
+            ));
+        }
         if found.is_none() && !unreadable.is_empty() {
             return Err(Fault::failed(format!(
                 "Alohomora: a collection cannot be read, and it may be the one called {alias:?}. `sudo alohomora devices` says what is wrong"
@@ -516,18 +526,18 @@ impl GoBetween {
             }
             "CreateCollection" => {
                 let (properties, alias): (HashMap<String, Value>, String) = parse(&body)?;
-                let alias = Some(slugify(&alias)).filter(|alias| !alias.is_empty());
-                // The one that has the alias already is as good.
-                if let Some(alias) = &alias {
-                    if let Some(there) = self.aliased(alias).await? {
-                        return reply(call, &(collection_path(&there.id), no_path()));
-                    }
+                let alias = slugify(&alias);
+                if !alias.is_empty() {
+                    // The one that has the alias already is as good.
+                    return match self.aliased(&alias).await? {
+                        Some(there) => reply(call, &(collection_path(&there.id), no_path())),
+                        None => Err(alias_cannot_change()),
+                    };
                 }
                 let label = text(&properties, COLLECTION, "Label")?;
                 let label = label.filter(|label| !label.is_empty());
                 let work = Work::CreateCollection {
                     label: label.unwrap_or_else(|| "Untitled Collection".into()),
-                    alias,
                 };
                 reply(call, &(no_path(), self.new_prompt(caller, work)?))
             }
@@ -544,12 +554,9 @@ impl GoBetween {
                     true => None,
                     false => Some(self.find_target(&path).await?.collection),
                 };
-                // The phone cannot show it (AGT-347).
                 match now == wanted {
                     true => reply(call, &()),
-                    false => Err(Fault::not_supported(
-                        "Alohomora: which collection an alias means cannot be changed",
-                    )),
+                    false => Err(alias_cannot_change()),
                 }
             }
             _ => Err(unknown_method()),
@@ -801,9 +808,10 @@ impl GoBetween {
             return Err(Fault::failed("The program has too many prompts already"));
         }
         let (own, caller, idle) = (self.clone(), caller.clone(), path.clone());
+        let patience = self.core.patience.prompt;
         tokio::spawn(async move {
             tokio::select! {
-                () = sleep(PROMPT_IDLE) => {}
+                () = sleep(patience) => {}
                 () = caller.gone.cancelled() => return,
             }
             if caller.is_idle(&idle) {
@@ -858,18 +866,11 @@ impl GoBetween {
                 let Outcome::Granted(connection) = outcome else {
                     return Err(NoAnswer::NotAnswering.into());
                 };
-                let grant = Grant::new(targets, connection);
-                let until = grant.until;
-                caller.add_grant(grant);
-                let caller = caller.clone();
-                tokio::spawn(async move {
-                    sleep_until(until).await;
-                    caller.end_grants(&[]);
-                });
+                caller.add_grant(Grant::new(targets, connection));
                 Ok(Value::from(paths))
             }
-            Work::CreateCollection { label, alias } => {
-                let wanted = Wanted::CreateCollection { label, alias };
+            Work::CreateCollection { label } => {
+                let wanted = Wanted::CreateCollection { label };
                 let created = self.other(caller, &wanted).await?;
                 let created = created.ok_or(NoAnswer::NotAnswering)?;
                 Ok(Value::from(collection_path(&created)))
@@ -1046,8 +1047,7 @@ impl GoBetween {
                 let times = info
                     .as_ref()
                     .map_or((0, 0), |info| (info.created, info.modified));
-                let label =
-                    info.map_or_else(|| format!("Unreadable collection {id}"), |info| info.label);
+                let label = info.map_or_else(|| unreadable_label(&id), |info| info.label);
                 HashMap::from([
                     ("Items", Value::from(paths(&items))),
                     ("Label", Value::from(label)),
@@ -1109,6 +1109,11 @@ impl GoBetween {
         };
         reply(call, &(object.introspect(&children),))
     }
+}
+
+/// The phone cannot show it (AGT-347).
+fn alias_cannot_change() -> Fault {
+    Fault::not_supported("Alohomora: which collection an alias means cannot be changed")
 }
 
 fn unknown_method() -> Fault {
@@ -1182,6 +1187,9 @@ fn open(caller: &Caller, secret: Secret) -> Result<Zeroizing<Vec<u8>>, Fault> {
     let value = caller.with_session(&session, |transfer| transfer.decrypt(secret));
     Ok(Zeroizing::new(value.ok_or_else(Fault::no_session)??))
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 pub(crate) use self::objects::collection_path as path_of;

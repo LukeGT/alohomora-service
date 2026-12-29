@@ -27,13 +27,15 @@ use crate::{
 
 const PAUSE: Duration = Duration::from_millis(200);
 
-/// How long it waits for the core, not for the phone.
+/// How long it waits for the core and for programs, not for the phone.
 #[derive(Clone, Copy, Debug)]
 pub struct Patience {
     /// For what needs no approval. Programs wait 25 s for an answer.
     pub look: Duration,
     /// For its first word on a request, and for it to be back once it has ended.
     pub back: Duration,
+    /// For a program to start a prompt. Then the prompt is taken away.
+    pub prompt: Duration,
 }
 
 impl Default for Patience {
@@ -41,6 +43,7 @@ impl Default for Patience {
         Self {
             look: Duration::from_secs(20),
             back: Duration::from_secs(60),
+            prompt: Duration::from_secs(60),
         }
     }
 }

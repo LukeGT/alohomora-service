@@ -16,14 +16,14 @@ use tokio::{io::AsyncBufReadExt, io::BufReader, time::Instant};
 use super::*;
 use crate::{
     local_socket::{line, send},
-    program_socket::Write,
+    program_socket::{Write, DEFAULT_ALIAS},
     root_core::{
-        ids::ItemId,
+        ids::{CollectionId, ItemId},
         requests::Settings,
         store::{CollectionInfo, ItemMetadata, Label},
         tests::{
             sim_disk::SimDisk,
-            support::{metadata, passphrase, Sample, PASSPHRASE},
+            support::{collection_path, item_path, metadata, passphrase, Sample, PASSPHRASE},
         },
     },
     test_support::TempDir,
@@ -321,18 +321,19 @@ async fn an_approval_that_nobody_uses_ends() {
     let one = core.item(0);
     let start = Instant::now();
     let mut unused = core.granted(vec![one]).await;
+    assert!(unused.answer().await.is_none());
+    assert!(start.elapsed() >= GRANT);
 
-    // With the program too.
+    // With the program too, and at once.
     let program = Program::start();
     let question = ask(Wanted::Unlock(vec![one]), None);
     let mut peer = core.say(&question, &[&program.pidfd()]).await;
     core.approve().await;
     assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+    let start = Instant::now();
     drop(program);
     assert!(peer.answer().await.is_none());
-
-    assert!(unused.answer().await.is_none());
-    assert!(start.elapsed() >= GRANT);
+    assert!(start.elapsed() < GRANT / 2);
 }
 
 #[tokio::test]
@@ -463,7 +464,6 @@ async fn a_label_is_never_part_of_a_path() {
         }
         let wanted = Wanted::CreateCollection {
             label: label.clone(),
-            alias: None,
         };
         let mut peer = core.ask(wanted).await;
         core.approve().await;
@@ -483,27 +483,112 @@ async fn a_label_is_never_part_of_a_path() {
     }
 }
 
+impl Core {
+    /// The ids of the collections that can be read, and which of them is the default one.
+    async fn seen(&self) -> (Vec<CollectionId>, Option<CollectionId>) {
+        let mut peer = self.say(&Question::Collections, &[]).await;
+        let Some(Answer::Collections { readable, .. }) = peer.answer().await else {
+            panic!("no collections");
+        };
+        let mut all = readable.iter();
+        let default = all.find(|one| one.aliases == [DEFAULT_ALIAS]);
+        let default = default.map(|one| one.id);
+        (readable.into_iter().map(|one| one.id).collect(), default)
+    }
+
+    fn path(&self, at: usize) -> String {
+        collection_path(&self.sample.collections[at])
+    }
+
+    fn repair(&self, at: usize) -> Wanted {
+        Wanted::RenameCollection {
+            collection: self.sample.collections[at],
+            label: "Repaired".to_owned(),
+        }
+    }
+}
+
+/// A browser looks for its key only in the default collection. If that was another one from now on, it
+/// would find none, and make a new key.
 #[tokio::test]
-async fn a_missing_default_collection_comes_back_only_if_that_is_certain() {
+async fn a_repaired_default_collection_is_still_the_default() {
+    for is_missing in [false, true] {
+        let core = Core::new();
+        let [default, other] = core.sample.collections;
+        match is_missing {
+            true => core.sample.disk.take(&core.path(0)),
+            false => core.sample.disk.put(&core.path(0), "damaged"),
+        }
+        assert_eq!(core.seen().await, (vec![other], None));
+        let mut peer = core.ask(core.repair(0)).await;
+        core.approve().await;
+        assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+        let (mut readable, now) = core.seen().await;
+        assert_eq!(now, Some(default));
+        readable.sort_unstable();
+        let mut expected = [default, other];
+        expected.sort_unstable();
+        assert_eq!(readable, expected);
+    }
+
+    // Another one does not become it.
     let core = Core::new();
-    let has_default = || {
-        let collections = core.store.collections().unwrap();
-        let mut collections = collections.iter();
-        collections.any(|one| one.info.aliases.contains(wanted::DEFAULT_ALIAS))
+    core.sample.disk.put(&core.path(1), "damaged");
+    let mut peer = core.ask(core.repair(1)).await;
+    core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    assert_eq!(core.seen().await.1, Some(core.sample.collections[0]));
+
+    // If it could be either, nobody is asked. Once one is deleted, it is the other.
+    let core = Core::new();
+    for at in [0, 1] {
+        core.sample.disk.put(&core.path(at), "damaged");
+    }
+    for at in [0, 1] {
+        core.ask(core.repair(at)).await.fails().await;
+    }
+    let mut peer = core.ask(Wanted::Delete(core.collection(1))).await;
+    core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let mut peer = core.ask(core.repair(0)).await;
+    core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let default = core.sample.collections[0];
+    assert_eq!(core.seen().await, (vec![default], Some(default)));
+}
+
+#[tokio::test]
+async fn a_default_collection_is_made_only_in_an_empty_store() {
+    // The file of every collection is missing, and items are left.
+    let core = Core::new();
+    for at in [0, 1] {
+        core.sample.disk.take(&core.path(at));
+    }
+    assert_eq!(core.seen().await, (vec![], None));
+    let mut peer = core.say(&Question::Collections, &[]).await;
+    let Some(Answer::Collections { unreadable, .. }) = peer.answer().await else {
+        panic!("no collections");
     };
-    core.store
-        .delete_collection(&core.sample.collections[0])
-        .unwrap();
-    assert!(!has_default());
-    let path = |id: &crate::root_core::ids::CollectionId| format!("store/collections/{id}");
-    let other = path(&core.sample.collections[1]);
-    let intact = core.sample.disk.contents(&other);
-    core.sample.disk.put(&other, "damaged");
-    core.say(&Question::Collections, &[]).await.answer().await;
-    assert!(!has_default());
-    core.sample.disk.put(&other, intact);
-    core.say(&Question::Collections, &[]).await.answer().await;
-    assert!(has_default());
+    assert_eq!(unreadable.len(), 2);
+    // Nor if nobody can tell where they belong.
+    for item in &core.sample.items {
+        core.sample.disk.put(&item_path(item), "damaged");
+    }
+    let core = core.restarted();
+    assert_eq!(core.seen().await, (vec![], None));
+
+    // Another collection is there, with items or without.
+    let core = Core::new();
+    let [default, other] = core.sample.collections;
+    core.store.delete_collection(&default).unwrap();
+    assert_eq!(core.seen().await, (vec![other], None));
+    core.store.delete_item(&core.sample.items[2]).unwrap();
+    assert_eq!(core.seen().await, (vec![other], None));
+
+    core.store.delete_collection(&other).unwrap();
+    let (readable, default) = core.seen().await;
+    assert_eq!(readable.len(), 1);
+    assert_eq!(default, Some(readable[0]));
 }
 
 #[tokio::test]
@@ -543,4 +628,33 @@ async fn an_item_without_a_label_or_attributes() {
     let repaired = collections.iter().find(|one| one.id == id).unwrap();
     let CollectionInfo { label, .. } = &repaired.info;
     assert_eq!(*label, Label::try_from("Repaired".to_owned()).unwrap());
+}
+
+/// A program can cancel what it asked, and keep every id for the next core.
+#[tokio::test]
+async fn hoarded_ids_do_not_flood_the_phone_after_a_restart() {
+    let core = Core::new();
+    let question = |token| ask(Wanted::Unlock(vec![core.item(0)]), token);
+    let (new, mut tokens) = (question(None), Vec::new());
+    for _ in 0..12 {
+        let mut peer = core.say(&new, &[&own_pidfd()]).await;
+        tokens.push(peer.token().await);
+        drop(peer);
+        while !core.requests.list().await.unwrap().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let questions: Vec<_> = tokens
+        .into_iter()
+        .map(|token| question(Some(token)))
+        .collect();
+    let core = core.restarted();
+    // One after the other is no way around it either.
+    for (at, question) in questions.iter().enumerate() {
+        let mut peer = core.say(question, &[&own_pidfd()]).await;
+        match at {
+            0..10 => drop(peer.token().await),
+            _ => peer.is_refused().await,
+        }
+    }
 }

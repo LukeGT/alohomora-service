@@ -447,8 +447,8 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
             ) => wanted::change(&store, &master, item, label.as_deref(), attributes.as_ref())
                 .map(|()| None),
             (Wanted::Delete(target), None) => wanted::delete(&store, target).map(|()| None),
-            (Wanted::CreateCollection { label, alias }, None) => {
-                let created = wanted::create_collection(&store, label, alias.as_deref());
+            (Wanted::CreateCollection { label }, None) => {
+                let created = wanted::create_collection(&store, label, &[]);
                 created.map(Some)
             }
             (Wanted::RenameCollection { collection, label }, None) => {

@@ -891,15 +891,40 @@ fn what_a_phone_knows_is_kept_as_it_happens() {
 }
 
 #[test]
-fn coming_back_counts_for_no_limit() {
+fn as_many_come_back_as_can_wait() {
     let mut run = Run::restarted(100, 0);
+    // One that is asked first takes no place away from those that waited already.
+    let new = run.ask();
     for _ in 0..10 {
+        assert_eq!(run.state.may_return(ALICE), Ok(()));
         run.take_back(50, &[(PHONE, Known::Notified), (TABLET, Known::Notified)]);
     }
-    // They still fill the user's places.
+    // They fill the user's places for new ones.
+    run.end(new, Outcome::Cancelled);
     assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
     run.end(run.state.newest(), Outcome::Cancelled);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
+
+    // Whatever became of them, no more come back, however long this takes.
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    run.until(50 + HOUR);
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    for uid in [BOB, BOB + 1] {
+        for _ in 0..10 {
+            assert_eq!(run.state.may_return(uid), Ok(()));
+            run.step(Event::Asked {
+                uid,
+                origin: Origin::Returned {
+                    asked_at: at(run.now),
+                    phones: Phones::new(),
+                },
+                can_return: true,
+                devices: [PHONE].into(),
+                prepared: (),
+            });
+        }
+    }
+    assert_eq!(run.state.may_return(BOB + 2), Err(TooMany::Requests));
 }
 
 #[test]

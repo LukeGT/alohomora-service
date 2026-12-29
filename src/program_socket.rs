@@ -26,6 +26,9 @@ use crate::root_core::{
 
 pub const PATH: &str = "/run/alohomora-programs.sock";
 
+/// What programs store in if they name no collection.
+pub const DEFAULT_ALIAS: &str = "default";
+
 /// How long an approval that nobody uses is kept. It only has to cover the call that a program makes
 /// right after it was told.
 pub const GRANT: Duration = Duration::from_secs(10);
@@ -69,6 +72,11 @@ pub struct Target {
     pub item: Option<ItemId>,
 }
 
+/// What a collection is called on the phone and to programs if its own label cannot be read.
+pub fn unreadable_label(id: &CollectionId) -> String {
+    format!("Unreadable collection {id}")
+}
+
 impl Target {
     /// Whether an approval for this is also one for the other.
     pub fn covers(&self, other: &Self) -> bool {
@@ -92,7 +100,6 @@ pub enum Wanted {
     Delete(Target),
     CreateCollection {
         label: String,
-        alias: Option<String>,
     },
     RenameCollection {
         collection: CollectionId,

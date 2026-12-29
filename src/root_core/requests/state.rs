@@ -132,8 +132,7 @@ pub enum TooMany {
 pub enum Origin {
     /// Only after [`RequestsState::may_ask`].
     New,
-    /// It was asked at that time, of a core that has ended. No limit holds it up, because it passed
-    /// them then.
+    /// Only after [`RequestsState::may_return`]. It was asked at that time, of a core that has ended.
     Returned { asked_at: BootTime, phones: Phones },
 }
 
@@ -251,6 +250,8 @@ struct UserState {
     /// The push messages of the last minute, to all phones. Not those that were never sent.
     pushed: VecDeque<(BootTime, DeviceId, WakeId)>,
     blocked_until: Option<BootTime>,
+    /// How many requests this core has taken back, whatever became of them.
+    returned: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,6 +325,17 @@ impl<P> RequestsState<P> {
         (!too_many).then_some(()).ok_or(TooMany::Requests)
     }
 
+    /// Whether a request of this user can still come back (6.7). It passed the limits on new requests
+    /// when it was asked. **No more can come back than could wait**: a program can keep the ids of
+    /// requests that it has cancelled, and would present them all to the next core. They are counted apart
+    /// from new requests, which may be here first and must not take their places.
+    pub fn may_return(&self, uid: u32) -> Result<(), TooMany> {
+        let own = self.users.get(&uid).map_or(0, |user| user.returned);
+        let all: usize = self.users.values().map(|user| user.returned).sum();
+        let has_room = own < MAX_PENDING_PER_USER && all < MAX_PENDING;
+        has_room.then_some(()).ok_or(TooMany::Requests)
+    }
+
     /// The number of the last request that was asked.
     pub fn newest(&self) -> RequestNumber {
         RequestNumber(self.last_request)
@@ -376,6 +388,7 @@ impl<P> RequestsState<P> {
                 || !user.denied.is_empty()
                 || !user.pushed.is_empty()
                 || user.blocked_until.is_some()
+                || user.returned > 0
         });
         self.no_wakes_until = self.no_wakes_until.filter(|until| *until > now);
     }
@@ -520,7 +533,10 @@ impl<P> RequestsState<P> {
                 self.users.entry(uid).or_default().asked.push_back(now);
                 (now, Phones::new())
             }
-            Origin::Returned { asked_at, phones } => (asked_at, phones),
+            Origin::Returned { asked_at, phones } => {
+                self.users.entry(uid).or_default().returned += 1;
+                (asked_at, phones)
+            }
         };
         let copy = |known: Option<&Known>| {
             let known = known.copied();

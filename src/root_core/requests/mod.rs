@@ -275,7 +275,7 @@ impl Requests {
     }
 
     /// For a request that an earlier core made, which has ended since. The request keeps its id, its
-    /// place and its hour, and counts for no limit. **No answer to the version before counts for this
+    /// place and its hour, and does not count as a new one. **No answer to the version before counts for this
     /// one**, because it has a key of its own.
     ///
     /// The question has to be of the same process and have the same [`Question::seen`]. Anyone who may
@@ -599,6 +599,9 @@ impl<D: Disk + Send + Sync> Worker<D> {
             self.state.may_ask(question.requester.uid, now)?;
         }
         let (id, asked_at) = self.identify(&question, claim.as_ref(), now)?;
+        if claim.is_some() {
+            self.state.may_return(question.requester.uid)?;
+        }
         self.had
             .retain(|_, asked_at| *asked_at + self.lifetime > now);
         self.had.insert(id, asked_at);

@@ -10,7 +10,7 @@ use alohomora_protocol::{
 use zeroize::Zeroizing;
 
 use crate::{
-    program_socket::{Answer, Target, Wanted, Write},
+    program_socket::{unreadable_label, Answer, Target, Wanted, Write, DEFAULT_ALIAS},
     root_core::{
         disk::Disk,
         ids::CollectionId,
@@ -21,8 +21,6 @@ use crate::{
     },
 };
 
-/// What programs store in if they name no collection.
-pub const DEFAULT_ALIAS: &str = "default";
 const DEFAULT_LABEL: &str = "Default";
 
 fn now() -> u64 {
@@ -37,14 +35,24 @@ fn label_text(label: Option<&Label>) -> Option<String> {
     label.map(|label| label.as_str().to_owned())
 }
 
-/// The collection that programs expect to be there. Not if there may be one that cannot be read.
+fn is_default(collection: &Collection) -> bool {
+    collection.info.aliases.contains(DEFAULT_ALIAS)
+}
+
+/// The collection that programs expect to be there. **Only in an empty store**: a browser looks for its
+/// key in this one alone, and would make a new key if that was in another.
 pub fn make_default<D: Disk>(store: &Store<D>) -> Result<()> {
     let (collections, unreadable) = store.all_collections()?;
-    let is_default = |one: &Collection| one.info.aliases.contains(DEFAULT_ALIAS);
-    if !unreadable.is_empty() || collections.iter().any(is_default) {
+    if !collections.is_empty() || !unreadable.is_empty() {
         return Ok(());
     }
-    match create_collection(store, DEFAULT_LABEL, Some(DEFAULT_ALIAS)) {
+    // An item that cannot be read does not say in which collection it is.
+    match store.find(&BTreeMap::new(), None) {
+        Ok(items) if items.is_empty() => {}
+        Ok(_) | Err(StoreError::MayBeUnreadable) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match create_collection(store, DEFAULT_LABEL, &[DEFAULT_ALIAS]) {
         // Somebody else was faster.
         Ok(_) | Err(StoreError::AliasInUse) => Ok(()),
         Err(error) => Err(error),
@@ -57,7 +65,7 @@ fn collection_label<D: Disk>(store: &Store<D>, id: &CollectionId) -> Result<Stri
     let readable = collections.iter().find(|collection| collection.id == *id);
     match readable {
         Some(collection) => Ok(collection.info.label.as_str().to_owned()),
-        None if unreadable.contains(id) => Ok(format!("Unreadable collection {id}")),
+        None if unreadable.contains(id) => Ok(unreadable_label(id)),
         None => Err(StoreError::NotFound("collection")),
     }
 }
@@ -193,10 +201,12 @@ pub fn action<D: Disk>(store: &Store<D>, wanted: &Wanted) -> Result<Action> {
         Wanted::Delete(target) => Action::Delete(DeleteTargets {
             targets: vec![shown(store, target)?],
         }),
-        Wanted::CreateCollection { label, .. } => Action::CreateCollection(CreateCollection {
+        Wanted::CreateCollection { label } => Action::CreateCollection(CreateCollection {
             label: label.clone(),
         }),
         Wanted::RenameCollection { collection, label } => {
+            // Nobody is asked for what cannot be done.
+            relabelled(store, collection, label)?;
             Action::RenameCollection(RenameCollection {
                 old_label: collection_label(store, collection)?,
                 new_label: label.clone(),
@@ -286,34 +296,45 @@ pub fn delete<D: Disk>(store: &Store<D>, target: &Target) -> Result<()> {
 pub fn create_collection<D: Disk>(
     store: &Store<D>,
     label: &str,
-    alias: Option<&str>,
+    aliases: &[&str],
 ) -> Result<CollectionId> {
     let created = now();
     store.create_collection(&CollectionInfo {
         label: Label::try_from(label.to_owned())?,
-        aliases: alias.map(str::to_owned).into_iter().collect(),
+        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
         created,
         modified: created,
     })
 }
 
-/// This also repairs one that cannot be read. Its aliases are lost then (8).
-pub fn rename_collection<D: Disk>(store: &Store<D>, id: &CollectionId, label: &str) -> Result<()> {
+/// What the record of a collection says once it has this label. If it cannot be read now, a new one takes
+/// its place. **The default collection stays the default**: without another, it is this one. If more than
+/// one cannot be read, nobody can tell, and it is refused.
+fn relabelled<D: Disk>(store: &Store<D>, id: &CollectionId, label: &str) -> Result<CollectionInfo> {
     let label = Label::try_from(label.to_owned())?;
     let modified = now();
-    let mut collections = store.all_collections()?.0.into_iter();
-    let info = match collections.find(|collection| collection.id == *id) {
-        Some(Collection { info, .. }) => CollectionInfo {
+    let (collections, unreadable) = store.all_collections()?;
+    if let Some(Collection { info, .. }) = collections.iter().find(|one| one.id == *id) {
+        return Ok(CollectionInfo {
             label,
             modified,
-            ..info
-        },
-        None => CollectionInfo {
-            label,
-            aliases: BTreeSet::new(),
-            created: modified,
-            modified,
-        },
-    };
-    store.update_collection(id, &info)
+            ..info.clone()
+        });
+    }
+    let has_default = collections.iter().any(is_default);
+    if !has_default && unreadable.len() > 1 {
+        return Err(StoreError::MayBeDefault);
+    }
+    let alias = (!has_default).then(|| DEFAULT_ALIAS.to_owned());
+    Ok(CollectionInfo {
+        label,
+        aliases: alias.into_iter().collect(),
+        created: modified,
+        modified,
+    })
+}
+
+/// This also repairs one that cannot be read.
+pub fn rename_collection<D: Disk>(store: &Store<D>, id: &CollectionId, label: &str) -> Result<()> {
+    store.update_collection(id, &relabelled(store, id, label)?)
 }

@@ -58,7 +58,6 @@ pub enum Work {
     },
     CreateCollection {
         label: String,
-        alias: Option<String>,
     },
 }
 
@@ -205,6 +204,8 @@ impl Caller {
     // Grants
 
     pub fn add_grant(&self, grant: Grant) {
+        // The core has closed those that have run out.
+        self.end_grants(&[]);
         self.kept().grants.push(grant);
     }
 

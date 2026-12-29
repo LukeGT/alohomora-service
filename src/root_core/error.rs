@@ -62,6 +62,11 @@ pub enum StoreError {
          says what is wrong"
     )]
     MayBeUnreadable,
+    #[error(
+        "more than one collection cannot be read, and any of them may be the default one, so none can be \
+         repaired. `sudo alohomora devices` says what is wrong"
+    )]
+    MayBeDefault,
     #[error("a label must not be empty")]
     EmptyLabel,
     #[error("the alias is in use by another collection")]

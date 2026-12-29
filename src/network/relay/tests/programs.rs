@@ -9,7 +9,6 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -43,6 +42,7 @@ use crate::{
             support::{collection_path, create, item_path, open, Sample, PHONE},
         },
     },
+    test_support::{tied, PrivateBus},
 };
 
 with_each_relay!(
@@ -61,11 +61,15 @@ with_each_relay!(
     an_approval_is_for_one_call,
     labels_change_only_with_an_approval,
     prompts_belong_to_their_program,
+    a_prompt_that_nobody_starts_is_taken_away,
+    an_alias_is_only_what_it_was,
     what_a_program_can_look_at,
 );
 
 const SOCKET: &str = "ALOHOMORA_TEST_SOCKET";
 const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+/// Long enough for a slow program to start its prompt.
+const PROMPT_IDLE: Duration = Duration::from_secs(4);
 const LIMIT: Duration = Duration::from_secs(30);
 
 #[test]
@@ -82,22 +86,12 @@ fn act_as_the_go_between() {
         let patience = Patience {
             look: Duration::from_secs(5),
             back: Duration::from_secs(15),
+            prompt: PROMPT_IDLE,
         };
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
     });
     panic!("{end:?}");
-}
-
-/// Ends with the test, whatever happens to that.
-fn tied(command: &mut Command) -> &mut Command {
-    // SAFETY: only this one call, which is allowed there.
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        })
-    }
 }
 
 struct Process(Child);
@@ -158,22 +152,8 @@ struct Programs {
     world: World,
     go_between: Process,
     address: String,
-    _bus: Process,
+    _bus: PrivateBus,
 }
-
-const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <type>session</type>
-  <listen>unix:path=PATH</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow send_destination="*" eavesdrop="true"/>
-    <allow eavesdrop="true"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>
-"#;
 
 fn python() -> String {
     std::env::var("ALOHOMORA_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned())
@@ -223,21 +203,8 @@ impl Programs {
             return None;
         }
         let world = World::with(kind, store, settings, None).await;
-        let directory = &world.directory.0;
-        let config = directory.join("bus.conf");
-        let path = directory.join("bus");
-        fs::write(&config, BUS.replace("PATH", path.to_str().unwrap())).unwrap();
-        // Nothing can be started by it, since it knows no services.
-        let mut bus = Command::new("dbus-daemon");
-        bus.arg(format!("--config-file={}", config.display()))
-            .args(["--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut bus = Process(tied(&mut bus).spawn().unwrap());
-        let mut address = String::new();
-        let mut output = BufReader::new(bus.program().stdout.take().unwrap());
-        output.read_line(&mut address).unwrap();
-        let address = address.trim().to_owned();
+        let bus = PrivateBus::start(&world.directory.0);
+        let address = bus.address.clone();
         let go_between = Self::start(&world, &address);
         let programs = Self {
             world,
@@ -710,10 +677,16 @@ async fn what_is_not_certain_is_never_nothing(kind: Kind) {
         vec![collection_path(&collections[0])],
         vec![item_path(&items[0]), collection_path(&collections[0])],
     ];
-    for paths in damage {
+    let both = collections.map(|id| collection_path(&id));
+    let missing = [(vec![both[0].clone()], true), (both.to_vec(), true)];
+    let damage = damage.into_iter().map(|paths| (paths, false));
+    for (paths, is_missing) in damage.chain(missing) {
         let disk = disk.copy();
         for path in &paths {
-            disk.put(path, "damaged");
+            match is_missing {
+                true => disk.take(path),
+                false => disk.put(path, "damaged"),
+            }
         }
         let has_item = !paths.contains(&item_path(&items[0]));
         let Some(programs) = Programs::with(kind, open(&disk).unwrap(), settings()).await else {
@@ -887,8 +860,8 @@ async fn unlock(bus: &Connection, paths: &[&OwnedObjectPath]) -> OwnedObjectPath
     prompt
 }
 
-/// Starts it. What is returned ends with whether it was dismissed.
-async fn start(
+/// What is returned ends with whether it was dismissed.
+async fn completed(
     bus: &Connection,
     prompt: &OwnedObjectPath,
 ) -> impl std::future::Future<Output = bool> {
@@ -903,12 +876,21 @@ async fn start(
     let mut signals = MessageStream::for_match_rule(rule, bus, None)
         .await
         .unwrap();
-    call(bus, prompt, PROMPT, "Prompt", &("",)).await.unwrap();
     async move {
         let signal = signals.next().await.unwrap().unwrap();
         let (is_dismissed, _): (bool, OwnedValue) = signal.body().deserialize().unwrap();
         is_dismissed
     }
+}
+
+/// The same, once it was started.
+async fn start(
+    bus: &Connection,
+    prompt: &OwnedObjectPath,
+) -> impl std::future::Future<Output = bool> {
+    let ended = completed(bus, prompt).await;
+    call(bus, prompt, PROMPT, "Prompt", &("",)).await.unwrap();
+    ended
 }
 
 type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
@@ -1083,6 +1065,70 @@ async fn prompts_belong_to_their_program(kind: Kind) {
     let ninth = call(&own, BASE, SERVICE, "Unlock", &(vec![&item],)).await;
     assert_eq!(ninth.unwrap_err(), "org.freedesktop.DBus.Error.Failed");
     unlock(&other, &[&item]).await;
+}
+
+async fn a_prompt_that_nobody_starts_is_taken_away(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let (item, _) = find(&bus, "one").await;
+    let (idle, started) = (unlock(&bus, &[&item]).await, unlock(&bus, &[&item]).await);
+    let idle_ends = completed(&bus, &idle).await;
+    let ended = start(&bus, &started).await;
+    assert!(timeout(LIMIT, idle_ends).await.expect("it stays"));
+    let gone = call(&bus, &idle, PROMPT, "Prompt", &("",)).await;
+    assert_eq!(
+        gone.unwrap_err(),
+        "org.freedesktop.DBus.Error.UnknownObject"
+    );
+    // The other one is as old, and waits for the phone.
+    sleep(Duration::from_millis(500)).await;
+    let mut phone = connect(&programs.world).await;
+    programs.approves(&mut phone).await;
+    assert!(!ended.await);
+}
+
+async fn an_alias_is_only_what_it_was(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let create = |alias: &'static str| {
+        let bus = bus.clone();
+        async move {
+            let label = Value::from("New");
+            let properties = HashMap::from([("org.freedesktop.Secret.Collection.Label", label)]);
+            let body = (properties, alias);
+            let answer = call(&bus, BASE, SERVICE, "CreateCollection", &body).await?;
+            let paths: (OwnedObjectPath, OwnedObjectPath) = answer.body().deserialize().unwrap();
+            Ok::<_, String>(paths)
+        }
+    };
+    let collections = programs.world.store.collections().unwrap();
+    let default = collections.iter().find(|one| !one.info.aliases.is_empty());
+    let default = default.unwrap().id;
+    // The one that is there.
+    let (there, prompt) = create("default").await.unwrap();
+    assert_eq!(there, crate::go_between::path_of(&default));
+    assert_eq!(prompt.as_str(), "/");
+    // The phone could not show it.
+    let refused = "org.freedesktop.DBus.Error.NotSupported";
+    assert_eq!(create("login").await.unwrap_err(), refused);
+
+    // Without it, no other takes its place, and no program is told that it can make one.
+    programs.world.store.delete_collection(&default).unwrap();
+    let failed = "org.freedesktop.DBus.Error.Failed";
+    assert_eq!(create("default").await.unwrap_err(), failed);
+    let alias = call(&bus, BASE, SERVICE, "ReadAlias", &("default",)).await;
+    assert_eq!(alias.unwrap_err(), failed);
+    let arguments = ["store", "--label=New", "service", "new"];
+    let end = programs.secret_tool_with(&arguments, "value").ends().await;
+    assert!(
+        !end.is_success && end.errors.contains("no default collection"),
+        "{end:?}"
+    );
+    assert_eq!(programs.world.store.collections().unwrap().len(), 1);
 }
 
 async fn what_a_program_can_look_at(kind: Kind) {
@@ -1339,14 +1385,26 @@ async fn a_real_browser_never_loses_its_key() {
     assert_eq!(programs.browser_key(), key);
 
     let path = collection_path(&collection);
-    let intact = disk.contents(&path);
     disk.put(&path, "damaged");
     let (_, asked) = programs.browse(&browser, true).await;
     assert!(asked.is_empty(), "{asked:?}");
     assert_eq!(programs.browser_key(), key);
-    disk.put(&path, intact);
 
-    let (_, asked) = programs.browse(&browser, true).await;
-    assert_eq!(asked.len(), 1);
+    // It is repaired with a new label, and not from a backup.
+    let bus = programs.connect().await;
+    let relabelled = async {
+        let path = crate::go_between::path_of(&collection);
+        let body = (COLLECTION, "Label", Value::from("Repaired"));
+        let set = call(&bus, &path, "org.freedesktop.DBus.Properties", "Set", &body);
+        set.await.unwrap();
+    };
+    let approved = async {
+        let mut phone = connect(&programs.world).await;
+        programs.approves(&mut phone).await;
+        phone.leave().await;
+    };
+    tokio::join!(relabelled, approved);
+    let (cookies, asked) = programs.browse(&browser, true).await;
+    assert_eq!((cookies.as_str(), asked.len()), ("kept=yes", 1));
     assert_eq!(programs.browser_key(), key);
 }
