@@ -303,12 +303,27 @@ impl Asking<'_> {
             Some(token) => FromHelper::AskAgain(token.clone()),
         };
         let stream = UnixStream::connect(&self.socket).map_err(|_| NoQuestion::NoCore)?;
-        let report = self.report().ok_or(NoQuestion::Unreadable)?;
+        let Some(report) = self.report() else {
+            // sudo may just have ended.
+            self.give_up();
+            return Err(NoQuestion::Unreadable);
+        };
         let (own, cores) = UnixStream::pair().map_err(|_| NoQuestion::Unreadable)?;
         self.checks = Some(own);
         let descriptors = [report.as_fd(), cores.as_fd()];
         send(&stream, &question, &descriptors).map_err(|_| NoQuestion::NoCore)?;
         Ok(stream)
+    }
+
+    /// Lets the next core know that nobody waits any more, so that it takes the notification from the
+    /// phone. Without a report it does nothing else. A core that still runs notices by itself.
+    fn give_up(&self) {
+        if let Some(token) = &self.token {
+            let stream = UnixStream::connect(&self.socket);
+            let question = FromHelper::AskAgain(token.clone());
+            // If nothing listens, the phone's own timer has to do.
+            let _ = stream.and_then(|stream| send(&stream, &question, &[]));
+        }
     }
 
     /// `None` if the process cannot be read, or not in time.
@@ -342,6 +357,9 @@ impl Asking<'_> {
         let mut spoke = false;
         loop {
             if let Some(stop) = self.interruption(user) {
+                if has_ended(&mut stream) {
+                    self.give_up();
+                }
                 return Conversation::Stop(stop);
             }
             if !spoke && Instant::now() > deadline {
@@ -398,6 +416,12 @@ impl Asking<'_> {
             }
         }
     }
+}
+
+/// Whether the core has closed the connection. What it said before that does not matter any more.
+fn has_ended(stream: &mut UnixStream) -> bool {
+    let mut rest = Vec::new();
+    stream.set_nonblocking(true).is_ok() && stream.read_to_end(&mut rest).is_ok()
 }
 
 // ---- What the user sees ----

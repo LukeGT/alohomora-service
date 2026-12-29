@@ -37,8 +37,9 @@ use crate::root_core::requests::text;
 
 /// A sudo call with the longest arguments that a request can have is a fifth of this.
 const MOST_BYTES: u64 = 4 * 1024 * 1024;
-/// How long the second check may take. Every other request waits for it.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the second check may take. It takes milliseconds unless the machine is overloaded, and
+/// every other request waits for it.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const SEEN: usize = 32;
 
 #[derive(Serialize, Deserialize)]

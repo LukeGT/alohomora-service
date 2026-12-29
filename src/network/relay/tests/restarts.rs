@@ -51,6 +51,7 @@ with_each_relay!(
     a_helper_that_is_stopped_cannot_say_that_nothing_changed,
     a_claim_expires_while_there_is_no_core,
     a_core_that_does_not_come_back,
+    sudo_and_the_core_end_together,
     sudo_is_interrupted_while_there_is_no_core,
     sudo_is_killed_while_there_is_no_core,
     enter_and_interruption_cancel_at_once,
@@ -531,6 +532,22 @@ async fn sudo_ends_while_there_is_no_core(kind: Kind, signal: Signal) {
     sudo.leaves_nothing(&world).await;
     assert!(!sudo.ends().await);
     assert!(start.elapsed() < Duration::from_secs(1));
+    world.start_core();
+    it_leaves_the_phone(&world).await;
+}
+
+/// At the same moment, so that the helper has nothing left to read when it asks again.
+async fn sudo_and_the_core_end_together(kind: Kind) {
+    let mut world = world(kind).await;
+    let mut sudo = Sudo::start(&world);
+    first_version(&world, &mut sudo).await;
+    let helper = sudo.helper();
+    kill_process(helper, Signal::STOP).unwrap();
+    world.kill_core().await;
+    sudo.child.kill().unwrap();
+    sudo.child.wait().unwrap();
+    kill_process(helper, Signal::CONT).unwrap();
+    sudo.leaves_nothing(&world).await;
     world.start_core();
     it_leaves_the_phone(&world).await;
 }
