@@ -43,6 +43,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{
+    crypto::{label, DerivedKey},
     disk::{self, Disk, ROOT},
     ids::{CollectionId, DeviceId, ItemId},
     keys::{Argon2Cost, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey, Passphrase},
@@ -282,6 +283,11 @@ impl<D: Disk> Store<D> {
         for id in &ids {
             self.reload_item(state, id);
         }
+    }
+
+    /// Whether an id of a request was made here (6.6). It stays the same across a rotation.
+    pub(super) fn request_id_key(&self) -> Result<DerivedKey> {
+        self.keys.local_key.derive(label::REQUEST_ID_KEY)
     }
 
     pub fn host_key(&self) -> &HostKey {

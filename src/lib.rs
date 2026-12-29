@@ -36,6 +36,8 @@ pub mod secret_store;
 pub mod service_manager;
 pub mod store_location;
 pub mod sudo_auth;
+pub mod sudo_helper;
+pub mod sudo_socket;
 #[cfg(test)]
 pub(crate) mod test_support;
 

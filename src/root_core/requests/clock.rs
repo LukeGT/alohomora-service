@@ -11,10 +11,12 @@ use rustix::time::{
     TimerfdFlags, TimerfdTimerFlags, Timespec,
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::process::until_readable;
 
 /// `CLOCK_BOOTTIME`: how long ago the machine started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BootTime(Duration);
 
 impl BootTime {
@@ -26,6 +28,10 @@ impl BootTime {
     /// Nothing if `earlier` is not earlier.
     pub fn since(self, earlier: Self) -> Duration {
         self.0.saturating_sub(earlier.0)
+    }
+
+    pub fn as_nanos(self) -> u128 {
+        self.0.as_nanos()
     }
 
     #[cfg(test)]

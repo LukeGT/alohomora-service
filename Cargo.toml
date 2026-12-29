@@ -33,6 +33,10 @@ name = "alohomora-sudo-approve"
 path = "src/bin/sudo_approve.rs"
 
 [[bin]]
+name = "alohomora-sudo"
+path = "src/bin/alohomora_sudo.rs"
+
+[[bin]]
 name = "alohomora-core"
 path = "src/bin/alohomora_core.rs"
 
@@ -98,6 +102,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 [dev-dependencies]
 hex = { version = "0.4.3", features = ["serde"] }
 hpke = { version = "0.15.3", default-features = false, features = ["getrandom"] }
+rustix = { version = "1", default-features = false, features = ["pty"] }
 static_assertions = "1.1.0"
 tokio = { version = "1.38.1", features = ["test-util"] }
 

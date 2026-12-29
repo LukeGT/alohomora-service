@@ -1,14 +1,15 @@
 # The root core: it holds every key and has no network. The network process is a separate unit.
 [Unit]
 Description=Alohomora root core
-Requires=alohomora-core.socket
-After=alohomora-core.socket
+Requires=alohomora-core.socket alohomora-sudo.socket
+After=alohomora-core.socket alohomora-sudo.socket
 # Not Requires=: the core works without it.
 Wants=alohomora-network.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=notify
+Sockets=alohomora-core.socket alohomora-sudo.socket
 ExecStart=/usr/local/lib/alohomora/alohomora-core
 Restart=on-failure
 RestartSec=3
@@ -24,9 +25,11 @@ LimitMEMLOCK=infinity
 LimitCORE=0
 OOMScoreAdjust=-500
 
-# It needs no capability to read its own files. Reading other users' processes and connecting to
-# their session bus will need some, and an exception from ProtectHome=. Add only those, with a reason.
-CapabilityBoundingSet=
+# To look at a sudo process and at the files of its command line, as that process sees them: the first
+# opens its entries in /proc, and the second files that only their owner may read. Neither lets the core
+# change anything. The system calls that control other processes stay blocked below.
+# Connecting to a user's session bus will need more. Add only that, with a reason.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 PrivateNetwork=yes
 IPAddressDeny=any

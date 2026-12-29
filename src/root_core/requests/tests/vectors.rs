@@ -12,14 +12,14 @@ use serde::Deserialize;
 use super::{
     super::{
         approval::{AnswerKey, Returned},
-        message::{request_hash, text, Kind, MessageError, RequestBytes},
+        message::{request_hash, text, Kind, Lasting, MessageError, RequestBytes},
         Action,
     },
     questions::true_as_root,
 };
 use crate::root_core::{
     crypto,
-    ids::{DeviceId, HostPin, RequestHash},
+    ids::{DeviceId, HostPin, RequestHash, RequestId},
     keys::HostKey,
     StoreError,
 };
@@ -189,7 +189,12 @@ fn read(label: &str) -> Action {
 
 fn made(requester: Requester, action: Action) -> Result<ApprovalRequest, MessageError> {
     let key = AnswerKey::generate().unwrap();
-    let request = RequestBytes::new(requester, action, Duration::from_secs(3600), &key)?;
+    let lasting = Lasting {
+        id: RequestId::generate().unwrap(),
+        created_at: Duration::from_secs(1),
+        lifetime: Duration::from_secs(3600),
+    };
+    let request = RequestBytes::new(requester, action, &lasting, &key)?;
     Ok(load(&request.into_test_bytes()).unwrap())
 }
 

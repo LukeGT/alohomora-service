@@ -5,6 +5,10 @@
 //! for as long as it waits. Every end is final, and takes it out.
 //!
 //! "Sent" and "reached your phone" are no states. They are worked out from what is here ([`Status`]).
+//!
+//! **A restart of the core** is no end of a request that can come back ([`super::claim`]). The core that
+//! stops says nothing of it to anybody. The next one begins with nothing, and takes it in again
+//! ([`Origin::Returned`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,8 +16,12 @@ use std::{
 };
 
 use alohomora_protocol::{Outcome, Shown};
+use serde::{Deserialize, Serialize};
 
-use super::clock::BootTime;
+use super::{
+    claim::{Known, Phones},
+    clock::BootTime,
+};
 use crate::{
     boundary::{ConnectionId, Urgency, WakeId, WakeOutcome},
     root_core::ids::DeviceId,
@@ -59,6 +67,9 @@ pub struct Times {
     pub not_reached: Duration,
     /// How long the host can still be reached after the last request ended.
     pub linger: Duration,
+    /// After its start, the core tells no phone that this was all: requests from before may still be
+    /// coming back, and a phone takes away the notification of any that is missing.
+    pub gather: Duration,
 }
 
 impl Default for Settings {
@@ -71,6 +82,7 @@ impl Default for Settings {
                 farewell: Duration::from_secs(40),
                 not_reached: MINUTE,
                 linger: MINUTE,
+                gather: Duration::from_secs(3),
             },
         }
     }
@@ -87,7 +99,8 @@ impl std::fmt::Display for RequestNumber {
 }
 
 /// What the requester is told while it waits (9.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Nothing has come of it yet.
     Asking,
@@ -114,10 +127,22 @@ pub enum TooMany {
     Blocked,
 }
 
+/// Where a request comes from.
+pub enum Origin {
+    /// Only after [`RequestsState::may_ask`].
+    New,
+    /// It was asked at that time, of a core that has ended. No limit holds it up, because it passed
+    /// them then.
+    Returned { asked_at: BootTime, phones: Phones },
+}
+
 pub enum Event<P> {
-    /// Only after [`RequestsState::may_ask`]. `prepared` is what the caller needs for the request.
+    /// `prepared` is what the caller needs for the request.
     Asked {
         uid: u32,
+        origin: Origin,
+        /// Whether its requester can ask again after a restart.
+        can_return: bool,
         devices: BTreeSet<DeviceId>,
         prepared: P,
     },
@@ -125,10 +150,13 @@ pub enum Event<P> {
     Ended(RequestNumber, Outcome, Option<DeviceId>),
     /// A denial that also blocks the user.
     DeniedAndBlocked(RequestNumber, DeviceId),
+    /// The requester went away while there was no core. These phones may still show its request.
+    Withdrawn(BTreeSet<DeviceId>),
     Unblock(u32),
     LinkUp,
     LinkDown,
-    /// The core is stopping: every request ends, and nobody can connect any more.
+    /// The core is stopping, and nobody can connect any more. Requests that can come back do not
+    /// end, and nobody is told anything of them.
     Stop,
     Connected(ConnectionId, DeviceId),
     Gone(ConnectionId),
@@ -174,6 +202,7 @@ pub enum Effect<P> {
 
 struct Request<P> {
     uid: u32,
+    can_return: bool,
     asked_at: BootTime,
     expires_at: BootTime,
     /// What each phone that was asked has done with it.
@@ -192,9 +221,21 @@ struct CopyState {
     has_outdated_key: bool,
 }
 
+impl CopyState {
+    fn known(&self) -> Option<Known> {
+        match (self.fetched, self.push_at) {
+            (Some(shown), _) => Some(Known::of(shown)),
+            (None, None) => Some(Known::Pushed),
+            (None, Some(_)) => None,
+        }
+    }
+}
+
 struct ConnectionState {
     device: DeviceId,
     refused_answers: u32,
+    /// Whether it was told that it has the whole list.
+    is_listed: bool,
 }
 
 #[derive(Default)]
@@ -229,6 +270,8 @@ pub struct RequestsState<P> {
     wakes: BTreeMap<WakeId, (RequestNumber, DeviceId)>,
     no_wakes_until: Option<BootTime>,
     reach: Reach,
+    /// Until when requests from before the start may come back.
+    gathers_until: BootTime,
 }
 
 fn forget_before<T>(
@@ -243,8 +286,9 @@ fn forget_before<T>(
 }
 
 impl<P> RequestsState<P> {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, now: BootTime) -> Self {
         Self {
+            gathers_until: now + settings.times.gather,
             settings,
             last_request: 0,
             last_wake: 0,
@@ -305,6 +349,7 @@ impl<P> RequestsState<P> {
         self.forget(now);
         self.apply(event, now, &mut effects);
         self.expire(now, &mut effects);
+        self.complete_lists(now, &mut effects);
         self.wake(now, &mut effects);
         self.say_farewell(now, &mut effects);
         self.change_reach(now, &mut effects);
@@ -332,9 +377,14 @@ impl<P> RequestsState<P> {
         match event {
             Event::Asked {
                 uid,
+                origin,
+                can_return,
                 devices,
                 prepared,
-            } => self.ask(uid, devices, prepared, now, effects),
+            } => {
+                let request = self.request(uid, origin, can_return, devices, prepared, now);
+                self.ask(request, now, effects);
+            }
             Event::Ended(request, outcome, by) => {
                 if let (Outcome::Denied, Some(uid)) = (outcome, self.uid_of(request)) {
                     self.deny(uid, false, now);
@@ -346,6 +396,15 @@ impl<P> RequestsState<P> {
                     self.deny(uid, true, now);
                 }
                 self.end(request, Outcome::Denied, Some(by), now, effects);
+            }
+            Event::Withdrawn(devices) => {
+                for device in devices {
+                    self.owe_farewell(device, now);
+                }
+                if self.reach != Reach::WhilePending {
+                    self.reach = Reach::Until(now + self.settings.times.linger);
+                }
+                effects.push(Effect::Listen);
             }
             Event::Unblock(uid) => {
                 if let Some(user) = self.users.get_mut(&uid) {
@@ -366,13 +425,19 @@ impl<P> RequestsState<P> {
             }
             Event::LinkDown => self.connections.clear(),
             Event::Stop => {
-                self.end_all(|_| true, Outcome::Cancelled, now, effects);
+                self.end_all(
+                    |request| !request.can_return,
+                    Outcome::Cancelled,
+                    now,
+                    effects,
+                );
                 self.reach = Reach::Until(now);
             }
             Event::Connected(connection, device) => {
                 let state = ConnectionState {
                     device,
                     refused_answers: 0,
+                    is_listed: false,
                 };
                 self.connections.insert(connection, state);
                 // It gets the whole list now.
@@ -380,7 +445,6 @@ impl<P> RequestsState<P> {
                 for number in self.requests.keys() {
                     effects.extend(self.pending(connection, device, *number, now));
                 }
-                effects.push(Effect::SendAllPendingSent(connection));
             }
             Event::Gone(connection) => {
                 self.connections.remove(&connection);
@@ -406,32 +470,51 @@ impl<P> RequestsState<P> {
         }
     }
 
-    fn ask(
+    fn request(
         &mut self,
         uid: u32,
+        origin: Origin,
+        can_return: bool,
         devices: BTreeSet<DeviceId>,
         prepared: P,
         now: BootTime,
-        effects: &mut Vec<Effect<P>>,
-    ) {
+    ) -> Request<P> {
+        let (asked_at, phones) = match origin {
+            Origin::New => {
+                self.users.entry(uid).or_default().asked.push_back(now);
+                (now, Phones::new())
+            }
+            Origin::Returned { asked_at, phones } => (asked_at, phones),
+        };
+        let copy = |known: Option<&Known>| {
+            let known = known.copied();
+            CopyState {
+                fetched: known.and_then(Known::shown),
+                // There is only one.
+                push_at: match known {
+                    Some(_) => None,
+                    None => Some(now + self.settings.times.push),
+                },
+                push_outcome: known.map(|_| WakeOutcome::Sent),
+                has_outdated_key: false,
+            }
+        };
+        Request {
+            uid,
+            can_return,
+            asked_at,
+            expires_at: asked_at + self.settings.lifetime,
+            copies: devices
+                .into_iter()
+                .map(|id| (id, copy(phones.get(&id))))
+                .collect(),
+            prepared,
+        }
+    }
+
+    fn ask(&mut self, request: Request<P>, now: BootTime, effects: &mut Vec<Effect<P>>) {
         self.last_request += 1;
         let number = RequestNumber(self.last_request);
-        let user = self.users.entry(uid).or_default();
-        user.asked.push_back(now);
-        let copy = CopyState {
-            fetched: None,
-            push_at: Some(now + self.settings.times.push),
-            push_outcome: None,
-            has_outdated_key: false,
-        };
-        let copies = devices.into_iter().map(|id| (id, copy));
-        let request = Request {
-            uid,
-            asked_at: now,
-            expires_at: now + self.settings.lifetime,
-            copies: copies.collect(),
-            prepared,
-        };
         self.requests.insert(number, request);
         self.reach = Reach::WhilePending;
         // Every time, because the paired phones may be others than before.
@@ -501,8 +584,7 @@ impl<P> RequestsState<P> {
         for (device, copy) in &request.copies {
             let is_connected = told.iter().any(|(_, connected)| connected == device);
             if copy.fetched.is_some() && !is_connected {
-                let due = now + self.settings.times.farewell;
-                self.farewells.entry(*device).or_insert(due);
+                self.owe_farewell(*device, now);
             }
         }
         effects.push(Effect::Ended {
@@ -512,6 +594,23 @@ impl<P> RequestsState<P> {
             by,
             told,
         });
+    }
+
+    fn owe_farewell(&mut self, device: DeviceId, now: BootTime) {
+        let due = now + self.settings.times.farewell;
+        self.farewells.entry(device).or_insert(due);
+    }
+
+    /// Tells each phone once that it has the whole list, but not before that is certain.
+    fn complete_lists(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
+        if now < self.gathers_until {
+            return;
+        }
+        let connections = self.connections.iter_mut();
+        for (connection, state) in connections.filter(|(_, state)| !state.is_listed) {
+            state.is_listed = true;
+            effects.push(Effect::SendAllPendingSent(*connection));
+        }
     }
 
     fn refuse_answer(&mut self, connection: ConnectionId, effects: &mut Vec<Effect<P>>) {
@@ -597,6 +696,10 @@ impl<P> RequestsState<P> {
     }
 
     fn wake(&mut self, now: BootTime, effects: &mut Vec<Effect<P>>) {
+        // The core is stopping. What is due goes out from the next one.
+        if self.reach != Reach::WhilePending {
+            return;
+        }
         // One after the other, because each counts for the limit.
         while let Some((number, device)) = self.next_to_wake(now) {
             let wake = self.new_wake();
@@ -665,6 +768,15 @@ impl<P> RequestsState<P> {
         };
     }
 
+    /// What every requester has to keep now, in case that the core ends.
+    pub fn phones(&self) -> impl Iterator<Item = (&P, Phones)> {
+        self.requests.values().map(|request| {
+            let copies = request.copies.iter();
+            let known = copies.filter_map(|(device, copy)| Some((*device, copy.known()?)));
+            (&request.prepared, known.collect())
+        })
+    }
+
     /// What every requester is to be told now.
     pub fn statuses(&self, now: BootTime) -> impl Iterator<Item = (RequestNumber, &P, Status)> {
         self.requests.iter().map(move |(number, request)| {
@@ -730,6 +842,8 @@ impl<P> RequestsState<P> {
             Reach::Until(until) => Some(until),
             Reach::Nobody | Reach::WhilePending => None,
         };
-        requests.chain(farewells).chain(reach).min()
+        let is_owed_a_list = self.connections.values().any(|state| !state.is_listed);
+        let lists = is_owed_a_list.then_some(self.gathers_until);
+        requests.chain(farewells).chain(reach).chain(lists).min()
     }
 }

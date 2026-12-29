@@ -11,8 +11,10 @@
 mod handshakes;
 mod phone;
 mod relays;
+mod restarts;
 mod scenarios;
 mod transport;
+mod virtual_machine;
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -35,6 +37,7 @@ use crate::{
         network_link::{serve, NetworkUser},
         requests::{Question, Requests, Settings, Status, Ticket},
         store::Store,
+        sudo,
         tests::{sim_disk::SimDisk, support::Sample},
     },
 };
@@ -46,8 +49,14 @@ struct World {
     store: Arc<Store<SimDisk>>,
     way: Way,
     worker: JoinHandle<io::Result<()>>,
-    _host: JoinSet<()>,
-    _directory: Directory,
+    settings: Settings,
+    /// The sockets of the network process and of sudo's helpers. As with systemd, they stay open
+    /// while there is no core.
+    sockets: [std::os::unix::net::UnixListener; 2],
+    /// What the core does, apart from `worker`.
+    core: JoinSet<()>,
+    _network: JoinSet<()>,
+    directory: Directory,
 }
 
 struct Directory(std::path::PathBuf);
@@ -64,6 +73,8 @@ fn settings() -> Settings {
     settings.times.push = Duration::from_millis(100);
     settings.times.farewell = Duration::from_millis(500);
     settings.times.linger = Duration::from_secs(2);
+    // For the tests of restarts, which set it.
+    settings.times.gather = Duration::ZERO;
     settings
 }
 
@@ -84,21 +95,16 @@ impl World {
         let directory = Directory(std::env::temp_dir().join(name));
         std::fs::create_dir(&directory.0).unwrap();
         let socket = directory.0.join("socket");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let (requests, worker) = Requests::new(store.clone(), settings);
-
-        let mut host = JoinSet::new();
-        let worker = tokio::spawn(worker);
-        host.spawn({
-            let (store, requests) = (store.clone(), requests.clone());
-            async move {
-                let user = NetworkUser::owning(&listener).unwrap();
-                let relay = RELAY.to_owned().try_into().unwrap();
-                match serve(&listener, user, &*store, &relay, &requests).await {}
-            }
+        let sockets = [&socket, &directory.0.join("sudo")].map(|path| {
+            let socket = std::os::unix::net::UnixListener::bind(path).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
         });
+        let (requests, worker, core) = start_core(&store, &settings, &sockets);
+
         let address = relay.address;
-        host.spawn(async move {
+        let mut network = JoinSet::new();
+        network.spawn(async move {
             // As systemd does.
             loop {
                 let transport = RelayTransport::local(address);
@@ -117,14 +123,62 @@ impl World {
             store,
             way,
             worker,
-            _host: host,
-            _directory: directory,
+            settings,
+            sockets,
+            core,
+            _network: network,
+            directory,
         }
+    }
+
+    /// As if the core was killed. Nobody is told anything, and all that it knew is gone.
+    async fn kill_core(&mut self) {
+        self.worker.abort();
+        let _ = (&mut self.worker).await;
+        self.core.shutdown().await;
+    }
+
+    /// As systemd does before an upgrade.
+    async fn stop_core(&mut self) {
+        self.requests.stop().await;
+        let end = timeout(Duration::from_secs(5), &mut self.worker).await;
+        end.expect("it went on").unwrap().unwrap();
+        self.core.shutdown().await;
+    }
+
+    fn start_core(&mut self) {
+        let started = start_core(&self.store, &self.settings, &self.sockets);
+        (self.requests, self.worker, self.core) = started;
     }
 
     async fn ask(&self, question: Question) -> Ticket {
         self.requests.ask(question).await.unwrap()
     }
+}
+
+fn start_core(
+    store: &Arc<Store<SimDisk>>,
+    settings: &Settings,
+    sockets: &[std::os::unix::net::UnixListener; 2],
+) -> (Requests, JoinHandle<io::Result<()>>, JoinSet<()>) {
+    let [network, helpers] = sockets
+        .each_ref()
+        .map(|socket| UnixListener::from_std(socket.try_clone().unwrap()).unwrap());
+    let (requests, worker) = Requests::new(store.clone(), settings.clone());
+    let mut core = JoinSet::new();
+    core.spawn({
+        let (store, requests) = (store.clone(), requests.clone());
+        async move {
+            let user = NetworkUser::owning(&network).unwrap();
+            let relay = RELAY.to_owned().try_into().unwrap();
+            match serve(&network, user, &*store, &relay, &requests).await {}
+        }
+    });
+    core.spawn({
+        let requests = requests.clone();
+        async move { match sudo::serve(&helpers, &requests).await {} }
+    });
+    (requests, tokio::spawn(worker), core)
 }
 
 async fn reaches(status: &mut watch::Receiver<Status>, wanted: Status) {

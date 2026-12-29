@@ -22,7 +22,7 @@ network_user=alohomora-network
 install -d -m 0755 "${lib}"
 install -m 0755 "${bin}/alohomora-core" "${bin}/alohomora-network" "${lib}/"
 install -d -m 0700 /var/lib/alohomora "${store}"
-install -m 0644 "${here}"/alohomora-*.service "${here}/alohomora-core.socket" /etc/systemd/system/
+install -m 0644 "${here}"/alohomora-*.service "${here}"/alohomora-*.socket /etc/systemd/system/
 install -D -m 0644 "${here}/alohomora.sysusers" /etc/sysusers.d/alohomora.conf
 systemd-sysusers
 
@@ -31,7 +31,7 @@ systemd-creds encrypt --with-key=host --name=local_key "${store}/dummy_local_key
 rm "${store}/dummy_local_key"
 
 systemctl daemon-reload
-systemctl start alohomora-core.socket alohomora-core.service
+systemctl start alohomora-core.socket alohomora-sudo.socket alohomora-core.service
 pid() { systemctl show -P MainPID "alohomora-$1.service"; }
 wait_active() {
     for _ in {1..40}; do
@@ -58,9 +58,9 @@ grep -Eq '^Max core file size +0 +0 ' "/proc/${core}/limits" || fail "the core c
 grep -q '^VmFlags:.* lo' "/proc/${core}/smaps" || fail "no mapping of the core is locked"
 ok "the core's memory is locked (${locked} kB)"
 
-[[ "$(awk '/^CapEff:/ { print $2 }' "/proc/${core}/status")" == 0000000000000000 ]] || fail "the core has capabilities"
+[[ "$(awk '/^CapEff:/ { print $2 }' "/proc/${core}/status")" == 0000000000080004 ]] || fail "the core has other capabilities"
 [[ "$(readlink "/proc/${core}/ns/net")" != "$(readlink /proc/1/ns/net)" ]] || fail "the core sees the network"
-ok "the core has no capability and no network"
+ok "the core has two capabilities and no network"
 
 # What the network process's user may not do, without the sandbox and with it. Each `refused` has to
 # fail, and `works` shows that it does not fail for want of the tool.
@@ -142,7 +142,7 @@ wait_active network
 [[ "$(pid core)" != "${core}" ]] || fail "the core is still the old one"
 ok "both come back when the core is killed"
 
-systemctl stop alohomora-core.service alohomora-core.socket alohomora-network.service
+systemctl stop alohomora-core.service alohomora-core.socket alohomora-sudo.socket alohomora-network.service
 [[ "$(systemctl show -P Result alohomora-core.service)" == success ]] || fail "the core did not stop cleanly"
 ok "both stop cleanly"
 

@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
 use super::{crypto, Result};
 
 macro_rules! define_id {
@@ -84,6 +86,13 @@ define_id!(
     32
 );
 
+define_id!(
+    /// Which request it is, for as long as it waits, also if the core is restarted meanwhile. Made and
+    /// checked in [`super::requests`].
+    RequestId,
+    32
+);
+
 impl ItemId {
     pub(super) fn generate() -> Result<Self> {
         crypto::random_bytes().map(Self)
@@ -95,6 +104,50 @@ impl CollectionId {
         crypto::random_bytes().map(Self)
     }
 }
+
+impl RequestId {
+    /// For a request that cannot come back.
+    pub(super) fn generate() -> Result<Self> {
+        crypto::random_bytes().map(Self)
+    }
+}
+
+/// As text, wherever something of ours keeps it or sends it on: the inverse of `Display`.
+macro_rules! define_text_form {
+    ($($name:ident),+) => {
+        $(impl TryFrom<String> for $name {
+            type Error = NotAnId;
+
+            fn try_from(text: String) -> std::result::Result<Self, NotAnId> {
+                parse_hex(&text).map(Self).ok_or(NotAnId)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                Self::try_from(text).map_err(D::Error::custom)
+            }
+        })+
+    };
+}
+
+define_text_form!(DeviceId, RequestId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not an id")]
+pub struct NotAnId;
 
 impl DeviceId {
     pub(super) fn generate() -> Result<Self> {

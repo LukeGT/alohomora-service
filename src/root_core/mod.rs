@@ -1,8 +1,8 @@
 //! The root core's keys and secret store.
 //!
 //! Everything here belongs to the process that holds the keys. It uses nothing from the rest of
-//! this crate but [`crate::boundary`], and knows nothing of D-Bus, systemd or TLS. The running
-//! daemon does not use it yet.
+//! this crate but [`crate::boundary`], what reads `/proc`, and what it says to sudo's helper. It knows
+//! nothing of D-Bus, systemd or TLS. The running daemon does not use it yet.
 //!
 //! Section numbers refer to the Protocol v2 specification.
 //!
@@ -13,6 +13,7 @@
 //! | [`keys`] | Local key, master key, host key, and the ways to wrap the master key (5) |
 //! | [`network_link`] | The core's end of the connection to the network process (5.7) |
 //! | [`requests`] | Requests, answers, limits, and when to wake a phone (6, 9.3) |
+//! | [`sudo`] | Asking for sudo (6.14) |
 //! | [`process`] | Keeps the process's memory out of swap and core dumps |
 //! | [`disk`] | The store's directory, and atomic changes in it (8) |
 //! | [`store`] | One file per secret, collection and device, and rotation (5.5, 8) |
@@ -27,6 +28,7 @@ pub mod network_link;
 pub mod process;
 pub mod requests;
 pub mod store;
+pub mod sudo;
 #[cfg(test)]
 pub(crate) mod tests;
 

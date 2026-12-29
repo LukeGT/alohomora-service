@@ -4,7 +4,10 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Key, Nonce, Tag,
 };
-use hkdf::Hkdf;
+use hkdf::{
+    hmac::{Hmac, Mac},
+    Hkdf,
+};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -39,6 +42,7 @@ pub mod label {
     pub const DEVICE_RECORD: &str = "alohomora device record";
     pub const RELAY_HOST: &str = "alohomora relay host";
     pub const REQUEST: &str = "alohomora request";
+    pub const REQUEST_ID_KEY: &str = "alohomora request id key";
     pub const APPROVAL: &str = "alohomora approval";
     pub const REQUEST_SIGNATURE: &str = "alohomora request signature";
 }
@@ -79,6 +83,18 @@ impl DerivedKey {
     fn cipher(&self) -> Aes256Gcm {
         self.0
             .expose(|key| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
+    }
+
+    /// HMAC-SHA256 of the parts, one after the other. All but one need a fixed length, or two different
+    /// lists could give the same.
+    pub fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let state = self.0.expose(|key| {
+            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length")
+        });
+        let state = parts
+            .iter()
+            .fold(state, |state, part| state.chain_update(part));
+        state.finalize().into_bytes().into()
     }
 
     /// `AEAD(key, plaintext, aad)`, where `aad` is the parts one after the other.

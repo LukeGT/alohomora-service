@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{
         fs::DirBuilderExt,
-        net::{UnixDatagram, UnixListener},
+        net::{UnixDatagram, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -23,6 +23,7 @@ use pass_secret_service::{
         store::Store,
         Result,
     },
+    sudo_socket::{FromHelper, ToHelper, Token},
 };
 use rustix::process::{geteuid, getrlimit, kill_process, Pid, Resource, Signal};
 use zeroize::Zeroizing;
@@ -158,14 +159,19 @@ fn either_process_can_end_and_come_back() {
     drop(Store::create(PrivateDirectory::open(&current).unwrap(), &keep).unwrap());
     fs::write(credentials.join("local_key"), &*keep.0.borrow()).unwrap();
     let socket = scratch.0.join("socket");
+    let sudo_socket = scratch.0.join("sudo");
 
     // As the socket unit does, it opens the socket and becomes the core on the first connection.
     let start_core = || {
         let _ = fs::remove_file(&socket);
+        let _ = fs::remove_file(&sudo_socket);
         let core = Process::start(
             Command::new("systemd-socket-activate")
                 .arg("--listen")
                 .arg(&socket)
+                .arg("--listen")
+                .arg(&sudo_socket)
+                .arg("--fdname=alohomora-core.socket:alohomora-sudo.socket")
                 .arg(format!("--setenv=STATE_DIRECTORY={}", state.display()))
                 .arg(format!(
                     "--setenv=CREDENTIALS_DIRECTORY={}",
@@ -196,9 +202,49 @@ fn either_process_can_end_and_come_back() {
     let mut core = start_core();
     let _network = start_network(&socket);
     core.wait_for("The network process is connected");
+    // In the place of sudo's helper, for the process that started this one.
+    let (mut helper, token) = ask_as_helper(&sudo_socket, &FromHelper::Ask);
+    core.signal(Signal::KILL);
+    core.child.wait().unwrap();
+    assert_eq!(next(&mut helper), None);
+
+    let mut core = start_core();
+    let (mut helper, again) = ask_as_helper(&sudo_socket, &FromHelper::AskAgain(token.clone()));
+    assert_eq!(again, token);
+    let _network = start_network(&socket);
+    core.wait_for("The network process is connected");
     // Told to stop, it does so by itself.
     core.signal(Signal::TERM);
     assert!(core.child.wait().unwrap().success());
+    // That is no answer.
+    assert_eq!(next(&mut helper), None);
+}
+
+/// What the core says next, leaving out how it goes. `None` once it has ended.
+fn next(helper: &mut BufReader<UnixStream>) -> Option<ToHelper> {
+    loop {
+        let mut line = String::new();
+        if helper.read_line(&mut line).unwrap() == 0 {
+            return None;
+        }
+        match serde_json::from_str(&line).unwrap() {
+            ToHelper::Is(_) => {}
+            said => return Some(said),
+        }
+    }
+}
+
+fn ask_as_helper(socket: &Path, question: &FromHelper) -> (BufReader<UnixStream>, Token) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    let line = serde_json::to_string(question).unwrap() + "\n";
+    stream.write_all(line.as_bytes()).unwrap();
+    let limit = Some(Duration::from_secs(20));
+    stream.set_read_timeout(limit).unwrap();
+    let mut helper = BufReader::new(stream);
+    match next(&mut helper) {
+        Some(ToHelper::Keep(token)) => (helper, token),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Makes what the two units need, for `systemd/protocol-v2/test-units.sh`.
@@ -264,10 +310,15 @@ fn repository() -> &'static Path {
 
 #[test]
 fn both_units_are_sandboxed() {
-    for unit in ["alohomora-core.service", "alohomora-network.service"] {
+    // Of 100, which is no protection at all. The core's two capabilities cost it a little.
+    let units = [
+        ("alohomora-core.service", 17),
+        ("alohomora-network.service", 15),
+    ];
+    for (unit, most) in units {
         let output = Command::new("systemd-analyze")
-            // 1.5 of 10, where 10 is no protection at all.
-            .args(["security", "--offline=yes", "--no-pager", "--threshold=15"])
+            .args(["security", "--offline=yes", "--no-pager"])
+            .arg(format!("--threshold={most}"))
             .arg(repository().join("systemd/protocol-v2").join(unit))
             .output()
             .unwrap();
@@ -279,7 +330,7 @@ fn both_units_are_sandboxed() {
 /// The settings that the design rests on. The score above would hardly notice if one went.
 #[test]
 fn the_units_keep_what_the_design_needs() {
-    let required: [(&str, &[&str]); 3] = [
+    let required: [(&str, &[&str]); 4] = [
         (
             "alohomora-core.socket",
             &[
@@ -289,14 +340,24 @@ fn the_units_keep_what_the_design_needs() {
             ],
         ),
         (
+            "alohomora-sudo.socket",
+            &[
+                "ListenStream=/run/alohomora-sudo.sock",
+                "Service=alohomora-core.service",
+                "SocketUser=root",
+                "SocketMode=0600",
+            ],
+        ),
+        (
             "alohomora-core.service",
             &[
+                "Sockets=alohomora-core.socket alohomora-sudo.socket",
                 "Type=notify",
                 "WatchdogSec=60",
                 "LimitMEMLOCK=infinity",
                 "LimitCORE=0",
                 "StateDirectoryMode=0700",
-                "CapabilityBoundingSet=",
+                "CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
                 "NoNewPrivileges=yes",
                 "PrivateNetwork=yes",
                 "RestrictAddressFamilies=AF_UNIX",
@@ -356,9 +417,15 @@ fn the_units_keep_what_the_design_needs() {
 #[test]
 fn nothing_installs_the_new_units() {
     let scripts = fs::read_dir(repository().join("pam")).unwrap();
-    for script in scripts.map(|entry| entry.unwrap().path()) {
+    let scripts = scripts.map(|entry| entry.unwrap().path());
+    for script in scripts.filter(|path| path.is_file()) {
         let text = fs::read_to_string(&script).unwrap();
-        for new in ["protocol-v2", "alohomora-core", "alohomora-network"] {
+        for new in [
+            "protocol-v2",
+            "alohomora-core",
+            "alohomora-network",
+            "alohomora-sudo.",
+        ] {
             assert!(!text.contains(new), "{script:?} mentions {new}");
         }
     }

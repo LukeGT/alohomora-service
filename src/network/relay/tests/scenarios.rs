@@ -15,7 +15,7 @@ use crate::root_core::{
     tests::support::{Sample, TestPhone, OTHER_PHONE, PHONE},
 };
 
-async fn within_time(scenario: impl Future<Output = ()>) {
+pub async fn within_time(scenario: impl Future<Output = ()>) {
     timeout(Duration::from_secs(180), scenario)
         .await
         .expect("it took too long");

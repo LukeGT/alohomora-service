@@ -1,0 +1,6 @@
+# For Protocol v2. NOT INSTALLED BY ANYTHING YET. It goes into /etc/sudoers.d.
+
+# Every sudo is approved by itself: nothing is remembered for the next one.
+Defaults timestamp_timeout=0
+# `sudo -n` asks the phones too. Without this, sudo refuses it before PAM is asked.
+Defaults noninteractive_auth

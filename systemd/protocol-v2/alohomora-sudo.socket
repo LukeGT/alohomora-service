@@ -1,0 +1,15 @@
+# Where sudo's helper asks the root core. Only root can connect. systemd keeps it open while the core is
+# restarted, so that a helper that waits finds the next one: never put it into the core's own directory.
+[Unit]
+Description=Alohomora: socket of the root core for sudo
+
+[Socket]
+ListenStream=/run/alohomora-sudo.sock
+Service=alohomora-core.service
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -81,6 +81,20 @@ impl ProcTree {
         parse_arg_area_moved(&raw)
     }
 
+    /// When it started, in clock ticks since the machine did.
+    pub fn started(&self, pid: u32) -> Option<u64> {
+        self.stat_field(pid, 22)?.parse().ok()
+    }
+
+    /// A field of `stat` by its number in proc(5), from the third on.
+    pub fn stat_field(&self, pid: u32, number: usize) -> Option<String> {
+        let raw = fs::read(self.pid_dir(pid).join("stat")).ok()?;
+        let close = raw.iter().rposition(|&b| b == b')')?;
+        let rest = std::str::from_utf8(&raw[close + 1..]).ok()?;
+        let field = rest.split_whitespace().nth(number.checked_sub(3)?)?;
+        Some(field.to_owned())
+    }
+
     pub fn parent_pid(&self, pid: u32) -> Option<u32> {
         self.entry(pid).map(|e| e.ppid)
     }

@@ -1,5 +1,6 @@
 //! Making a request: its text, and what each phone gets of it (6.1, 6.2). All of it is made once and
-//! never changes, so that a fingerprint that was just given is not wasted.
+//! never changes while this core runs, so that a fingerprint that was just given is not wasted. The
+//! next core makes a new version, with a new key and so a new hash ([`super::claim`]).
 
 use std::{collections::BTreeMap, io::Write, time::Duration};
 
@@ -10,12 +11,12 @@ use alohomora_protocol::{
 use flate2::{write::DeflateEncoder, Compression};
 use prost::Message;
 
-use super::{approval::AnswerKey, clock::unix_time};
+use super::approval::AnswerKey;
 use crate::{
     boundary::{Payload, SignatureBytes},
     root_core::{
         crypto::{self, label},
-        ids::{DeviceId, HostPin, RequestHash},
+        ids::{DeviceId, HostPin, RequestHash, RequestId},
         keys::{Challenge, HostKey, SealedMaster},
         store::Device,
         StoreError,
@@ -90,18 +91,27 @@ pub fn text(bytes: &[u8]) -> Text {
 /// `request_bytes`: serialised here and never again.
 pub struct RequestBytes(Vec<u8>);
 
+/// What stays the same in every version of a request.
+pub struct Lasting {
+    pub id: RequestId,
+    /// When it was first asked, by the clock on the wall.
+    pub created_at: Duration,
+    pub lifetime: Duration,
+}
+
 impl RequestBytes {
     pub fn new(
         requester: Requester,
         action: Action,
-        lifetime: Duration,
+        lasting: &Lasting,
         answer_key: &AnswerKey,
     ) -> Result<Self, MessageError> {
         check_names(&requester, &action)?;
         let mut request = ApprovalRequest {
-            request_id: crypto::random_bytes::<32>()?.to_vec(),
-            created_at_unix_ms: milliseconds(unix_time()),
-            lifetime_ms: u32::try_from(lifetime.as_millis()).map_err(|_| MessageError::TooLarge)?,
+            request_id: lasting.id.as_bytes().to_vec(),
+            created_at_unix_ms: milliseconds(lasting.created_at),
+            lifetime_ms: u32::try_from(lasting.lifetime.as_millis())
+                .map_err(|_| MessageError::TooLarge)?,
             requester: Some(requester),
             answer_key: answer_key.public().to_vec(),
             action: Some(action),
@@ -205,13 +215,13 @@ impl Prepared {
     pub fn new(
         requester: Requester,
         action: Action,
-        lifetime: Duration,
+        lasting: &Lasting,
         host_key: &HostKey,
         devices: &[(DeviceId, Device)],
     ) -> Result<Self, MessageError> {
         let kind = Kind::of(&action);
         let answer_key = AnswerKey::generate()?;
-        let request = RequestBytes::new(requester, action, lifetime, &answer_key)?;
+        let request = RequestBytes::new(requester, action, lasting, &answer_key)?;
         let copies = devices.iter().filter_map(|(id, device)| match device {
             Device::Phone {
                 phone,

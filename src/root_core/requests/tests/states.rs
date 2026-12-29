@@ -5,8 +5,9 @@ use std::time::Duration;
 use alohomora_protocol::{Outcome, Shown};
 
 use super::super::{
+    claim::{Known, Phones},
     clock::BootTime,
-    state::{Effect, Event, RequestNumber, RequestsState, Settings, Status, TooMany},
+    state::{Effect, Event, Origin, RequestNumber, RequestsState, Settings, Status, TooMany},
 };
 use crate::{
     boundary::{ConnectionId, Urgency, WakeId, WakeOutcome},
@@ -47,7 +48,7 @@ impl Run {
 
     fn with(settings: Settings) -> Self {
         Self {
-            state: RequestsState::new(settings),
+            state: RequestsState::new(settings, BootTime::at(Duration::ZERO)),
             now: 0,
             done: Vec::new(),
             told: Vec::new(),
@@ -108,6 +109,8 @@ impl Run {
         self.state.may_ask(uid, at(self.now))?;
         self.step(Event::Asked {
             uid,
+            origin: Origin::New,
+            can_return: false,
             devices: devices.iter().copied().collect(),
             prepared: (),
         });
@@ -491,10 +494,12 @@ fn statuses_say_what_became_of_the_request() {
 
 #[test]
 fn one_lost_push_says_nothing_about_the_other_phone() {
-    let mut state = RequestsState::new(Settings::default());
+    let mut state = RequestsState::new(Settings::default(), BootTime::at(Duration::ZERO));
     state.step(
         Event::Asked {
             uid: ALICE,
+            origin: Origin::New,
+            can_return: false,
             devices: [PHONE, TABLET].into(),
             prepared: (),
         },
@@ -775,4 +780,191 @@ fn a_request_can_be_answered_only_while_it_lives() {
     };
     assert_eq!(waiting(HOUR - 1), Some(request));
     assert_eq!(waiting(HOUR), None);
+}
+
+// ---- After a restart (6.6) ----
+
+impl Run {
+    /// The next core, this long after its start.
+    fn restarted(now: u64, age: u64) -> Self {
+        let mut run = Self::new();
+        run.state = RequestsState::new(Settings::default(), at(now - age));
+        run.now = now;
+        run
+    }
+
+    fn ask_lasting(&mut self, origin: Origin) -> RequestNumber {
+        self.step(Event::Asked {
+            uid: ALICE,
+            origin,
+            can_return: true,
+            devices: [PHONE, TABLET].into(),
+            prepared: (),
+        });
+        self.state.newest()
+    }
+
+    fn take_back(&mut self, asked_at: u64, phones: &[(DeviceId, Known)]) -> RequestNumber {
+        self.ask_lasting(Origin::Returned {
+            asked_at: at(asked_at),
+            phones: phones.iter().copied().collect(),
+        })
+    }
+
+    fn phones(&self) -> Phones {
+        self.state.phones().next().unwrap().1
+    }
+
+    fn woken(&self, phone: DeviceId) -> Vec<u64> {
+        let wakes = self.done.iter().filter_map(|(time, effect)| match effect {
+            Effect::Wake { device, .. } => (*device == phone).then_some(*time),
+            _ => None,
+        });
+        wakes.collect()
+    }
+}
+
+#[test]
+fn a_request_that_comes_back_wakes_only_phones_that_were_not_woken() {
+    for known in [Known::Pushed, Known::Notified, Known::OnScreen] {
+        let mut run = Run::restarted(100, 0);
+        run.take_back(50, &[(PHONE, known)]);
+        run.until(HOUR);
+        assert!(run.woken(PHONE).is_empty(), "{known:?}");
+        assert_eq!(run.woken(TABLET), [101], "{known:?}");
+    }
+}
+
+#[test]
+fn its_hour_counts_from_the_first_time() {
+    let mut run = Run::restarted(100, 0);
+    run.take_back(50, &[(PHONE, Known::Notified)]);
+    // And once more.
+    let mut run = Run::restarted(3000, 0);
+    run.take_back(50, &[(PHONE, Known::Notified)]);
+    run.until(2 * HOUR);
+    assert_eq!(run.outcomes(), [(HOUR + 50, Outcome::Expired)]);
+}
+
+#[test]
+fn what_the_requester_is_told_goes_on() {
+    let both = |known| [(PHONE, known), (TABLET, known)];
+    for (known, expected) in [
+        (Known::Notified, vec![(70, Status::Reached)]),
+        (
+            Known::NotificationsOff,
+            vec![(70, Status::NotificationsOff)],
+        ),
+        (
+            Known::Pushed,
+            vec![(70, Status::Sent), (110, Status::NotReached)],
+        ),
+    ] {
+        let mut run = Run::restarted(70, 0);
+        run.take_back(50, &both(known));
+        run.until(1000);
+        assert_eq!(run.statuses(), expected);
+    }
+}
+
+#[test]
+fn what_a_phone_knows_is_kept_as_it_happens() {
+    let mut run = Run::new();
+    let request = run.ask_lasting(Origin::New);
+    assert_eq!(run.phones(), Phones::new());
+    run.until(1);
+    let mut expected: Phones = [(PHONE, Known::Pushed), (TABLET, Known::Pushed)].into();
+    assert_eq!(run.phones(), expected);
+    run.fetch(1, request, Shown::OnScreen);
+    expected.insert(PHONE, Known::OnScreen);
+    assert_eq!(run.phones(), expected);
+
+    // One that was certainly not sent is still due, also from the next core.
+    let mut run = Run::new();
+    run.firebase = WakeOutcome::NotSent;
+    run.ask_lasting(Origin::New);
+    run.until(30);
+    assert_eq!(run.phones(), Phones::new());
+}
+
+#[test]
+fn coming_back_counts_for_no_limit() {
+    let mut run = Run::restarted(100, 0);
+    for _ in 0..10 {
+        run.take_back(50, &[(PHONE, Known::Notified), (TABLET, Known::Notified)]);
+    }
+    // They still fill the user's places.
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
+    run.end(run.state.newest(), Outcome::Cancelled);
+    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
+}
+
+#[test]
+fn no_list_is_complete_while_requests_may_still_come_back() {
+    let connection = ConnectionId(1);
+    let complete = Effect::SendAllPendingSent(connection);
+    let mut run = Run::restarted(100, 1);
+    let first = run.take_back(50, &[(PHONE, Known::Notified)]);
+    run.step(Event::Connected(connection, PHONE));
+    let second = run.take_back(60, &[(PHONE, Known::Notified)]);
+    let sent = |run: &Run, request| {
+        let sent = run.done.iter().any(|(_, effect)| {
+            matches!(effect, Effect::SendPending { request: sent, .. } if *sent == request)
+        });
+        sent
+    };
+    // The requests themselves do not wait.
+    assert!(sent(&run, first) && sent(&run, second));
+    assert!(run.times_of(&complete).is_empty());
+    run.until(200);
+    assert_eq!(run.times_of(&complete), [102]);
+
+    // Later there is nothing to wait for.
+    let late = ConnectionId(2);
+    run.step(Event::Connected(late, PHONE));
+    assert_eq!(run.times_of(&Effect::SendAllPendingSent(late)), [200]);
+}
+
+#[test]
+fn a_core_that_stops_ends_only_what_cannot_come_back() {
+    let connection = ConnectionId(1);
+    let mut run = Run::new();
+    let lasting = run.ask_lasting(Origin::New);
+    let other = run.ask();
+    run.step(Event::Connected(connection, PHONE));
+    run.done.clear();
+    run.step(Event::Stop);
+    let [(_, ended), (_, disconnect)] = &run.done[..] else {
+        panic!("{:?}", run.done);
+    };
+    assert!(matches!(
+        ended,
+        Effect::Ended { request, outcome: Outcome::Cancelled, .. } if *request == other
+    ));
+    assert_eq!(*disconnect, Effect::Disconnect);
+    // No push goes out any more, although it was due. An answer that is on its way still counts.
+    run.now += 1;
+    run.step(Event::Time);
+    assert_eq!(run.wakes(), []);
+    assert_eq!(run.phones(), Phones::new());
+    run.end(lasting, Outcome::Approved);
+    assert_eq!(run.outcomes().last(), Some(&(1, Outcome::Approved)));
+}
+
+#[test]
+fn a_requester_that_went_away_meanwhile_is_taken_off_the_phone() {
+    let mut run = Run::restarted(100, 0);
+    run.step(Event::Withdrawn([PHONE].into()));
+    assert_eq!(run.times_of(&Effect::Listen), [100]);
+    run.until(HOUR);
+    assert_eq!(run.wakes(), [(140, Urgency::Normal)]);
+    // The phone has time to come and look.
+    assert_eq!(run.times_of(&Effect::Disconnect), [160]);
+
+    // One that is there gets the whole list anyway.
+    let mut run = Run::restarted(100, 0);
+    run.step(Event::Withdrawn([PHONE].into()));
+    run.step(Event::Connected(ConnectionId(1), PHONE));
+    run.until(HOUR);
+    assert_eq!(run.wakes(), []);
 }
