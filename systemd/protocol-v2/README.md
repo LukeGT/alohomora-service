@@ -2,7 +2,9 @@
 
 The package `alohomora` installs these (`packaging/build-deb.sh`). The older daemon has `../alohomora-service.service`.
 
-**To add a unit**, put it here. The package takes every `.service`, `.socket` and `.timer`, and enables those with an `[Install]` section. Give it `ConditionPathExists=/var/lib/alohomora/current/store`, so that it waits for `alohomora setup`. That starts the core, so whatever has to run then belongs in the core's `Wants=`. An upgrade restarts the core and the network process and nothing else: see `packaging/postinst`.
+**To add a unit**, put it here. The package takes every `.service`, `.socket` and `.timer`, and enables those with an `[Install]` section. Give it `ConditionPathExists=/var/lib/alohomora/current/store`, so that it waits for `alohomora setup`. That starts the core, so whatever has to run then belongs in the core's `Wants=`. An upgrade restarts the core, the network process and the go-between, and nothing else: see `packaging/postinst`. The program that a unit starts belongs in `/usr/lib/alohomora`, and the package finds it there by itself. A template is not enabled: whoever makes an instance of it does that.
+
+**Whose programs may ask** is chosen by `alohomora programs on [--user NAME]`, as soon as `alohomora-programs.socket` is here. The first `alohomora setup` does it for whoever ran it with sudo, unless the bus would start another keyring. It writes the drop-in with `SocketUser=` and enables `alohomora-programs@UID.service`. It also keeps gnome-keyring from taking `org.freedesktop.secrets` while the go-between is away, for this user only: with files for the same names in `~/.local/share/dbus-1/services`, and with `ConditionUser=` drop-ins in `/etc/systemd/user`. `alohomora programs off` and the removal of the package take all of that back.
 
 | File | What it is |
 | --- | --- |

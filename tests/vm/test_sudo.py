@@ -27,6 +27,25 @@ ONLY = sys.argv[1:]
 BACKUP = "backup of the tests"
 
 
+def is_classic():
+    """The sudo of Ubuntu 24.04 and Debian 13, and not sudo-rs. It holds Ctrl+C back while PAM runs, and asks for
+    the password first, which takes another one. SIGTERM and SIGHUP it notes, and ends when PAM has."""
+    return run("sudo", "--version").startswith("Sudo version")
+
+
+def interrupted(sudo, seconds=20):
+    """Ctrl+C until it has ended. Returns its exit status."""
+    sudo.types("\x03")
+    if is_classic():
+        for _ in range(3):
+            time.sleep(0.5)
+            try:
+                sudo.types("\x03")
+            except OSError:
+                break
+    return sudo.ends(seconds)
+
+
 def install():
     install_package()
     phone_in_place_of_the_network()
@@ -140,7 +159,8 @@ def non_interactive():
         assert sudo.ends() != 0
         print("   ", repr(sudo.shown))
         assert sudo.shown.startswith(f"{waiting}{end}Alohomora: denied{end}"), sudo.shown
-        assert "assword" not in sudo.shown, sudo.shown
+        # The older sudo says that of itself, and asks for none.
+        assert "assword" not in sudo.shown.replace("sudo: a password is required", ""), sudo.shown
         equal(len(events("request", sudo.since)), 1)
     nothing_is_left()
 
@@ -203,8 +223,7 @@ def files_of_the_user():
         the_phone("approve")
         sudo.shows("Alohomora: refused, something changed after you were asked. Use your password or backup password.")
         equal(sudo.outcome(request), "REFUSED")
-        sudo.types("\x03")
-        assert sudo.ends() != 0
+        assert interrupted(sudo) != 0
         assert "second" not in sudo.shown
         script.unlink()
 
@@ -285,8 +304,7 @@ def scripts_may_not_change():
             if hostile:
                 equal(sudo.outcome(request), "REFUSED")
                 sudo.shows("something changed after you were asked")
-                sudo.types("\x03")
-                sudo.ends()
+                interrupted(sudo)
                 assert "second" not in sudo.shown, sudo.shown
             else:
                 equal(sudo.ends(), 0)
@@ -317,7 +335,8 @@ def the_command_as_typed():
             # It is still the user's to approve, and then runs.
             the_phone("approve")
             sudo.ends()
-            assert "hostile" in sudo.shown or "refused" in sudo.shown, sudo.shown
+            # The older sudo runs whatever the name means by then, which the request said may change.
+            assert "hostile" in sudo.shown or "refused" in sudo.shown or is_classic(), sudo.shown
         print(f"    {command}: another program than the one that ran was found {won} times of 10")
         assert won, "the attack itself does not work any more"
     # The same with a program that is gone when the helper looks: one that was found first in a
@@ -349,8 +368,7 @@ def the_command_as_typed():
     request = sudo.request()
     equal(request["changeable"], [f"{HOME}/later.sh"])
     sudo.shows("reached your phone")
-    sudo.types("\x03")
-    sudo.ends()
+    interrupted(sudo)
     # A name that is certain is shown as what it is.
     the_phone("approve")
     sudo = Sudo("sudo id -u")
@@ -383,15 +401,14 @@ def either_password():
     # It is for one sudo.
     sudo = types_password(BACKUP, "sudo true; sudo id -u")
     sudo.shows("Press Enter for password: ")
-    sudo.types("\x03")
-    sudo.ends()
+    interrupted(sudo)
     the_phone("away")
     equal(types_password(BACKUP).ends(), 0)
     sudo = Sudo("sudo -n id -u")
     time.sleep(1)
     os.kill(processes("sudo")[0], signal.SIGINT)
     sudo.ends()
-    assert "assword" not in sudo.shown, sudo.shown
+    assert "assword" not in sudo.shown.replace("sudo: a password is required", ""), sudo.shown
     linux_password(PASSWORD)
     log = run("journalctl", "-b", "--no-pager")
     assert BACKUP not in log and "The backup password approved" in log
@@ -443,7 +460,23 @@ def the_command_beside_sudo():
 
 def ends_with_sudo():
     the_phone("hold")
-    for how in ("ctrl-c", signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+    noted = (signal.SIGTERM, signal.SIGHUP) if is_classic() else ()
+    for how in noted:
+        # The request stays until somebody answers it. Approving it runs nothing.
+        the_phone("hold")
+        sudo = Sudo("sudo touch /root/ran; echo after")
+        request = sudo.request()
+        sudo.shows("reached your phone")
+        os.kill(processes("sudo")[0], how)
+        time.sleep(1)
+        equal([e for e in events("settled", sudo.since) if e["hash"] == request["hash"]], [])
+        the_phone("approve")
+        sudo.ends()
+        nothing_is_left()
+        assert not os.path.exists("/root/ran")
+    the_phone("hold")
+    everything = ("ctrl-c", signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)
+    for how in (how for how in everything if how not in noted):
         sudo = Sudo("sudo touch /root/ran; echo after")
         request = sudo.request()
         sudo.shows("reached your phone")
@@ -452,9 +485,12 @@ def ends_with_sudo():
             sudo.types("\x03")
         else:
             os.kill(processes("sudo")[0], how)
-        nothing_is_left()
-        took = time.monotonic() - start
         equal(sudo.outcome(request), "CANCELLED")
+        took = time.monotonic() - start
+        if is_classic() and how != signal.SIGKILL:
+            sudo.asks()
+            sudo.types("\x03")
+        nothing_is_left()
         sudo.ends()
         print(f"    {how}: {took * 1000:.0f} ms, {sudo.shown!r}")
         assert took < 1
@@ -515,8 +551,7 @@ def interrupted_during_the_restart():
     time.sleep(0.5)
     core("killed")
     sudo.shows("restarting")
-    sudo.types("\x03")
-    sudo.ends(2)
+    interrupted(sudo, 2)
     nothing_is_left()
     # The phone is told that it is over, without an alert.
     before = len(log())
@@ -549,8 +584,7 @@ def stopped_for_good():
     sudo.asks()
     sudo.types(BACKUP + "\n")
     sudo.shows("try again")
-    sudo.types("\x03")
-    assert sudo.ends() != 0
+    assert interrupted(sudo) != 0
 
     # From the start.
     start = time.monotonic()

@@ -55,7 +55,7 @@ Maintainer: Luke Tsekouras <LukeGT@users.noreply.github.com>
 Homepage: https://github.com/LukeGT/alohomora-service
 Installed-Size: $(du -k -s "${root}/usr" | cut -f1)
 Depends: libc6 (>= 2.39), libgcc-s1, libpam-modules, systemd (>= 255), init-system-helpers
-Recommends: sudo, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-rc0t64, libtss2-tcti-device0t64
+Recommends: sudo, dbus-user-session, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-rc0t64, libtss2-tcti-device0t64
 Section: admin
 Priority: optional
 Description: approve sudo with your phone

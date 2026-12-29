@@ -4,7 +4,9 @@ set -e
 if [ "$1" = remove ]; then
     # If this fails, nothing is removed: sudo's files would still name what is gone.
     alohomora sudo off
+    # Another keyring may have the name on the bus again. A version without the go-between has nothing to do.
+    [ ! -e /usr/lib/systemd/system/alohomora-programs.socket ] || alohomora programs off
     if [ -d /run/systemd/system ]; then
-        systemctl stop @UNITS@ alohomora-undo.timer 'alohomora-programs@*.service'
+        systemctl stop @UNITS@ alohomora-undo.timer
     fi
 fi

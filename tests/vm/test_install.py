@@ -19,8 +19,8 @@ import sys
 import time
 
 from common import (
-    FILES, PACKAGE, PASSWORD, PHONE, SOCKETS, STAND_IN, STATE, Sudo, alohomora, equal, events, install_package,
-    linux_password, only_in_a_throwaway_machine, phone_in_place_of_the_network, run, the_phone,
+    FILES, HOME, PACKAGE, PASSWORD, PHONE, SOCKETS, STAND_IN, STATE, USER, Sudo, alohomora, as_user, equal, events,
+    install_package, linux_password, only_in_a_throwaway_machine, phone_in_place_of_the_network, run, the_phone,
     types_password, wait_until,
 )
 
@@ -29,6 +29,8 @@ BACKUP = "Lamp river cloud basket  window pencil"
 PAM = [pathlib.Path("/etc/pam.d/sudo"), pathlib.Path("/etc/pam.d/sudo-i")]
 SUDOERS = pathlib.Path("/etc/sudoers.d/zz-alohomora")
 TRIAL = STATE.parent / "sudo-trial"
+SECRETS = "org.freedesktop.secrets"
+KEYRING_NAMES = [SECRETS, "org.gnome.keyring", "org.freedesktop.impl.portal.Secret"]
 ORIGINAL = FILES / "original"
 POWER_CUT = 75
 
@@ -302,6 +304,129 @@ def off_and_on_again():
     sudo_asks_the_phone()
 
 
+def left_of_the_go_between():
+    homes = [pathlib.Path("/home", user, ".local/share/dbus-1/services") for user in (USER, CLOUD)]
+    left = [file for place in [pathlib.Path("/etc/systemd"), *homes] for file in place.rglob("*")]
+    ours = lambda file: file.is_file() and "lohomora" in file.read_text() and file != STAND_IN
+    # Enabling a unit makes links, of which only the go-between's belong to a user.
+    return [str(file) for file in left if ("programs@" in file.name if file.is_symlink() else ours(file))]
+
+
+def another_keyring(uid, answers):
+    """gnome-keyring, if `run.py` was given it. It may never have the name while programs ask Alohomora."""
+    if (FILES / "keyring.tar").exists():
+        (FILES / "keyring").mkdir()
+        run("tar", "-x", "-C", FILES / "keyring", "-f", FILES / "keyring.tar")
+        environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        run("dpkg", "--install", *(FILES / "keyring").glob("*.deb"), env=environment)
+    else:
+        return print("    without gnome-keyring")
+    theirs = run("sh", "-c", "dpkg -V gnome-keyring; ls -lR /usr/share/dbus-1 /usr/lib/systemd/user | md5sum")
+    session = [*as_user(USER), "env", f"HOME={HOME}", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+               f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"]
+
+    def calls(name=SECRETS):
+        """What a program sees: the name of the program that answers, or the error."""
+        ask = ["busctl", "--user", "--timeout=5", "call", name, "/org/freedesktop/secrets", "org.freedesktop.DBus.Peer", "Ping"]
+        end = subprocess.run([*session, *ask], text=True, capture_output=True)
+        return who() if end.returncode == 0 else "error"
+
+    def who():
+        ask = [*session, "busctl", "--user", "status", SECRETS]
+        said = subprocess.run(ask, text=True, capture_output=True).stdout
+        return next((line[5:] for line in said.splitlines() if line.startswith("Comm=")), "nobody")
+
+    ends = lambda: subprocess.run(["pkill", "-u", USER, "gnome-keyring"]) and wait_until(lambda: who() == "nobody", "its end")
+    # A bus that started without that directory does not see it by itself.
+    run(*session, "busctl", "--user", "call", "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ReloadConfig")
+    # So it would be: anybody who asks gets an empty keyring.
+    for name in KEYRING_NAMES:
+        calls(name)
+        wait_until(lambda: who() == "gnome-keyring-d", f"gnome-keyring, started for {name}")
+        # One that runs keeps the name, and is named.
+        says("another keyring that is running (gnome-keyring-d", "programs", "on", "--user", USER, status=1)
+        equal(left_of_the_go_between(), [])
+        ends()
+    says("Note: they don't get any from the other keyring", "programs", "on", "--user", USER)
+    unit = f"alohomora-programs@{uid}.service"
+    wait_until(answers, "the go-between")
+    equal(calls(), "alohomora-progr")
+
+    def never_the_other():
+        for name in KEYRING_NAMES:
+            equal(calls(name), "error")
+        # As PAM does at a login, and the unit for a desktop.
+        subprocess.run([*session, "systemctl", "--user", "start", "gnome-keyring-daemon.socket", "gnome-keyring-daemon.service"], capture_output=True)
+        # It takes its names one after the other.
+        time.sleep(1)
+        equal(who(), "nobody")
+    run("systemctl", "stop", unit)
+    never_the_other()
+    print("    stopped: an error")
+    run("systemctl", "start", unit)
+    wait_until(answers, "the go-between")
+    seen = set()
+    for _ in range(3):
+        run("systemctl", "kill", "--signal=KILL", unit)
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            seen.add(calls())
+        wait_until(answers, "the go-between")
+    assert seen <= {"error", "nobody", "alohomora-progr"} and "alohomora-progr" in seen, seen
+    print("    crashed:", sorted(seen))
+    # A login, with the go-between held back.
+    run("systemctl", "disable", "--now", unit)
+    run("systemctl", "restart", f"user@{uid}.service")
+    equal(answers(), False)
+    never_the_other()
+    print("    not yet started after a login: an error")
+    run("systemctl", "enable", unit)
+    run("systemctl", "restart", f"user@{uid}.service")
+    wait_until(answers, "the go-between after a login")
+    # Another user keeps theirs, and so does this one afterwards.
+    says("no program can ask", "programs", "off")
+    equal(left_of_the_go_between(), [])
+    equal(calls(), "gnome-keyring-d")
+    ends()
+    equal(run("sh", "-c", "dpkg -V gnome-keyring; ls -lR /usr/share/dbus-1 /usr/lib/systemd/user | md5sum"), theirs)
+
+
+def whose_programs_ask():
+    if not pathlib.Path("/usr/lib/systemd/system/alohomora-programs.socket").exists():
+        return print("    this package has no go-between for programs")
+
+    def uid(user):
+        return pwd.getpwnam(user).pw_uid
+
+    def answers(user):
+        """Whether the go-between has the name on that user's bus."""
+        bus = f"--address=unix:path=/run/user/{uid(user)}/bus"
+        ask = [*as_user(user), "busctl", bus, "status", "org.freedesktop.secrets"]
+        said = subprocess.run(ask, text=True, capture_output=True).stdout
+        return "Comm=alohomora-progr" in said
+
+    # `setup` chose who ran it, who is not there yet.
+    equal(run("stat", "-c", "%U", "/run/alohomora-programs.sock"), f"{CLOUD}\n")
+    run("loginctl", "enable-linger", CLOUD, USER)
+    wait_until(lambda: answers(CLOUD), "the go-between of the user who ran setup")
+    says(f"those of user {uid(CLOUD)} can ask", "doctor", status=1)
+    says(f"Programs of {USER} can now ask", "programs", "on", "--user", USER)
+    wait_until(lambda: answers(USER), "the go-between of the other user")
+    equal(answers(CLOUD), False)
+    equal(run("stat", "-c", "%U", "/run/alohomora-programs.sock"), f"{USER}\n")
+    says("Programs of root cannot ask", "programs", "on", "--user", "root", status=1)
+    says("no program can ask", "programs", "off")
+    equal(answers(USER), False)
+    # Everything is as before, also in the home directory and for the user's own systemd.
+    equal(left_of_the_go_between(), [])
+    another_keyring(uid(USER), lambda: answers(USER))
+    says(f"Programs of {CLOUD} can now ask", "programs", "on", "--user", CLOUD)
+    wait_until(lambda: answers(CLOUD), "the go-between")
+    # sudo still works after all these restarts.
+    the_phone("approve")
+    sudo_asks_the_phone()
+
+
 def removing_and_installing_again():
     the_phone("approve")
     sudo = Sudo("sudo -n apt-get remove -y alohomora", terminal=False, user=CLOUD)
@@ -312,6 +437,7 @@ def removing_and_installing_again():
     said = subprocess.run(["apt-get", "purge", "-y", "alohomora"], text=True, capture_output=True)
     assert "still in /var/lib/alohomora" in said.stderr + said.stdout, said
     assert (STATE / "store").exists()
+    equal(left_of_the_go_between(), [])
     install_package()
     phone_in_place_of_the_network()
     run("systemctl", "restart", "alohomora-core.service", "alohomora-network.service")
@@ -359,7 +485,7 @@ ALL = [
     installing_changes_nothing, setting_up, what_is_in_the_way_is_said, a_trial_ends_by_itself,
     only_the_phone_ends_a_trial, every_way_into_sudo, without_the_daemon, without_the_relay,
     an_upgrade_with_a_request_waiting, an_upgrade_that_does_not_start, off_and_on_again,
-    removing_and_installing_again, without_a_linux_password, a_file_that_is_not_understood,
+    whose_programs_ask, removing_and_installing_again, without_a_linux_password, a_file_that_is_not_understood,
 ]
 
 

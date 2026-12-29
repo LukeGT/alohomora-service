@@ -59,7 +59,7 @@ pub fn prepare(caller: Option<&str>) -> Result<String, ToolError> {
             note = WITHOUT_TPM.to_owned();
         }
         if let Some(user) = caller.filter(|_| programs::is_there()) {
-            match programs::choose(user) {
+            match programs::choose_if_there_is_no_other(user) {
                 Ok(uid) => asks = Some(uid),
                 Err(why) => note += &format!("Note: {why}\n"),
             }

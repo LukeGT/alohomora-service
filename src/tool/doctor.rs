@@ -133,6 +133,12 @@ fn whose_programs(report: &mut Report) -> Result<(), ToolError> {
         return Ok(());
     }
     match programs::chosen()? {
+        Some(uid) if programs::is_running(uid) == Some(false) => {
+            let text = format!(
+                "none gets its secrets now. See: sudo journalctl -u alohomora-programs@{uid} -n 20"
+            );
+            report.says(Mark::Wrong, "Programs", &text);
+        }
         Some(uid) => {
             let text = format!("those of user {uid} can ask for their secrets");
             report.says(Mark::Good, "Programs", &text);
