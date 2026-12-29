@@ -396,6 +396,9 @@ def power_cuts():
         phase, step = "on", 0
     else:
         phase, step = PROGRESS.read_text().split()
+        # The simulated phone does not sync what it writes, so this can be full of zeros.
+        (PHONE / "log").unlink(missing_ok=True)
+        run("systemctl", "restart", "alohomora-network.service")
         step = int(step)
         # Whoever is let in finds either the one or the other.
         wait_until(lambda: not TRIAL.exists(), "the undoing", 1)

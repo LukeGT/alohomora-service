@@ -35,6 +35,8 @@ def install():
     rules.chmod(0o440)
     linux_password(PASSWORD)
     os.chmod(HOME, 0o700)
+    # Some images keep root from writing to a user's file in /tmp, which the tests do.
+    run("sysctl", "-w", "fs.protected_regular=0")
 
     # A store with a phone, without a pairing.
     STATE.mkdir(parents=True, mode=0o700)
