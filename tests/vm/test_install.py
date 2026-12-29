@@ -394,6 +394,8 @@ def another_keyring(uid, answers):
 def whose_programs_ask():
     if not pathlib.Path("/usr/lib/systemd/system/alohomora-programs.socket").exists():
         return print("    this package has no go-between for programs")
+    if not pathlib.Path("/usr/lib/systemd/user/dbus.socket").exists():
+        return print("    this machine has no session bus")
 
     def uid(user):
         return pwd.getpwnam(user).pw_uid

@@ -49,9 +49,10 @@ def run(*command, **options):
 
 def install_package(package=PACKAGE):
     environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-    # There is no network to get what it recommends from. For a TPM, `run.py` can be given that.
-    if libraries := list(FILES.glob("libtss2-*.deb")):
-        run("dpkg", "--install", *libraries)
+    # There is no network to get what it recommends from: libraries for a TPM, and on Debian the session bus.
+    # `run.py` can be given that.
+    if recommended := [file for file in FILES.glob("*.deb") if file != PACKAGE]:
+        run("dpkg", "--install", *recommended)
     options = ["-y", "--reinstall", "--allow-downgrades", "--no-install-recommends"]
     return run("apt-get", "install", *options, package, env=environment)
 
