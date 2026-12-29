@@ -10,8 +10,8 @@
 //! - the command behind `env`, `timeout` and the like;
 //! - files that some variables name, such as `BASH_ENV`.
 //!
-//! **Where an option is not known, every file among the arguments counts**, because any of them could
-//! be the script.
+//! **Where an option is not known, or programs differ in how they read one, every file among the
+//! arguments counts**, because any of them could be the script.
 //!
 //! **Everything else is not found**: code in the arguments (`bash -c`, `python -c`) and what it names,
 //! modules (`python -m`), a `Makefile`, a configuration file that names a command, files that a script
@@ -32,6 +32,8 @@ const DEEPEST: usize = 8;
 ///
 /// In `flags`, `attached` and `next`, each letter is an option.
 struct Options {
+    /// What an option can begin with.
+    signs: &'static [char],
     /// They have no value.
     flags: &'static str,
     long_flags: &'static [&'static str],
@@ -48,6 +50,7 @@ struct Options {
 }
 
 const NONE: Options = Options {
+    signs: &['-'],
     flags: "",
     long_flags: &[],
     attached: "",
@@ -68,6 +71,7 @@ const INTERPRETERS: &[Interpreter] = &[
     Interpreter {
         names: &["bash", "dash", "sh"],
         options: Options {
+            signs: &['-', '+'],
             flags: "abefhiklmnprstuvxBCEHPT",
             long_flags: &[
                 "login",
@@ -88,6 +92,7 @@ const INTERPRETERS: &[Interpreter] = &[
     Interpreter {
         names: &["ash", "fish", "ksh", "mksh", "zsh"],
         options: Options {
+            signs: &['-', '+'],
             code: &["c"],
             ..NONE
         },
@@ -313,7 +318,7 @@ impl Options {
         if let Some(long) = text.strip_prefix("--") {
             return self.long(long, rest);
         }
-        match text.strip_prefix(['-', '+']) {
+        match text.strip_prefix(self.signs) {
             Some(letters) if !letters.is_empty() => self.short(letters, rest),
             _ => Read::Plain,
         }
@@ -481,12 +486,28 @@ impl Runs<'_> {
     fn wrapped(&mut self, wrapper: &Wrapper, arguments: &[Vec<u8>], depth: usize) {
         let mut rest = arguments.iter();
         let mut own = wrapper.own;
+        let start = self.working.clone();
+        // After `--` or an argument that is no option, there are no more.
+        let mut has_options = true;
         while let Some(argument) = rest.next() {
+            if !has_options && argument.starts_with(b"-") {
+                // Some versions take it for an option, and others for the command.
+                return self.all(arguments);
+            }
+            if argument == b"-" && wrapper.names == ["env"] {
+                // As `-i`.
+                has_options = false;
+                continue;
+            }
             let options = match wrapper.options.read(argument, &mut rest) {
                 Read::Options(options) => options,
-                Read::End => continue,
+                Read::End => {
+                    has_options = false;
+                    continue;
+                }
                 Read::NotKnown => return self.all(arguments),
                 Read::Plain => {
+                    has_options = false;
                     let assignment = std::str::from_utf8(argument).ok();
                     let assignment = assignment.and_then(|text| text.split_once('='));
                     match assignment.filter(|_| wrapper.names == ["env"]) {
@@ -506,6 +527,10 @@ impl Runs<'_> {
                     "S" | "split-string" => {
                         // Its quotes and variables are not worked out.
                         if value.iter().any(|byte| b"'\"\\$#".contains(byte)) {
+                            let is_between =
+                                |byte: &u8| byte.is_ascii_whitespace() || b"'\"\\".contains(byte);
+                            let words = value.split(is_between).filter(|word| !word.is_empty());
+                            self.all(&words.map(<[u8]>::to_vec).collect::<Vec<_>>());
                             return self.all(arguments);
                         }
                         let words = value.split(u8::is_ascii_whitespace);
@@ -513,7 +538,10 @@ impl Runs<'_> {
                         let all: Vec<_> = words.chain(rest.cloned()).collect();
                         return self.wrapped(wrapper, &all, depth);
                     }
-                    "C" | "chdir" => self.working.push(OsStr::from_bytes(&value)),
+                    "C" | "chdir" => {
+                        // Only the last one counts.
+                        self.working = start.join(OsStr::from_bytes(&value));
+                    }
                     _ => {}
                 }
             }
@@ -549,6 +577,10 @@ impl Runs<'_> {
                     Some(script) => return self.named(script),
                     None => break,
                 },
+                // Most shells take it as `--`, and other programs as their input.
+                Read::Plain if argument == b"-" && kind.options.signs.contains(&'+') => {
+                    return self.all(arguments)
+                }
                 Read::Plain if kind.begins_with_code => return,
                 Read::Plain => return self.named(argument),
             }
@@ -621,13 +653,21 @@ mod tests {
             ("perl -ne print data", &[]),
             ("sed -i s/x/y/ data", &[]),
             ("sed -f a data", &["a"]),
-            ("env X=1 -u Y ./a data", &["a"]),
+            ("env -u Y X=1 ./a data", &["a"]),
             ("env -u Y BASH_ENV=b bash a", &["b", "a"]),
             ("env LD_PRELOAD=a:b true", &["a", "b"]),
+            ("env - ./a data", &["a"]),
+            ("env -u Y - X=1 bash a data", &["a"]),
+            ("env -S - ./a data", &["a"]),
+            ("env -- X=1 ./a data", &["a"]),
+            ("env -C /usr -C . ./a data", &["a"]),
             ("timeout -k 5 10 bash a data", &["a"]),
+            ("timeout -- 5 ./a data", &["a"]),
             ("nice -n5 nohup ./a", &["a"]),
             ("./script data", &["script", "python3", "script"]),
             ("./by-env data", &["by-env", "by-env"]),
+            // Only shells have options with a plus.
+            ("python3 +x a", &["+x"]),
             // Not found, as the specification says.
             ("bash -c ./a", &[]),
             ("bash -lc ./a", &[]),
@@ -654,12 +694,22 @@ mod tests {
             "perl -0x41ne a data",
             "env --new a data",
             "env -S 'a' data",
+            "env - - a data",
+            "env X=1 - a data",
+            "env X=1 -u a data",
+            "env - -u a data",
+            "env -- - a data",
             "timeout -Z 5 a data",
+            "timeout 5 -k a data",
+            "nice -- -n a data",
+            "bash - a data",
+            "sh -x - a data",
+            "zsh - a data",
+            "zsh +x a data",
         ] {
             let (files, reads_input) = runs(line);
             for name in ["a", "data"] {
-                let is_there = files.iter().any(|file| file == name);
-                assert!(is_there || line.contains("'a'"), "{line}: {files:?}");
+                assert!(files.iter().any(|file| file == name), "{line}: {files:?}");
             }
             assert!(reads_input, "{line}");
         }
@@ -671,6 +721,7 @@ mod tests {
             "./gone data",
             "bash gone data",
             "env -C . ./gone",
+            "env - ./gone",
             "nice perl -w gone",
         ] {
             assert_eq!(runs(line).0, ["gone"], "{line}");

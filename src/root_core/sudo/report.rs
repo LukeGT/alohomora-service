@@ -129,7 +129,12 @@ pub fn is_still(channel: &UnixStream, seen: &[u8; SEEN]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    use alohomora_protocol::OmittedArguments;
 
     use super::*;
     use crate::root_core::requests::text;
@@ -154,6 +159,63 @@ mod tests {
         sudo.argv.push(text(b"more"));
         let message = sudo.encode_to_vec();
         assert!(Report { message, ..report }.check().is_err());
+    }
+
+    /// The arguments that are sent are the same in all of these.
+    #[test]
+    fn another_list_with_the_same_ends_is_refused() {
+        let names = (0..20_000).map(|number| format!("file-{number}.log"));
+        // It waits for its input, which ends with this test.
+        let mut process = Command::new("sh")
+            .args(["-c", "read line", "sh"])
+            .args(names)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let own = loop {
+            // Empty until the program has started.
+            let own = list(&std::fs::read(format!("/proc/{}/cmdline", process.id())).unwrap());
+            if own.len() > 20_000 {
+                break own;
+            }
+            std::thread::yield_now();
+        };
+        let (argv, omitted) = shorten(&own);
+        let omitted = omitted.unwrap();
+        let is_accepted = |omitted_arguments: Option<OmittedArguments>| {
+            let sudo = Sudo {
+                argv: argv.clone(),
+                omitted_arguments,
+                ..load(&self::own().message).unwrap()
+            };
+            let report = Report {
+                sudo: process.id(),
+                message: sudo.encode_to_vec(),
+                seen: [0; SEEN],
+                disguises: Vec::new(),
+            };
+            report.check().is_ok()
+        };
+        let accepts_list = |change: fn(&mut Vec<Vec<u8>>)| {
+            let mut other = own.clone();
+            change(&mut other);
+            let (sent, omitted) = shorten(&other);
+            assert_eq!(sent, argv);
+            is_accepted(omitted)
+        };
+        assert!(accepts_list(|_| ()));
+        assert!(!accepts_list(|list| list[10_000][0] = b'x'), "changed");
+        assert!(
+            !accepts_list(|list| list.insert(10_000, b"x".into())),
+            "longer"
+        );
+        assert!(!accepts_list(|list| drop(list.remove(10_000))), "shorter");
+        // The right hash with another count, and nothing about what is missing.
+        let count = omitted.count - 1;
+        assert!(!is_accepted(Some(OmittedArguments { count, ..omitted })));
+        assert!(!is_accepted(None));
+        drop(process.stdin.take());
+        process.wait().unwrap();
     }
 
     #[test]
