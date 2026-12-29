@@ -604,3 +604,26 @@ async fn after_the_list(hostile: &mut Hostile) -> Body {
         }
     }
 }
+
+#[tokio::test]
+async fn a_core_that_stops_first_says_how_the_storing_ended() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    let question = Question {
+        action: Action::SetBackupPassword(SetBackupPassword {}),
+        ..sudo()
+    };
+    let (ticket, shows) = hostile.asked(question).await;
+    let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
+    hostile.say(PHONES_CONNECTION, answer).await;
+    let Ended::Approved(Approval::NewPassword(_, _, unstored)) = ticket.ended().await else {
+        panic!("not approved");
+    };
+    hostile.requests.stop().await;
+    // It has heard of the stop before it hears of the storing.
+    assert!(hostile.requests.list().await.is_err());
+    unstored.stored();
+    assert_eq!(hostile.outcome().await, Outcome::Approved);
+    let disconnect = ToNetwork::Command(Command::Disconnect);
+    while hostile.next().await != disconnect {}
+}

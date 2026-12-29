@@ -12,7 +12,8 @@
 //! | [`Task::Phone`], with the backup password | `Phone` → `Code` → `NewPhone` → `Paired` |
 //! | [`Task::BackupPassword`] | `Password` → `PasswordSet` |
 //!
-//! Every step can be followed by `Failed`.
+//! Every step can be followed by `Failed`. If the disk fails while something is stored, `Unconfirmed`
+//! may come before the last one, until the disk tells which one it is ([`Tasks::progress`]).
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -85,6 +86,15 @@ pub enum Step {
     },
     PasswordSet {
         note: Option<String>,
+    },
+    /// The disk failed, so that nobody can say whether the new device counts.
+    Unconfirmed {
+        id: DeviceId,
+        why: String,
+        /// The name of the phone that the new one replaces.
+        replaces: Option<String>,
+        /// How it ended if the device does count. It is `Failed` if not.
+        if_stored: Box<Step>,
     },
     /// Why, for the user.
     Failed(String),
@@ -246,6 +256,14 @@ impl Tasks {
                 )),
                 Ok(Replaced::OneOf(ids)) => ids_to_look_at(&ids),
                 Err(error @ StoreError::NotReplaced { .. }) => Some(error.to_string()),
+                Err(StoreError::DeviceUnconfirmed { device, cause }) => {
+                    return Ok(Step::Unconfirmed {
+                        id: device,
+                        why: cause.to_string(),
+                        replaces: None,
+                        if_stored: Box::new(Step::PasswordSet { note: None }),
+                    })
+                }
                 Err(error) => return Err(error.to_string()),
             };
                 Ok(Step::PasswordSet { note })
@@ -275,12 +293,31 @@ impl Tasks {
         answer.await.unwrap_or(CodeAnswer::NotNow)
     }
 
-    /// `None` if nothing was started since the core started.
-    pub async fn progress(&self) -> Option<(Task, Progress)> {
-        let running = self.0.lock().await;
-        let Running { task, progress, .. } = running.as_ref()?;
-        let progress = progress.borrow().clone();
-        Some((*task, progress))
+    /// `None` if nothing was started since the core started. What was [`Step::Unconfirmed`] is looked
+    /// at again, and stays decided once it is.
+    pub async fn progress<D: Disk + Send + Sync + 'static>(
+        &self,
+        store: &Arc<Store<D>>,
+    ) -> Option<(Task, Progress)> {
+        let mut running = self.0.lock().await;
+        let Running { task, progress, .. } = running.as_mut()?;
+        let now = progress.borrow().clone();
+        let Step::Unconfirmed {
+            id, why, if_stored, ..
+        } = &now.step
+        else {
+            return Some((*task, now));
+        };
+        let (store, id) = (store.clone(), *id);
+        let step = match apart(move || store.confirm_device(&id)).await {
+            Ok(true) => Step::clone(if_stored),
+            Ok(false) => Step::Failed(why.clone()),
+            Err(_) => return Some((*task, now)),
+        };
+        let decided = Progress { step, until: None };
+        // The task has ended, so nobody tells anything more.
+        *progress = watch::channel(decided.clone()).1;
+        Some((*task, decided))
     }
 }
 

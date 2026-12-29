@@ -1099,3 +1099,16 @@ fn a_phone_that_left_while_it_was_stored_is_told_to_look() {
     assert_eq!(run.wakes(), [(50, Urgency::Normal)]);
     assert_eq!(run.times_of(&Effect::Disconnect), [10 + MINUTE]);
 }
+
+#[test]
+fn a_phone_that_is_removed_while_it_is_stored_is_left_alone() {
+    let mut run = Run::new();
+    let request = run.ask();
+    run.fetch(1, request, Shown::Notified);
+    run.step(Event::Storing(request));
+    run.step(Event::Removed(PHONE));
+    run.step(Event::Stored(request, Outcome::Approved, PHONE));
+    run.until(HOUR);
+    assert_eq!(run.outcomes(), [(0, Outcome::Approved)]);
+    assert_eq!(run.wakes(), []);
+}

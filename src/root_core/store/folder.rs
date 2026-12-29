@@ -771,8 +771,8 @@ impl<D: Disk> Folder<'_, D> {
         self.write_device_file(keys, new, device, &replacement_name(new, old))
     }
 
-    /// Without an error, it is certain to be there after a power cut. After one, a device that is new
-    /// does not count, unless the disk takes no change any more, not even that.
+    /// Without an error, it is certain to be there after a power cut. After one it does not count,
+    /// neither now nor then, unless that is [`StoreError::DeviceUnconfirmed`].
     fn write_device_file(
         &self,
         keys: &HostKeys,
@@ -784,13 +784,54 @@ impl<D: Disk> Folder<'_, D> {
         let directory = self.directory(Kind::Devices);
         let exists = self.disk.exists(&directory, name);
         let is_new = !exists.map_err(about(&directory, name))?;
-        let written = disk::write_atomically(self.disk, &directory, name, &record);
-        if written.is_err() && is_new {
-            // Its name may be there, and only not confirmed. The first error is the one to report.
-            let _ = disk::remove_if_there(self.disk, &directory, name)
-                .and_then(|_| self.sync_devices());
+        let Err(cause) = disk::write_atomically(self.disk, &directory, name, &record) else {
+            return Ok(());
+        };
+        let is_there = match self.disk.read(&directory, name) {
+            Ok(found) => found == record,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        };
+        if !is_there {
+            return Err(cause);
         }
-        written
+        // Only the sync of its name failed. The first error is the one to report.
+        let is_undone = is_new
+            && self.disk.remove_file(&directory, name).is_ok()
+            && self.disk.sync(&directory).is_ok();
+        Err(if is_undone {
+            cause
+        } else {
+            StoreError::DeviceUnconfirmed {
+                device: *id,
+                cause: Box::new(cause),
+            }
+        })
+    }
+
+    /// Whether a device counts after [`StoreError::DeviceUnconfirmed`], now and after a power cut. An
+    /// error means that the disk still does not tell.
+    pub fn confirm_device(&self, keys: &HostKeys, id: &DeviceId) -> Result<bool> {
+        let directory = self.directory(Kind::Devices);
+        match self.device(keys, id) {
+            Ok(_) => {}
+            Err(StoreError::NotFound(_)) => {
+                return self
+                    .disk
+                    .sync(&directory)
+                    .map(|()| false)
+                    .map_err(about(&directory, ROOT));
+            }
+            Err(error) => return Err(error),
+        }
+        // Written anew, because a second sync alone may succeed although the first one lost something.
+        let name = self.device_file(id)?;
+        let record = self.read_file::<DeviceId>(&name)?;
+        disk::write_atomically(self.disk, &directory, &name, &record)?;
+        if let Err(error) = self.settle_new(id) {
+            // The old one is refused already, and the next start tries again.
+            log::error!("Could not finish the replacement of a device: {error}");
+        }
+        Ok(true)
     }
 
     /// Deletes the old device's file, and then gives the new one its plain name. The other way round,

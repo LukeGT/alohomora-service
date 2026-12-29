@@ -808,6 +808,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_or_create_local_key_systemd_creds() {
+        // `CREDENTIALS_DIRECTORY`, which another test sets, would take the place of the file.
+        let _guard = ENV_MUTEX.lock().unwrap();
         let temp_file =
             std::env::temp_dir().join(format!("test_local_key_{}.bin", nanoid::nanoid!()));
 

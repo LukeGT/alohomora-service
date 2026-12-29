@@ -446,6 +446,13 @@ impl<D: Disk> Store<D> {
         Ok(replaced)
     }
 
+    /// Whether a device counts that [`StoreError::DeviceUnconfirmed`] named. It is an error for as long
+    /// as nobody can say.
+    pub fn confirm_device(&self, id: &DeviceId) -> Result<bool> {
+        let _state = self.write()?;
+        self.folder().confirm_device(&self.keys, id)
+    }
+
     /// The backup passwords, with those that each of them outdates, and the devices that are damaged.
     /// Each is read once, so that nothing changes in between.
     #[allow(clippy::type_complexity)]

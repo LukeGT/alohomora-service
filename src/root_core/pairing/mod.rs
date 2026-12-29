@@ -283,7 +283,30 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         };
 
         // Nothing stops it from here on.
-        let (id, note) = self.store(&wanted, &guest, on_trial, confirmed).await?;
+        let id = on_trial.device().0;
+        let replaces = wanted.replaces.map(|old| self.name_of(&old));
+        let paired = |note| Step::Paired {
+            phone: guest.shown.clone(),
+            id,
+            approved_by,
+            note,
+        };
+        let stored = self.store(&wanted, &guest, on_trial, confirmed).await;
+        let step = match stored {
+            Ok(note) => paired(note),
+            // The phone is not told, but it may find itself paired when it connects again.
+            Err(PairingError::Store(
+                error @ (StoreError::DeviceUnconfirmed { .. } | StoreError::Unconfirmed(_)),
+            )) => {
+                return Ok(Step::Unconfirmed {
+                    id,
+                    why: error.to_string(),
+                    replaces,
+                    if_stored: Box::new(paired(None)),
+                })
+            }
+            Err(error) => return Err(error),
+        };
         run.catch_up(&mut guest).await;
         // If the phone does not hear this, it finds out when it connects again (7.2).
         if let Some(Present { link, phone, .. }) = guest.connection {
@@ -296,12 +319,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
             self.requests.removed(old).await;
         }
         info!("Paired the phone {id}");
-        Ok(Step::Paired {
-            phone: guest.shown,
-            id,
-            approved_by,
-            note,
-        })
+        Ok(step)
     }
 
     /// Steps 1 to 5.
@@ -575,7 +593,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         guest: &Guest,
         on_trial: OnTrial,
         Confirmed { blob, password }: Confirmed,
-    ) -> Result<(DeviceId, Option<String>), PairingError> {
+    ) -> Result<Option<String>, PairingError> {
         let id = on_trial.device().0;
         let store = self.store.clone();
         let replaces = wanted.replaces;
@@ -597,7 +615,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
                 warn!("Where the new phone gets its push messages is not noted: {error}");
             }
         }
-        Ok((id, note))
+        Ok(note)
     }
 }
 
