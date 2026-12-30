@@ -43,6 +43,12 @@ PLAIN = {
     "a text with a number sign": (f'{NONE}Defaults badpass_message="a # b, {G[:9]}"\n', False),
 }
 
+NUMBERS = [
+    ".0", "0.", ".", "00.00", "0.001", "0.01", "0.0166", "1e-9", "0e0", "0a", "0x0", "0b0", "inf", "nan", "0.0.0", "0:0", "0-0", "0+0",
+    "4294967296", "71582788.27", "9223372036854775807", "9223372036854775808", "18446744073709551616",
+    "307445734561825861", "153722867280912931", "0_0", "\u0660", "'0'", "0m", "-0.0", "+0.0", "--0", "-",
+]
+
 # What may only be read as a grace period, or not at all.
 ODD = {
     # Only sudo 1.9 takes it for 0.
@@ -95,6 +101,9 @@ ODD = {
     "plus nothing": f"{SOME}Defaults timestamp_timeout=+0\n",
     "nothing and an exponent": f"{NONE}Defaults timestamp_timeout=0e1\n",
     "a hexadecimal number": f"{NONE}Defaults timestamp_timeout=0x5\n",
+    **{f"{count} zeros": f"{SOME}Defaults timestamp_timeout={'0' * count}\n" for count in (2, 9, 10, 18, 19, 40)},
+    **{f"0.{count} zeros": f"{SOME}Defaults timestamp_timeout=0.{'0' * count}\n" for count in (1, 7, 8, 16, 17, 40)},
+    **{f"number {number}": f"{SOME}Defaults timestamp_timeout={number}\n" for number in NUMBERS},
     "zeros": f"{NONE}Defaults timestamp_timeout=005\n",
     "an escaped number": f"{NONE}Defaults timestamp_timeout=\\5\n",
     "a quoted blank": f'{NONE}Defaults timestamp_timeout=" 5"\n',
@@ -144,7 +153,7 @@ ODD = {
 }
 INSERTED = [
     " ", "\t", "\\", "\\\n", "\\ \n", "\n", '"', "#", "#1", "# ", ",", "!", "=", ":", "\\\\", "\r", "@", "0", "5", "\\\"",
-    "Defaults ", "env_reset", "\f", ", ", f'"\n{NONE}', f"\\\n{SOME}",
+    "Defaults ", "env_reset", "000", "0" * 19, ".", "-", "+", "e", "\f", ", ", f'"\n{NONE}', f"\\\n{SOME}",
 ]
 
 

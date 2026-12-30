@@ -194,7 +194,7 @@ fn graces_in(lines: &[Line]) -> Result<Vec<Grace>, Unclear> {
             let is_one = |other: &String| !is_for_all && !other.contains(char::is_whitespace);
             let is_alone = at + 1 == settings.len() && settings[..at].iter().all(is_one);
             let grace = Grace {
-                seconds: value.map_or(0, seconds),
+                seconds: value.map_or(Some(0), seconds).ok_or_else(odd)?,
                 set_in: Some((line.place.clone(), is_alone)),
             };
             if !is_for_all {
@@ -218,20 +218,37 @@ fn is_plain(setting: &str) -> bool {
     }
     let value = setting.strip_prefix(GRACE).map(str::trim_start);
     let value = value.and_then(|value| value.strip_prefix('='));
-    value.map(str::trim_start).is_some_and(|value| {
-        let mut parts = value.splitn(2, '.');
-        parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    })
+    value.map(str::trim_start).is_some_and(is_number)
 }
 
-/// They are minutes, with decimals. A negative number never ends.
-fn seconds(value: &str) -> u32 {
-    let minutes: f64 = unquoted(value).parse().unwrap_or(-1.0);
-    match minutes < 0.0 || minutes.is_nan() {
+/// More than anybody needs, and far from where one sudo or the other gives up: sudo-rs takes 18 characters.
+const LONGEST_NUMBER: usize = 9;
+
+/// They are minutes, with decimals. A negative number never ends. **`None` if it is not written so that every
+/// sudo that knows it reads the same**: one that does not know it leaves the earlier one as it is.
+fn seconds(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let value = quoted.unwrap_or(value);
+    let (is_negative, number) = match value.strip_prefix('-') {
+        Some(number) => (true, number),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    if number.len() > LONGEST_NUMBER || !is_number(number) {
+        return None;
+    }
+    let minutes: f64 = number.parse().ok()?;
+    Some(match is_negative && minutes > 0.0 {
         true => u32::MAX,
         // A number that is too large becomes the largest.
         false => (minutes * 60.0).ceil() as u32,
-    }
+    })
+}
+
+/// Digits, and maybe a point with more of them.
+fn is_number(text: &str) -> bool {
+    let mut parts = text.splitn(2, '.');
+    parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn secure_path_in(lines: &[Line]) -> SecurePath {
@@ -576,6 +593,38 @@ mod tests {
             grace("Defaults timestamp_timeout=0 # not timestamp_timeout=5"),
             0
         );
+    }
+
+    /// sudo-rs ignores a number of more than 18 characters, for example, and then an earlier one counts.
+    #[test]
+    fn a_number_that_not_every_sudo_reads_alike_is_unclear() {
+        for number in [
+            "0000000000000000000",
+            "0.0000000000000000000",
+            "99999999999999999999",
+            "",
+            ".",
+            ".5",
+            "5.",
+            "0e1",
+            "1e3",
+            "0x5",
+            "0a",
+            "inf",
+            "nan",
+            "1.2.3",
+            "\\0",
+            "0 other",
+            "\" 0\"",
+            "--0",
+            "0\u{660}",
+        ] {
+            let text =
+                format!("Defaults timestamp_timeout=5\nDefaults timestamp_timeout={number}\n");
+            let lines = whole(Path::new("/s"), Some((Path::new("/s"), &text)), 0).unwrap();
+            let found = graces_in(&lines);
+            assert!(matches!(found, Err(Unclear::Odd(_))), "{number}: {found:?}");
+        }
     }
 
     #[test]
