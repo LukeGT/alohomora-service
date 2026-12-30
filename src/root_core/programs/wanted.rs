@@ -16,7 +16,7 @@ use crate::{
         ids::CollectionId,
         keys::MasterKey,
         requests::{clock::unix_time, Action},
-        store::{Collection, CollectionInfo, Item, ItemMetadata, Label, Store},
+        store::{AllCollections, Collection, CollectionInfo, Item, ItemMetadata, Label, Store},
         Result, StoreError,
     },
 };
@@ -56,6 +56,23 @@ pub fn make_default<D: Disk>(store: &Store<D>) -> Result<()> {
         // Somebody else was faster.
         Ok(_) | Err(StoreError::AliasInUse) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Without the default collection, programs would get only errors, and no other can take its place. One
+/// that cannot be read may be it, if no other is.
+fn require_not_default(
+    id: &CollectionId,
+    (collections, unreadable): &AllCollections,
+) -> Result<()> {
+    let may_be_default = match collections.iter().find(|one| is_default(one)) {
+        Some(default) => default.id == *id,
+        None => unreadable.contains(id),
+    };
+    let has_others = collections.len() + unreadable.len() > 1;
+    match may_be_default && has_others {
+        true => Err(StoreError::IsDefault),
+        false => Ok(()),
     }
 }
 
@@ -198,9 +215,13 @@ pub fn action<D: Disk>(store: &Store<D>, wanted: &Wanted) -> Result<Action> {
                 after: Some(shown_item(collection, &after)),
             })
         }
-        Wanted::Delete(target) => Action::Delete(DeleteTargets {
-            targets: vec![shown(store, target)?],
-        }),
+        Wanted::Delete(target) => {
+            let targets = vec![shown(store, target)?];
+            if target.item.is_none() {
+                require_not_default(&target.collection, &store.all_collections()?)?;
+            }
+            Action::Delete(DeleteTargets { targets })
+        }
         Wanted::CreateCollection { label } => Action::CreateCollection(CreateCollection {
             label: label.clone(),
         }),
@@ -289,7 +310,10 @@ pub fn change<D: Disk>(
 pub fn delete<D: Disk>(store: &Store<D>, target: &Target) -> Result<()> {
     match item(store, target)? {
         Some(item) => store.delete_item(&item.id),
-        None => store.delete_collection(&target.collection),
+        None => {
+            let id = &target.collection;
+            store.delete_collection_if(id, |all| require_not_default(id, all))
+        }
     }
 }
 

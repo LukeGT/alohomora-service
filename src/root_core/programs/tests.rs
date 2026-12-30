@@ -539,22 +539,64 @@ async fn a_repaired_default_collection_is_still_the_default() {
     assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
     assert_eq!(core.seen().await.1, Some(core.sample.collections[0]));
 
-    // If it could be either, nobody is asked. Once one is deleted, it is the other.
+    // If it could be either, nobody is asked, until one of them is back.
     let core = Core::new();
+    let intact = core.sample.disk.contents(&core.path(1));
     for at in [0, 1] {
         core.sample.disk.put(&core.path(at), "damaged");
     }
     for at in [0, 1] {
         core.ask(core.repair(at)).await.fails().await;
     }
-    let mut peer = core.ask(Wanted::Delete(core.collection(1))).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    core.sample.disk.put(&core.path(1), intact);
     let mut peer = core.ask(core.repair(0)).await;
     core.approve().await;
     assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
-    let default = core.sample.collections[0];
-    assert_eq!(core.seen().await, (vec![default], Some(default)));
+    assert_eq!(core.seen().await.1, Some(core.sample.collections[0]));
+}
+
+#[tokio::test]
+async fn the_default_collection_is_deleted_only_if_it_is_the_last() {
+    let core = Core::new();
+    let delete = |core: &Core, at| Wanted::Delete(core.collection(at));
+    // Also if it cannot be read, and if the other one cannot be. Then either may be it.
+    let intact = [0, 1].map(|at| core.sample.disk.contents(&core.path(at)));
+    core.ask(delete(&core, 0)).await.fails().await;
+    core.sample.disk.put(&core.path(1), "damaged");
+    core.ask(delete(&core, 0)).await.fails().await;
+    core.sample.disk.put(&core.path(0), "damaged");
+    for at in [0, 1] {
+        core.ask(delete(&core, at)).await.fails().await;
+    }
+    let [first, second] = intact;
+    core.sample.disk.put(&core.path(1), second);
+    core.ask(delete(&core, 0)).await.fails().await;
+    core.sample.disk.put(&core.path(0), first);
+    // Nobody was asked.
+    assert!(core.requests.list().await.unwrap().is_empty());
+    assert_eq!(core.store.items().unwrap().len(), 3);
+
+    // The other one can go, and then this one.
+    let mut peer = core.ask(delete(&core, 1)).await;
+    core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let mut peer = core.ask(delete(&core, 0)).await;
+    peer.token().await;
+    // Unless there is another by then.
+    let new = wanted::create_collection(&core.store, "New", &[]).unwrap();
+    core.approve().await;
+    peer.is_refused().await;
+    let Target { collection, .. } = core.collection(0);
+    let deleted = wanted::delete(&core.store, &core.collection(0));
+    assert!(matches!(deleted, Err(StoreError::IsDefault)));
+    core.store.item(&core.sample.items[0]).unwrap();
+    core.store.delete_collection(&new).unwrap();
+    let mut peer = core.ask(delete(&core, 0)).await;
+    core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    // An empty store gets a new one.
+    let (all, default) = core.seen().await;
+    assert!(all.len() == 1 && default == Some(all[0]) && default != Some(collection));
 }
 
 #[tokio::test]

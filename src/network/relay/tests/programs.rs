@@ -1242,6 +1242,12 @@ async fn an_alias_is_only_what_it_was(kind: Kind) {
     let refused = "org.freedesktop.DBus.Error.NotSupported";
     assert_eq!(create("login").await.unwrap_err(), refused);
 
+    // Nobody is asked whether it may be deleted.
+    let path = crate::go_between::path_of(&default);
+    let deleted = call(&bus, &path, COLLECTION, "Delete", &()).await;
+    assert_eq!(deleted.unwrap_err(), "org.freedesktop.DBus.Error.Failed");
+    assert!(programs.world.relay.pushes.lock().unwrap().is_empty());
+
     // Without it, no other takes its place, and no program is told that it can make one.
     programs.world.store.delete_collection(&default).unwrap();
     let failed = "org.freedesktop.DBus.Error.Failed";
@@ -1510,27 +1516,33 @@ async fn a_real_browser_never_loses_its_key() {
     );
     assert_eq!(programs.browser_key(), key);
 
-    let path = collection_path(&collection);
-    disk.put(&path, "damaged");
-    let (_, asked) = programs.browse(&browser, true).await;
-    assert!(asked.is_empty(), "{asked:?}");
-    assert_eq!(programs.browser_key(), key);
+    // Its file is damaged, or missing. Then the collection is repaired with a new label, and not from a
+    // backup.
+    for is_missing in [false, true] {
+        let path = collection_path(&collection);
+        match is_missing {
+            true => disk.take(&path),
+            false => disk.put(&path, "damaged"),
+        }
+        let (_, asked) = programs.browse(&browser, true).await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert_eq!(programs.browser_key(), key);
 
-    // It is repaired with a new label, and not from a backup.
-    let bus = programs.connect().await;
-    let relabelled = async {
-        let path = crate::go_between::path_of(&collection);
-        let body = (COLLECTION, "Label", Value::from("Repaired"));
-        let set = call(&bus, &path, "org.freedesktop.DBus.Properties", "Set", &body);
-        set.await.unwrap();
-    };
-    let approved = async {
-        let mut phone = connect(&programs.world).await;
-        programs.approves(&mut phone).await;
-        phone.leave().await;
-    };
-    tokio::join!(relabelled, approved);
-    let (cookies, asked) = programs.browse(&browser, true).await;
-    assert_eq!((cookies.as_str(), asked.len()), ("kept=yes", 1));
-    assert_eq!(programs.browser_key(), key);
+        let bus = programs.connect().await;
+        let relabelled = async {
+            let path = crate::go_between::path_of(&collection);
+            let body = (COLLECTION, "Label", Value::from("Repaired"));
+            let set = call(&bus, &path, "org.freedesktop.DBus.Properties", "Set", &body);
+            set.await.unwrap();
+        };
+        let approved = async {
+            let mut phone = connect(&programs.world).await;
+            programs.approves(&mut phone).await;
+            phone.leave().await;
+        };
+        tokio::join!(relabelled, approved);
+        let (cookies, asked) = programs.browse(&browser, true).await;
+        assert_eq!((cookies.as_str(), asked.len()), ("kept=yes", 1));
+        assert_eq!(programs.browser_key(), key);
+    }
 }

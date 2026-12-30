@@ -67,6 +67,8 @@ pub enum StoreError {
          repaired. `sudo alohomora devices` says what is wrong"
     )]
     MayBeDefault,
+    #[error("the default collection cannot be deleted while there are others")]
+    IsDefault,
     #[error("a label must not be empty")]
     EmptyLabel,
     #[error("the alias is in use by another collection")]

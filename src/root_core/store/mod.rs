@@ -136,6 +136,9 @@ impl Unread {
     }
 }
 
+/// Those that can be read, and the ids of the others.
+pub type AllCollections = (Vec<Collection>, BTreeSet<CollectionId>);
+
 /// An open store. The directory stays locked while it exists.
 pub struct Store<D: Disk> {
     disk: D,
@@ -730,8 +733,11 @@ impl<D: Disk> Store<D> {
 
     /// The same, and the ids of those that cannot be read, or that are missing while there are items of
     /// theirs.
-    pub fn all_collections(&self) -> Result<(Vec<Collection>, BTreeSet<CollectionId>)> {
-        let state = self.read_items()?;
+    pub fn all_collections(&self) -> Result<AllCollections> {
+        self.collections_with(&*self.read_items()?)
+    }
+
+    fn collections_with(&self, state: &State) -> Result<AllCollections> {
         let folder = self.folder();
         let records = folder.collections(&self.keys)?.records;
         let of_items = state.items.values().map(|item| item.collection);
@@ -781,12 +787,24 @@ impl<D: Disk> Store<D> {
         folder.write(id, &self.keys.seal_collection(id, &records::encode(info))?)
     }
 
+    #[cfg(test)]
+    pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
+        self.delete_collection_if(id, |_| Ok(()))
+    }
+
     /// Deletes a collection with all its items. If that is interrupted, the collection is still
     /// there with the items that are left, and can be deleted again. An item that cannot be read
     /// stays, because nobody can tell where it belongs.
-    pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
+    ///
+    /// `check` gets [`Self::all_collections`], and none can change between that and the deletion.
+    pub fn delete_collection_if(
+        &self,
+        id: &CollectionId,
+        check: impl FnOnce(&AllCollections) -> Result<()>,
+    ) -> Result<()> {
         let mut state = self.write()?;
         self.require_collection(&state, id)?;
+        check(&self.collections_with(&state)?)?;
         let inside = state.items.values().filter(|item| item.collection == *id);
         let inside: Vec<_> = inside.map(|item| item.id).collect();
         let folder = self.folder();
