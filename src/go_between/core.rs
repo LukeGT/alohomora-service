@@ -36,6 +36,9 @@ pub struct Patience {
     pub back: Duration,
     /// For a program to start a prompt. Then the prompt is taken away.
     pub prompt: Duration,
+    /// For the approval of a secret to be stored, from the program's call. Programs wait 25 s for an
+    /// answer. **Whoever was told that it failed must not find it stored later**, so this is shorter.
+    pub store: Duration,
 }
 
 impl Default for Patience {
@@ -44,6 +47,7 @@ impl Default for Patience {
             look: Duration::from_secs(20),
             back: Duration::from_secs(60),
             prompt: Duration::from_secs(60),
+            store: Duration::from_secs(24),
         }
     }
 }
@@ -56,6 +60,14 @@ pub enum NoAnswer {
     /// Nothing listens, so it is stopped and not only being restarted.
     NotRunning,
     NotAnswering,
+}
+
+impl Work {
+    /// Before anybody is asked for it.
+    pub fn require_fits(&self) -> Result<(), NoAnswer> {
+        let fits = self.value.len() <= MOST_SECRET_BYTES;
+        fits.then_some(()).ok_or_else(too_large)
+    }
 }
 
 impl From<Refusal> for NoAnswer {
@@ -145,9 +157,6 @@ impl Core {
         wanted: &Wanted,
         work: Option<&Work>,
     ) -> Result<Outcome, NoAnswer> {
-        if work.is_some_and(|work| work.value.len() > MOST_SECRET_BYTES) {
-            return Err(too_large());
-        }
         let mut asking = Asking {
             core: self,
             token: None,
@@ -194,9 +203,6 @@ impl Core {
         mut connection: Connection,
         work: &Work,
     ) -> Option<Result<Outcome, NoAnswer>> {
-        if work.value.len() > MOST_SECRET_BYTES {
-            return Some(Err(too_large()));
-        }
         if connection.has_ended() || connection.say(work).await.is_err() {
             return None;
         }

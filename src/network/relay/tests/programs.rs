@@ -53,6 +53,7 @@ with_each_relay!(
     a_program_that_goes_while_there_is_no_core,
     two_programs_that_want_the_same,
     a_denial_and_the_hour_end_it,
+    what_was_not_approved_in_time_is_not_stored,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
     what_is_not_certain_is_never_nothing,
@@ -87,6 +88,7 @@ fn act_as_the_go_between() {
             look: Duration::from_secs(5),
             back: Duration::from_secs(15),
             prompt: PROMPT_IDLE,
+            store: Patience::default().store,
         };
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
@@ -106,6 +108,7 @@ impl Drop for Process {
 /// What a program came to.
 #[derive(Debug, PartialEq, Eq)]
 struct End {
+    code: Option<i32>,
     is_success: bool,
     output: String,
     errors: String,
@@ -141,6 +144,7 @@ impl Process {
             .unwrap();
         let [output, errors] = texts;
         End {
+            code: status.code(),
             is_success: status.success(),
             output,
             errors,
@@ -343,6 +347,7 @@ fn read_labels(action: &Action) -> Vec<&str> {
 
 fn found(value: &str) -> End {
     End {
+        code: Some(0),
         is_success: true,
         output: value.to_owned(),
         errors: String::new(),
@@ -352,6 +357,7 @@ fn found(value: &str) -> End {
 /// How `secret-tool` ends if there is nothing, or if it was denied.
 fn nothing() -> End {
     End {
+        code: Some(1),
         is_success: false,
         ..found("")
     }
@@ -604,6 +610,126 @@ async fn a_denial_and_the_hour_end_it(kind: Kind) {
     assert_eq!(settled(&mut session).await.outcome(), Outcome::Expired);
     assert_eq!(tool.ends().await, nothing());
     assert_eq!(programs.value_of("new"), None);
+}
+
+/// What each program does that stores a secret, and what it says if that fails.
+const STORES: [(&str, &str); 3] = [
+    ("secret-tool", "secret-tool: Alohomora: "),
+    ("store-locked", "Alohomora: "),
+    // The library unlocks first, which waits for an hour, and says itself that it is still locked.
+    ("store", "LockedException"),
+];
+
+impl Programs {
+    fn stores(&self, how: &str) -> Process {
+        if how == "secret-tool" {
+            let arguments = ["store", "--label=New", "service", "new"];
+            return self.secret_tool_with(&arguments, "the value");
+        }
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
+        let mut command = self.program(&python());
+        Process(tied(command.args(["-I", script, how])).spawn().unwrap())
+    }
+
+    fn was_not_stored(&self, how: &str, end: &End, said: &str, why: &str) {
+        eprintln!("{how}, {why}: {end:?}");
+        assert_eq!(
+            (end.code, end.output.as_str()),
+            (Some(1), ""),
+            "{how}: {end:?}"
+        );
+        assert!(end.errors.contains(said), "{how}: {end:?}");
+        assert!(
+            said == "LockedException" || end.errors.contains(why),
+            "{how}: {end:?}"
+        );
+        assert_eq!(self.value_of("new"), None, "{how}");
+    }
+}
+
+async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
+    let hour = Duration::from_secs(5);
+    let settings = Settings {
+        lifetime: hour,
+        ..settings()
+    };
+    let Some(programs) = Programs::with(kind, Sample::new().store, settings).await else {
+        return;
+    };
+    let mut session = None;
+    for (how, said) in STORES {
+        for is_denied in [true, false] {
+            let program = programs.stores(how);
+            if session.is_none() {
+                session = Some(connect(&programs.world).await);
+            }
+            let session = session.as_mut().unwrap();
+            let shows = asked(session).await;
+            let why = match is_denied {
+                true => {
+                    assert_eq!(answer(session, shows.deny(false)).await, Outcome::Denied);
+                    "denied"
+                }
+                false => {
+                    assert_eq!(settled(session).await.outcome(), Outcome::Expired);
+                    "expired"
+                }
+            };
+            programs.was_not_stored(how, &program.ends().await, said, why);
+        }
+    }
+    drop(programs);
+
+    // Too late for the program, and not for the phone.
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let transfer = session_of(&bus).await;
+    let all = [
+        programs.stores("secret-tool"),
+        programs.stores("store-locked"),
+    ];
+    // This one stays on the bus.
+    let label = Value::from("New");
+    let attributes = Value::from(HashMap::from([("service", "new")]));
+    let properties = HashMap::from([
+        ("org.freedesktop.Secret.Item.Label", label),
+        ("org.freedesktop.Secret.Item.Attributes", attributes),
+    ]);
+    let secret = (
+        &transfer,
+        vec![0_u8; 0],
+        b"the value".to_vec(),
+        "text/plain",
+    );
+    let body = (properties, secret, false);
+    let default = format!("{BASE}/aliases/default");
+    let stays = call(&bus, &default, COLLECTION, "CreateItem", &body);
+    let phone = async {
+        let mut session = connect(&programs.world).await;
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown.push(asked(&mut session).await);
+        }
+        for _ in 0..3 {
+            assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
+        }
+        for shows in shown {
+            session.say(shows.approve(&PHONE)).await;
+        }
+        sleep(Duration::from_secs(2)).await;
+    };
+    let start = Instant::now();
+    let (error, ()) = tokio::join!(stays, phone);
+    assert_eq!(
+        error.unwrap_err(),
+        "org.freedesktop.DBus.Error.AccessDenied"
+    );
+    assert!(start.elapsed() > Duration::from_secs(20));
+    for (program, (how, said)) in all.into_iter().zip(STORES) {
+        programs.was_not_stored(how, &program.ends().await, said, "not approved in time");
+    }
 }
 
 async fn the_core_may_come_later(kind: Kind) {

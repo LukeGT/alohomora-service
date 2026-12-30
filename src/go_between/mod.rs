@@ -34,7 +34,7 @@ use std::{
 use futures_util::StreamExt;
 use log::{info, warn};
 use serde::Serialize;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout_at, Instant};
 use zbus::{
     fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
     message::{Flags, Type as MessageType},
@@ -591,6 +591,7 @@ impl GoBetween {
         caller: &Arc<Caller>,
         place: &Place,
     ) -> Answered {
+        let called = Instant::now();
         let body = call.body();
         let collection = self.find_collection(place).await?.id;
         let own = Target {
@@ -622,7 +623,7 @@ impl GoBetween {
                     item_type: text(&properties, ITEM, "Type")?,
                     replace,
                 };
-                let written = self.write(caller, own, &write, &value).await?;
+                let written = self.write(caller, own, &write, &value, called).await?;
                 reply(call, &(target_path(&written), no_path()))
             }
             _ => Err(unknown_method()),
@@ -637,6 +638,7 @@ impl GoBetween {
         place: &Place,
         item: &ItemId,
     ) -> Answered {
+        let called = Instant::now();
         let body = call.body();
         let own = target_of(&self.find_item(place, item).await?);
         match member {
@@ -656,7 +658,7 @@ impl GoBetween {
             "SetSecret" => {
                 let value = open(caller, parse(&body)?)?;
                 let write = Write::Replace(own);
-                self.write(caller, own, &write, &value).await?;
+                self.write(caller, own, &write, &value, called).await?;
                 reply(call, &())
             }
             _ => Err(unknown_method()),
@@ -721,15 +723,18 @@ impl GoBetween {
 
     /// The same for a write, in the item or collection that is `covered`.
     ///
-    /// Without a grant, the program waits as long as it does for any answer, which is usually 25 s. A
-    /// prompt could wait longer, but libsecret does not tell its caller if a prompt for a write was
+    /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::store`]).
+    /// A prompt could wait longer, but libsecret does not tell its caller if a prompt for a write was
     /// denied, and `secret-tool store` would then say that it stored the secret.
+    ///
+    /// The value goes to the core only once it is approved in time, so nothing is stored later.
     async fn write(
         &self,
         caller: &Caller,
         covered: Target,
         write: &Write,
         value: &Zeroizing<Vec<u8>>,
+        called: Instant,
     ) -> Result<Target, Fault> {
         let work = core::Work {
             used: Use::Write {
@@ -738,6 +743,7 @@ impl GoBetween {
             },
             value: value.clone(),
         };
+        work.require_fits()?;
         let grants = caller.take_grants(&[covered]);
         if let Some((grant, _)) = grants.and_then(|mut grants| grants.pop()) {
             if let Some(done) = self.core.use_grant(grant.connection, &work).await {
@@ -745,11 +751,18 @@ impl GoBetween {
             }
         }
         let wanted = Wanted::Write(write.clone());
-        let done = self
-            .core
-            .ask(caller.program(), &wanted, Some(&work))
-            .await?;
-        self.written(done).await
+        let approved = self.core.ask(caller.program(), &wanted, None);
+        // Dropping it cancels the request.
+        let approved = timeout_at(called + self.core.patience.store, approved).await;
+        let too_late = |_| {
+            let why = "not approved in time, so nothing was stored".to_owned();
+            NoAnswer::from(Refusal::NotApproved(why))
+        };
+        let Outcome::Granted(connection) = approved.map_err(too_late)?? else {
+            return Err(NoAnswer::NotAnswering.into());
+        };
+        let done = self.core.use_grant(connection, &work).await;
+        self.written(done.ok_or(NoAnswer::NotAnswering)??).await
     }
 
     async fn written(&self, done: Outcome) -> Result<Target, Fault> {

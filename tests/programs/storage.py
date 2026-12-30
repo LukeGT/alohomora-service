@@ -1,6 +1,9 @@
 """Does everything that python-secretstorage can, for src/network/relay/tests/programs.rs.
 
     python3 -I storage.py dh|plain
+    python3 -I storage.py store|store-locked
+
+The second only stores one secret, after an unlock as the library wants it, or without one.
 
 The session bus has to be the test's own. Each step that needs an approval waits for it.
 """
@@ -42,6 +45,14 @@ def unlocked(thing):
 
 connection = secretstorage.dbus_init()
 default = secretstorage.get_default_collection(connection)
+if sys.argv[1].startswith("store"):
+    if sys.argv[1] == "store":
+        default.unlock()
+    else:
+        default.ensure_not_locked = lambda: None
+    default.create_item("New", {"service": "new"}, b"the value")
+    print("stored")
+    sys.exit()
 assert default.get_label() == "Default"
 assert default.is_locked()
 

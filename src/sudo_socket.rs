@@ -59,7 +59,7 @@ pub enum End {
     Changed,
     /// Requests or passwords.
     TooMany,
-    /// After denials.
+    /// By "Deny and block" on a phone.
     Blocked,
     /// There is none that could approve.
     NoPhone,

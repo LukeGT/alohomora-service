@@ -34,7 +34,7 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 /// Pending requests (6.7).
 const MAX_PENDING: usize = 30;
 const MAX_PENDING_PER_USER: usize = 10;
-const DENIALS_THAT_BLOCK: usize = 3;
+/// After "Deny and block" on a phone. **Nothing else blocks a user**, however often they deny.
 const BLOCK: Duration = Duration::from_secs(10 * 60);
 /// Push messages to one phone for one user's requests, in a minute (9.3). The limit on new requests
 /// is not enough: up to ten of them may have waited for the relay, and would go out together. The
@@ -246,7 +246,6 @@ struct ConnectionState {
 struct UserState {
     /// The requests of the last minute, whatever became of them.
     asked: VecDeque<BootTime>,
-    denied: VecDeque<BootTime>,
     /// The push messages of the last minute, to all phones. Not those that were never sent.
     pushed: VecDeque<(BootTime, DeviceId, WakeId)>,
     blocked_until: Option<BootTime>,
@@ -379,13 +378,11 @@ impl<P> RequestsState<P> {
     fn forget(&mut self, now: BootTime) {
         for user in self.users.values_mut() {
             forget_before(&mut user.asked, |at| *at, now, MINUTE);
-            forget_before(&mut user.denied, |at| *at, now, BLOCK);
             forget_before(&mut user.pushed, |(at, _, _)| *at, now, MINUTE);
             user.blocked_until = user.blocked_until.filter(|until| *until > now);
         }
         self.users.retain(|_, user| {
             !user.asked.is_empty()
-                || !user.denied.is_empty()
                 || !user.pushed.is_empty()
                 || user.blocked_until.is_some()
                 || user.returned > 0
@@ -412,14 +409,11 @@ impl<P> RequestsState<P> {
                 self.ask(request, now, effects);
             }
             Event::Ended(request, outcome, by) => {
-                if let (Outcome::Denied, Some(uid)) = (outcome, self.uid_of(request)) {
-                    self.deny(uid, false, now);
-                }
                 self.end(request, outcome, by, now, effects);
             }
             Event::DeniedAndBlocked(request, by) => {
                 if let Some(uid) = self.uid_of(request) {
-                    self.deny(uid, true, now);
+                    self.users.entry(uid).or_default().blocked_until = Some(now + BLOCK);
                 }
                 self.end(request, Outcome::Denied, Some(by), now, effects);
             }
@@ -435,7 +429,6 @@ impl<P> RequestsState<P> {
             Event::Unblock(uid) => {
                 if let Some(user) = self.users.get_mut(&uid) {
                     user.blocked_until = None;
-                    user.denied.clear();
                 }
                 self.end_all(
                     |request| request.uid == uid,
@@ -605,15 +598,6 @@ impl<P> RequestsState<P> {
             request: number,
             remaining,
         })
-    }
-
-    fn deny(&mut self, uid: u32, block: bool, now: BootTime) {
-        let user = self.users.entry(uid).or_default();
-        user.denied.push_back(now);
-        if block || user.denied.len() >= DENIALS_THAT_BLOCK {
-            user.denied.clear();
-            user.blocked_until = Some(now + BLOCK);
-        }
     }
 
     /// Nothing happens if it has ended already: the first end counts.
