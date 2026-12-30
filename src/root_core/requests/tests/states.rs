@@ -1050,3 +1050,65 @@ fn a_removed_device_is_thrown_out_and_forgotten() {
     });
     assert_eq!(told, Some(vec![(tablet, TABLET)]));
 }
+
+#[test]
+fn what_is_being_stored_ends_only_with_that() {
+    let mut run = Run::new();
+    let (phone, tablet) = (ConnectionId(1), ConnectionId(2));
+    let request = run.ask_of(ALICE, &[PHONE, TABLET]).unwrap();
+    run.step(Event::Connected(phone, PHONE));
+    run.step(Event::Connected(tablet, TABLET));
+    for connection in [phone, tablet] {
+        run.step(Event::Received(connection, request, Shown::Notified));
+    }
+    run.step(Event::Storing(request));
+    run.done.clear();
+    // It waits for no answer any more, and nothing takes it back.
+    assert_eq!(run.state.waiting(at(run.now)).count(), 0);
+    run.end(request, Outcome::Cancelled);
+    run.step(Event::DeniedAndBlocked(request, TABLET));
+    run.step(Event::Unblock(ALICE));
+    run.step(Event::Gone(tablet));
+    run.until(2 * HOUR);
+    // Not even that the core stops.
+    run.step(Event::Stop);
+    run.until(2 * HOUR + 1);
+    assert_eq!(run.done, []);
+
+    run.step(Event::Stored(request, Outcome::Approved, PHONE));
+    let ended = Effect::Ended {
+        request,
+        prepared: (),
+        outcome: Outcome::Approved,
+        by: Some(PHONE),
+        told: vec![(phone, PHONE)],
+    };
+    let now = run.now;
+    assert_eq!(run.done, [(now, ended), (now, Effect::Disconnect)]);
+}
+
+#[test]
+fn a_phone_that_left_while_it_was_stored_is_told_to_look() {
+    let mut run = Run::new();
+    let request = run.ask();
+    run.fetch(1, request, Shown::Notified);
+    run.step(Event::Storing(request));
+    run.until(10);
+    run.step(Event::Stored(request, Outcome::Approved, PHONE));
+    run.until(HOUR);
+    assert_eq!(run.wakes(), [(50, Urgency::Normal)]);
+    assert_eq!(run.times_of(&Effect::Disconnect), [10 + MINUTE]);
+}
+
+#[test]
+fn a_phone_that_is_removed_while_it_is_stored_is_left_alone() {
+    let mut run = Run::new();
+    let request = run.ask();
+    run.fetch(1, request, Shown::Notified);
+    run.step(Event::Storing(request));
+    run.step(Event::Removed(PHONE));
+    run.step(Event::Stored(request, Outcome::Approved, PHONE));
+    run.until(HOUR);
+    assert_eq!(run.outcomes(), [(0, Outcome::Approved)]);
+    assert_eq!(run.wakes(), []);
+}

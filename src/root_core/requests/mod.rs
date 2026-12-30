@@ -130,12 +130,26 @@ pub enum Approval {
     /// The master key. Dropping it wipes it.
     Release(MasterKey),
     Decision,
-    /// It is strong enough.
-    NewPassword(MasterKey, Passphrase),
+    /// It is strong enough. The request ends once it is stored.
+    NewPassword(MasterKey, Passphrase, Unstored),
+}
+
+/// Something that has to be stored before the phones hear that a request was approved. **Dropping it
+/// says that it was not stored**, and the request ends as failed.
+#[must_use]
+pub struct Unstored(oneshot::Sender<()>);
+
+impl Unstored {
+    /// It is on the disk, and a power cut would not undo it.
+    pub fn stored(self) {
+        // If the core is stopping, the phones have gone.
+        let _ = self.0.send(());
+    }
 }
 
 /// How a request ended.
 pub enum Ended {
+    /// With [`Approval::NewPassword`], the phones have not heard it yet.
     Approved(Approval),
     Denied,
     Expired,
@@ -259,6 +273,7 @@ impl Requests {
             link: None,
             window: None,
             leaving: JoinSet::new(),
+            storing: JoinSet::new(),
         };
         (Self(calls), worker.run(waiting))
     }
@@ -365,10 +380,17 @@ struct Waiting {
     status: watch::Sender<Status>,
     /// If it can come back.
     claim: Option<watch::Sender<Claim>>,
-    ended: oneshot::Sender<(Ended, Option<DeviceId>)>,
+    /// `None` once an approval was passed on that has to be stored.
+    ended: Option<oneshot::Sender<(Ended, Option<DeviceId>)>>,
 }
 
 impl Waiting {
+    /// To the requester. It is false if that has gone.
+    fn tell_end(&mut self, ended: Ended, by: Option<DeviceId>) -> bool {
+        let tell = self.ended.take();
+        tell.is_some_and(|tell| tell.send((ended, by)).is_ok())
+    }
+
     /// The second check of 6.6. The approval is dropped, and so wiped, unless it holds.
     fn second_check(&self, approval: Approval) -> (Outcome, Option<Approval>) {
         if !self.process.is_running() {
@@ -396,6 +418,8 @@ struct Worker<D: Disk> {
     window: Option<OpenWindow>,
     /// One for each request: ends when its requester has gone.
     leaving: JoinSet<RequestNumber>,
+    /// One for each approval that is being stored: ends with [`Event::Stored`].
+    storing: JoinSet<Event<Waiting>>,
 }
 
 /// What an answer comes to.
@@ -404,6 +428,8 @@ struct Verdict {
     outcome: Outcome,
     blocks: bool,
     approval: Option<Approval>,
+    /// For an approval with [`Unstored`]. It gives an error if that was dropped.
+    is_stored: Option<oneshot::Receiver<()>>,
 }
 
 impl<D: Disk + Send + Sync> Worker<D> {
@@ -462,6 +488,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 Some(Ok(request)) = self.leaving.join_next() => {
                     self.step(Event::Ended(request, Outcome::Cancelled, None)).await;
                 }
+                Some(Ok(stored)) = self.storing.join_next() => self.step(stored).await,
                 due = due => {
                     due?;
                     self.step(Event::Time).await;
@@ -470,13 +497,17 @@ impl<D: Disk + Send + Sync> Worker<D> {
         }
     }
 
-    /// They have been told everything by then. Whoever still asks finds nobody.
+    /// They have been told everything by then, also of what is still being stored. Whoever still asks
+    /// finds nobody.
     async fn until_phones_are_gone(mut self, mut calls: mpsc::Receiver<Call>) {
         while self.state.has_connections() {
-            match calls.recv().await {
-                Some(Call::Network(link, event)) => self.hear(link, event).await,
-                Some(_) => {}
-                None => return,
+            tokio::select! {
+                call = calls.recv() => match call {
+                    Some(Call::Network(link, event)) => self.hear(link, event).await,
+                    Some(_) => {}
+                    None => return,
+                },
+                Some(Ok(stored)) = self.storing.join_next() => self.step(stored).await,
             }
         }
     }
@@ -638,7 +669,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 is_unchanged,
                 status: tell_status,
                 claim: tell_claim,
-                ended: tell_end,
+                ended: Some(tell_end),
             },
         };
         self.step(asked).await;
@@ -755,7 +786,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
             }
             Effect::Ended {
                 request,
-                prepared: waiting,
+                prepared: mut waiting,
                 outcome,
                 by,
                 told,
@@ -769,11 +800,16 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     (Outcome::Denied, _) => Ended::Denied,
                     (Outcome::Expired, _) => Ended::Expired,
                     (Outcome::Refused, _) => Ended::Refused,
-                    (Outcome::Cancelled | Outcome::Approved | Outcome::Unspecified, _) => {
-                        Ended::Cancelled
-                    }
+                    // The requester knows of a failure already: the storing was its own.
+                    (
+                        Outcome::Cancelled
+                        | Outcome::Failed
+                        | Outcome::Approved
+                        | Outcome::Unspecified,
+                        _,
+                    ) => Ended::Cancelled,
                 };
-                let _ = waiting.ended.send((ended, by));
+                waiting.tell_end(ended, by);
                 for (connection, device) in told {
                     let hash = &waiting.prepared.copies.get(&device)?.hash;
                     let settled = payload(Body::Settled(Settled {
@@ -941,12 +977,48 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 return self.step(event).await;
             }
         };
-        let event = if verdict.blocks {
-            Event::DeniedAndBlocked(verdict.request, device)
-        } else {
-            Event::Ended(verdict.request, verdict.outcome, Some(device))
+        let Verdict {
+            request,
+            outcome,
+            blocks,
+            approval,
+            is_stored,
+        } = verdict;
+        let approval = match (approval, is_stored) {
+            (Some(approval), Some(is_stored)) => {
+                return self.store(request, device, approval, is_stored).await;
+            }
+            (approval, _) => approval,
         };
-        self.step_with(event, verdict.approval).await;
+        let event = if blocks {
+            Event::DeniedAndBlocked(request, device)
+        } else {
+            Event::Ended(request, outcome, Some(device))
+        };
+        self.step_with(event, approval).await;
+    }
+
+    /// The requester does the storing, in its own time, and this task goes on meanwhile.
+    async fn store(
+        &mut self,
+        request: RequestNumber,
+        by: DeviceId,
+        approval: Approval,
+        is_stored: oneshot::Receiver<()>,
+    ) {
+        self.step(Event::Storing(request)).await;
+        let waiting = self.state.storing_mut(request);
+        let is_taken =
+            waiting.is_some_and(|waiting| waiting.tell_end(Ended::Approved(approval), Some(by)));
+        self.storing.spawn(async move {
+            let outcome = match is_stored.await {
+                Ok(()) => Outcome::Approved,
+                Err(_) if is_taken => Outcome::Failed,
+                // The requester went away just before the answer came.
+                Err(_) => Outcome::Cancelled,
+            };
+            Event::Stored(request, outcome, by)
+        });
     }
 
     /// The checks of 6.5, in that order. The first that fails refuses the answer, and leaves the
@@ -971,6 +1043,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
             outcome,
             blocks,
             approval,
+            is_stored: None,
         };
         let sealed = match answer.answer.as_ref().ok_or_else(refused)? {
             answer::Answer::Deny(deny) => return Ok(verdict(Outcome::Denied, deny.block, None)),
@@ -992,7 +1065,15 @@ impl<D: Disk + Send + Sync> Worker<D> {
             (Returned::NewPassword(blob, password), Opens::SealedMaster(_)) => {
                 let master = self.store.open_inner_blob(device, &blob)?;
                 match Passphrase::chosen(password) {
-                    Some(password) => Approval::NewPassword(master, password),
+                    Some(password) => {
+                        let (tell, is_stored) = oneshot::channel();
+                        let approval = Approval::NewPassword(master, password, Unstored(tell));
+                        let (outcome, approval) = waiting.second_check(approval);
+                        return Ok(Verdict {
+                            is_stored: Some(is_stored),
+                            ..verdict(outcome, false, approval)
+                        });
+                    }
                     None => return Ok(verdict(Outcome::Refused, false, None)),
                 }
             }

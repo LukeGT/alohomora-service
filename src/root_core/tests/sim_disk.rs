@@ -101,6 +101,8 @@ pub enum Fault {
     ReadOnly,
     /// The next sync fails, and from then on the file system is read-only, as Linux does it.
     BrokenSync,
+    /// The next sync fails, and nothing else.
+    OneSync,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +130,10 @@ impl SimState {
             Some((_, Fault::BrokenSync)) if self.sync_broke || step == Step::Sync => {
                 self.sync_broke = true;
                 return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+            }
+            Some((_, Fault::OneSync)) if !self.sync_broke && step == Step::Sync => {
+                self.sync_broke = true;
+                return Err(io::Error::other("simulated error"));
             }
             _ => {}
         }
