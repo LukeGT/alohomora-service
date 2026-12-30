@@ -1159,7 +1159,7 @@ async fn a_phone_hears_that_the_password_is_changed_only_if_it_is() {
                     assert!(opens(&later, NEW_PASSWORD), "{what}");
                     assert!(!opens(&later, PASSPHRASE), "{what}");
                 }
-                Outcome::Cancelled => {
+                Outcome::Failed => {
                     let is_unconfirmed = matches!(step, Step::Unconfirmed { .. });
                     assert!(is_unconfirmed || matches!(step, Step::Failed(_)), "{what}");
                     assert_eq!(opens(store, NEW_PASSWORD), is_unconfirmed, "{what}");
@@ -1184,7 +1184,7 @@ async fn a_phone_hears_that_the_password_is_changed_only_if_it_is() {
                 other => panic!("{other:?}: {what}"),
             }
             if steps == 0 {
-                assert_eq!(outcome, Outcome::Cancelled, "{what}");
+                assert_eq!(outcome, Outcome::Failed, "{what}");
             }
             if !has_failed {
                 assert_eq!(outcome, Outcome::Approved, "{what}");
@@ -1198,6 +1198,7 @@ async fn a_phone_hears_that_the_password_is_changed_only_if_it_is() {
 /// The same for the first phone and for another one.
 #[tokio::test]
 async fn a_phone_hears_that_it_is_paired_only_if_it_is() {
+    let mut unconfirmed = 0;
     for (is_first, fault) in [true, false]
         .iter()
         .flat_map(|own| FAULTS.map(|f| (*own, f)))
@@ -1241,6 +1242,11 @@ async fn a_phone_hears_that_it_is_paired_only_if_it_is() {
                 let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
                 assert!(other.unlock(&later).is_ok(), "{what}");
             } else if end.is_err() {
+                let Body::Settled(settled) = host.network.message().await else {
+                    panic!("it heard something else: {what}");
+                };
+                assert_eq!(settled.outcome(), Outcome::Failed, "{what}");
+                assert_eq!(settled.request_hash, shows.hash.as_bytes(), "{what}");
                 // It comes back, to find out. `AllPendingSent` would say that it is paired.
                 let again = ConnectionId(30);
                 host.network.connect(again, &other).await;
@@ -1255,12 +1261,19 @@ async fn a_phone_hears_that_it_is_paired_only_if_it_is() {
                     }
                 }
             }
+            if matches!(end, Ok(Step::Unconfirmed { .. })) {
+                // Nobody knows yet, so the phone hears nothing.
+                unconfirmed += 1;
+                let heard = timeout(Duration::from_millis(50), host.network.message()).await;
+                assert!(heard.is_err(), "it heard {heard:?}: {what}");
+            }
             if !has_failed {
                 assert!(matches!(end, Ok(Step::Paired { .. })), "{what}");
                 break;
             }
         }
     }
+    assert!(unconfirmed > 0);
 }
 
 #[test]

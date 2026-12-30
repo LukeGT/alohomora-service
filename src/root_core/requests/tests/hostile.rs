@@ -577,7 +577,7 @@ async fn a_new_password_is_approved_only_once_it_is_stored() {
             Outcome::Approved
         } else {
             drop(unstored);
-            Outcome::Cancelled
+            Outcome::Failed
         };
         // Which of the two ends first is chance.
         for _ in 0..2 {
@@ -594,6 +594,35 @@ async fn a_new_password_is_approved_only_once_it_is_stored() {
             assert_eq!(settled.answered_by, "Phone");
         }
     }
+}
+
+/// The host took the request back just before the approval came, so nothing failed.
+#[tokio::test]
+async fn a_new_password_that_nobody_takes_is_cancelled() {
+    let mut hostile = Hostile::new().await;
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    // An open window gives this test the connection to the core, on which it can speak without a pause.
+    let token = crate::boundary::RelayToken::new([3; 16]);
+    let mut window = hostile.requests.open_window(token).await.unwrap();
+    let stranger = PHONE.with_another_transport_key();
+    hostile.connect(ConnectionId(2), &stranger).await;
+    let (link, _) = window.recv().await.unwrap();
+
+    let question = Question {
+        action: Action::SetBackupPassword(SetBackupPassword {}),
+        ..sudo()
+    };
+    let (ticket, shows) = hostile.asked(question).await;
+    let phone = PhoneConnection {
+        id: PHONES_CONNECTION,
+        pin: PhonePin(PHONE.phone.transport_key.pin()),
+    };
+    let answer = Said::from(shows.approve_with(&PHONE, NEW_PASSWORD));
+    let event = network_link::Event::PhoneMessage(phone, answer.0.try_into().unwrap());
+    // The core runs on this thread, so it hears of the answer first, when the requester has gone.
+    hostile.requests.handle(&link, event).await;
+    drop(ticket);
+    assert_eq!(hostile.outcome().await, Outcome::Cancelled);
 }
 
 async fn after_the_list(hostile: &mut Hostile) -> Body {

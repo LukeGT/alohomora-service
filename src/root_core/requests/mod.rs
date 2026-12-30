@@ -135,7 +135,7 @@ pub enum Approval {
 }
 
 /// Something that has to be stored before the phones hear that a request was approved. **Dropping it
-/// says that it was not stored**, and the request ends as cancelled.
+/// says that it was not stored**, and the request ends as failed.
 #[must_use]
 pub struct Unstored(oneshot::Sender<()>);
 
@@ -385,11 +385,10 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// To the requester, which may have gone.
-    fn tell_end(&mut self, ended: Ended, by: Option<DeviceId>) {
-        if let Some(tell) = self.ended.take() {
-            let _ = tell.send((ended, by));
-        }
+    /// To the requester. It is false if that has gone.
+    fn tell_end(&mut self, ended: Ended, by: Option<DeviceId>) -> bool {
+        let tell = self.ended.take();
+        tell.is_some_and(|tell| tell.send((ended, by)).is_ok())
     }
 
     /// The second check of 6.6. The approval is dropped, and so wiped, unless it holds.
@@ -801,9 +800,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     (Outcome::Denied, _) => Ended::Denied,
                     (Outcome::Expired, _) => Ended::Expired,
                     (Outcome::Refused, _) => Ended::Refused,
-                    (Outcome::Cancelled | Outcome::Approved | Outcome::Unspecified, _) => {
-                        Ended::Cancelled
-                    }
+                    // The requester knows of a failure already: the storing was its own.
+                    (
+                        Outcome::Cancelled
+                        | Outcome::Failed
+                        | Outcome::Approved
+                        | Outcome::Unspecified,
+                        _,
+                    ) => Ended::Cancelled,
                 };
                 waiting.tell_end(ended, by);
                 for (connection, device) in told {
@@ -1003,12 +1007,14 @@ impl<D: Disk + Send + Sync> Worker<D> {
         is_stored: oneshot::Receiver<()>,
     ) {
         self.step(Event::Storing(request)).await;
-        if let Some(waiting) = self.state.storing_mut(request) {
-            waiting.tell_end(Ended::Approved(approval), Some(by));
-        }
+        let waiting = self.state.storing_mut(request);
+        let is_taken =
+            waiting.is_some_and(|waiting| waiting.tell_end(Ended::Approved(approval), Some(by)));
         self.storing.spawn(async move {
             let outcome = match is_stored.await {
                 Ok(()) => Outcome::Approved,
+                Err(_) if is_taken => Outcome::Failed,
+                // The requester went away just before the answer came.
                 Err(_) => Outcome::Cancelled,
             };
             Event::Stored(request, outcome, by)

@@ -26,8 +26,8 @@ use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
     answer, approval_request::Action, host_message::Body, load, phone_message, Answer,
-    ConfirmPairing, PairCommit, PairComplete, PairDevice, PairRequest, PairReveal, PairTrial,
-    PhoneMessage, Registration, Requester, SetBackupPassword,
+    ConfirmPairing, Outcome, PairCommit, PairComplete, PairDevice, PairRequest, PairReveal,
+    PairTrial, PhoneMessage, Registration, Requester, SetBackupPassword, Settled,
 };
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
@@ -294,7 +294,8 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         let stored = self.store(&wanted, &guest, on_trial, confirmed).await;
         let step = match stored {
             Ok(note) => paired(note),
-            // The phone is not told, but it may find itself paired when it connects again.
+            // Nobody knows yet, so the phone is told nothing. It may find itself paired when it connects
+            // again.
             Err(PairingError::Store(
                 error @ (StoreError::DeviceUnconfirmed { .. } | StoreError::Unconfirmed(_)),
             )) => {
@@ -305,7 +306,14 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
                     if_stored: Box::new(paired(None)),
                 })
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // Anything else is the phone's fault, and not a failure of this host.
+                if matches!(error, PairingError::Store(_)) {
+                    run.catch_up(&mut guest).await;
+                    guest.send_failed().await;
+                }
+                return Err(error);
+            }
         };
         run.catch_up(&mut guest).await;
         // If the phone does not hear this, it finds out when it connects again (7.2).
@@ -747,6 +755,25 @@ impl Guest {
             push_id: trial.push_id.clone(),
         };
         send(&present.link, present.phone, Body::PairTrial(message)).await;
+    }
+
+    /// The phone did all that it had to, and this host could not store it.
+    async fn send_failed(&self) {
+        let (Some(trial), Some(present)) = (&self.trial, &self.connection) else {
+            return;
+        };
+        let Some(copy) = trial.prepared.copies.get(&trial.id) else {
+            return;
+        };
+        if !present.is_known {
+            return;
+        }
+        let settled = Settled {
+            request_hash: copy.hash.as_bytes().to_vec(),
+            outcome: Outcome::Failed.into(),
+            answered_by: self.registration.name.clone(),
+        };
+        send(&present.link, present.phone, Body::Settled(settled)).await;
     }
 }
 

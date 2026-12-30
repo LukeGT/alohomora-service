@@ -5,7 +5,8 @@
 //! for as long as it waits. Every end is final, and takes it out.
 //!
 //! **An approval that has something stored** ends its request only when that is on the disk, or has
-//! failed: `Waiting → Storing → Approved | Cancelled`. Nothing else ends or changes it meanwhile, and
+//! failed: `Waiting → Storing → Approved | Failed`. It is `Cancelled` if the requester had gone just
+//! before the approval came. Nothing else ends or changes it meanwhile, and
 //! no phone is asked any more. Until then the phones hear nothing.
 //!
 //! "Sent" and "reached your phone" are no states. They are worked out from what is here ([`Status`]).
