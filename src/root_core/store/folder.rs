@@ -419,20 +419,20 @@ impl<D: Disk> Folder<'_, D> {
 
     /// Deletes files of one kind, also ones that cannot be read, and says how many there were. They
     /// are gone for good when this returns `Ok`, also if an earlier attempt removed them without
-    /// the disk confirming it.
+    /// the disk confirming it. After [`StoreError::MayBeDone`], some or all of them are gone.
     pub fn remove<I: RecordId>(&self, ids: impl IntoIterator<Item = I>) -> Result<usize> {
         let directory = self.directory(I::KIND);
         let mut count = 0;
         for id in ids {
-            count += usize::from(disk::remove_if_there(
-                self.disk,
-                &directory,
-                &id.to_string(),
-            )?);
+            match disk::remove_if_there(self.disk, &directory, &id.to_string()) {
+                Ok(was_there) => count += usize::from(was_there),
+                Err(error) if count == 0 => return Err(error),
+                Err(error) => return Err(error.may_be_done()),
+            }
         }
         self.disk
             .sync(&directory)
-            .map_err(about(&directory, ROOT))?;
+            .map_err(|error| about(&directory, ROOT)(error).may_be_done())?;
         Ok(count)
     }
 
@@ -798,6 +798,10 @@ impl<D: Disk> Folder<'_, D> {
         let is_undone = is_new
             && self.disk.remove_file(&directory, name).is_ok()
             && self.disk.sync(&directory).is_ok();
+        let cause = match cause {
+            StoreError::MayBeDone(cause) => *cause,
+            cause => cause,
+        };
         Err(if is_undone {
             cause
         } else {

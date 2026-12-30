@@ -782,6 +782,48 @@ async fn a_change_is_approved_only_once_it_is_stored() {
     }
 }
 
+/// The phones hear only that it failed, which is all that they can be told.
+#[tokio::test]
+async fn a_change_that_the_disk_does_not_confirm_may_have_been_done() {
+    const DOUBT: &str = "it may have been done";
+    for at in 0..7 {
+        let core = Core::new();
+        let disk = &core.sample.disk;
+        let wanted = changes(&core)[at].clone();
+        let mut peer = core.ask(wanted.clone()).await;
+        let approval = core.approve().await;
+        assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+        let before = disk.all_contents();
+        // The first sync of a directory comes after its files have changed.
+        disk.fail_syncs_of(Some("store/items"));
+        if matches!(
+            wanted,
+            Wanted::CreateCollection { .. } | Wanted::RenameCollection { .. }
+        ) {
+            disk.fail_syncs_of(Some("store/collections"));
+        }
+        peer.uses(&use_of(&wanted), b"value").await;
+        match peer.answer().await {
+            Some(Answer::No(Refusal::Failed(why))) => assert!(why.contains(DOUBT), "{why}"),
+            _ => panic!("{wanted:?}"),
+        }
+        assert_eq!(settled(approval).await, Outcome::Failed);
+        assert_ne!(disk.all_contents(), before, "{wanted:?}");
+    }
+    // Before that, nothing has been done, and nothing else is said.
+    let core = Core::new();
+    let wanted = changes(&core)[0].clone();
+    let mut peer = core.ask(wanted.clone()).await;
+    let _approval = core.approve().await;
+    assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+    core.sample.disk.fail_after(0, Fault::ReadOnly);
+    peer.uses(&use_of(&wanted), b"value").await;
+    match peer.answer().await {
+        Some(Answer::No(Refusal::Failed(why))) => assert!(!why.contains(DOUBT), "{why}"),
+        _ => panic!("it did not fail"),
+    }
+}
+
 #[tokio::test]
 async fn an_approval_alone_changes_nothing() {
     let core = Core::new();

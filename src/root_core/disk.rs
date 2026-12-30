@@ -100,7 +100,8 @@ pub(super) fn create_file(
         .map_err(about(directory, name))
 }
 
-/// Writes a whole file so that `name` is as before or complete, whatever happens.
+/// Writes a whole file so that `name` is as before or complete, whatever happens. It is as before after
+/// any error but [`StoreError::MayBeDone`].
 pub(super) fn write_atomically(
     disk: &impl Disk,
     directory: &str,
@@ -119,7 +120,8 @@ pub(super) fn write_atomically(
         let _ = disk.remove_file(directory, &temporary);
     }
     written?;
-    disk.sync(directory).map_err(about(directory, ROOT))
+    disk.sync(directory)
+        .map_err(|error| about(directory, ROOT)(error).may_be_done())
 }
 
 /// Whether there was a file to remove.

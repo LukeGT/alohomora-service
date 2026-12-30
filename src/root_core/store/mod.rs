@@ -823,8 +823,10 @@ impl<D: Disk> Store<D> {
             self.reload_item(&mut state, item);
         }
         removed?;
-        folder.remove([*id])?;
-        Ok(())
+        match folder.remove([*id]) {
+            Err(error) if !inside.is_empty() => Err(error.may_be_done()),
+            removed => removed.map(|_| ()),
+        }
     }
 
     // Items
