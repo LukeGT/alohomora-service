@@ -97,7 +97,7 @@ async fn a_core_hears_that_a_program_went_away_while_there_was_none() {
             let wanted = Wanted::CreateCollection {
                 label: "New".to_owned(),
             };
-            core.ask(program, &wanted, None).await.map(|_| ())
+            core.ask(program, &wanted).await.map(|_| ())
         })
     };
 

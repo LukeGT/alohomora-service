@@ -480,6 +480,7 @@ impl GoBetween {
         member: &str,
         caller: &Arc<Caller>,
     ) -> Answered {
+        let called = Instant::now();
         let body = call.body();
         match member {
             "OpenSession" => {
@@ -518,7 +519,7 @@ impl GoBetween {
                 if targets.iter().any(|target| target.item.is_none()) {
                     return Err(Fault::unknown_object().of_argument());
                 }
-                let secrets = self.read(caller, &targets).await?;
+                let secrets = self.read(caller, &targets, called).await?;
                 let secrets = items.into_iter().zip(secrets).map(|(path, secret)| {
                     seal(caller, &session, &secret).map(|secret| (path, secret))
                 });
@@ -653,7 +654,7 @@ impl GoBetween {
                 caller
                     .with_session(&session, |_| ())
                     .ok_or_else(Fault::no_session)?;
-                let secrets = self.read(caller, &[own]).await?;
+                let secrets = self.read(caller, &[own], called).await?;
                 let secret = secrets.first().ok_or(NoAnswer::NotAnswering)?;
                 reply(call, &(seal(caller, &session, secret)?,))
             }
@@ -674,6 +675,7 @@ impl GoBetween {
         &self,
         caller: &Caller,
         targets: &[Target],
+        called: Instant,
     ) -> Result<Vec<Zeroizing<Vec<u8>>>, Fault> {
         if targets.is_empty() {
             return Ok(vec![]);
@@ -686,11 +688,7 @@ impl GoBetween {
             value: Zeroizing::default(),
         };
         let wanted = Wanted::Unlock(targets.to_vec());
-        match self
-            .core
-            .ask(caller.program(), &wanted, Some(&work))
-            .await?
-        {
+        match self.approved(caller, &wanted, &work, Some(called)).await? {
             Outcome::Secrets(secrets) if secrets.len() == targets.len() => Ok(secrets),
             _ => Err(NoAnswer::NotAnswering.into()),
         }
@@ -725,7 +723,7 @@ impl GoBetween {
 
     /// The same for a write, in the item or collection that is `covered`.
     ///
-    /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::change`]).
+    /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::call`]).
     /// A prompt could wait longer, but libsecret does not tell its caller if a prompt for a write was
     /// denied, and `secret-tool store` would then say that it stored the secret.
     ///
@@ -768,13 +766,13 @@ impl GoBetween {
         called: Option<Instant>,
     ) -> Result<Outcome, Fault> {
         // Dropping it cancels the request.
-        let asked = self.core.ask(caller.program(), wanted, None);
+        let asked = self.core.ask(caller.program(), wanted);
         let asked = match called {
-            Some(called) => timeout_at(called + self.core.patience.change, asked).await,
+            Some(called) => timeout_at(called + self.core.patience.call, asked).await,
             None => Ok(asked.await),
         };
         let too_late = |_| {
-            let why = "not approved in time, so nothing was changed".to_owned();
+            let why = "not approved in time".to_owned();
             NoAnswer::from(Refusal::NotApproved(why))
         };
         match asked.map_err(too_late)?? {
@@ -907,7 +905,7 @@ impl GoBetween {
         match work {
             Work::Unlock { targets, paths } => {
                 let wanted = Wanted::Unlock(targets.clone());
-                let outcome = self.core.ask(caller.program(), &wanted, None).await?;
+                let outcome = self.core.ask(caller.program(), &wanted).await?;
                 let Outcome::Granted(connection) = outcome else {
                     return Err(NoAnswer::NotAnswering.into());
                 };

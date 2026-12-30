@@ -36,9 +36,10 @@ pub struct Patience {
     pub back: Duration,
     /// For a program to start a prompt. Then the prompt is taken away.
     pub prompt: Duration,
-    /// For the approval of a change, from the program's call. Programs wait 25 s for an answer.
-    /// **Whoever was told that it failed must not find it done later**, so this is shorter.
-    pub change: Duration,
+    /// For the approval of a call without a prompt, from when the program called. Programs wait 25 s for
+    /// an answer. **Whoever was told that it failed must not find it done later**, so this is shorter. Nor
+    /// may a request that nobody waits for take a place from others (6.7).
+    pub call: Duration,
 }
 
 impl Default for Patience {
@@ -47,7 +48,7 @@ impl Default for Patience {
             look: Duration::from_secs(20),
             back: Duration::from_secs(60),
             prompt: Duration::from_secs(60),
-            change: Duration::from_secs(24),
+            call: Duration::from_secs(24),
         }
     }
 }
@@ -149,14 +150,8 @@ impl Core {
         }
     }
 
-    /// Asks the phones, however long that takes, and does `work` with the approval. Without any, the
-    /// approval is for later. **Dropping this cancels the request**, also if there is no core just then.
-    pub async fn ask(
-        &self,
-        program: Program<'_>,
-        wanted: &Wanted,
-        work: Option<&Work>,
-    ) -> Result<Outcome, NoAnswer> {
+    /// Asks the phones, however long that takes. The approval is for [`Self::use_grant`]. **Dropping this cancels the request**, also if there is no core just then.
+    pub async fn ask(&self, program: Program<'_>, wanted: &Wanted) -> Result<Outcome, NoAnswer> {
         let mut asking = Asking {
             core: self,
             token: None,
@@ -181,7 +176,7 @@ impl Core {
                     continue;
                 }
             }
-            match asking.converse(deadline, work).await? {
+            match asking.converse(deadline).await? {
                 Some(outcome) => {
                     asking.token = None;
                     return Ok(outcome);
@@ -291,11 +286,7 @@ struct Asking<'a> {
 
 impl Asking<'_> {
     /// `None` if the core has ended. `deadline` is for its first word.
-    async fn converse(
-        &mut self,
-        deadline: Instant,
-        work: Option<&Work>,
-    ) -> Result<Option<Outcome>, NoAnswer> {
+    async fn converse(&mut self, deadline: Instant) -> Result<Option<Outcome>, NoAnswer> {
         let Some(connection) = &mut self.connection else {
             return Ok(None);
         };
@@ -314,17 +305,7 @@ impl Asking<'_> {
             }
             answer = connection.next().await;
         }
-        let Some(work) = work else {
-            return Ok(self.connection.take().map(Outcome::Granted));
-        };
-        if connection.say(work).await.is_err() {
-            return Ok(None);
-        }
-        let done = connection.finish().await;
-        if matches!(done, Some(Err(_))) {
-            self.token = None;
-        }
-        done.transpose()
+        Ok(self.connection.take().map(Outcome::Granted))
     }
 }
 

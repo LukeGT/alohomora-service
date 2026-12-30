@@ -35,7 +35,10 @@ use super::{
 use crate::{
     go_between::{run, Patience, NAME},
     root_core::{
-        requests::{tests::phone::Shows, Settings},
+        requests::{
+            tests::{phone::Shows, questions::sudo},
+            Settings,
+        },
         store::{Item, Store},
         tests::{
             sim_disk::SimDisk,
@@ -54,6 +57,8 @@ with_each_relay!(
     two_programs_that_want_the_same,
     a_denial_and_the_hour_end_it,
     what_was_not_approved_in_time_is_not_stored,
+    reads_that_nobody_waits_for_make_room,
+    an_unlock_waits_longer_than_a_call,
     a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
@@ -68,6 +73,8 @@ with_each_relay!(
     what_a_program_can_look_at,
 );
 
+/// Set it to see that a program never needs an approval without a prompt: that fails at once then.
+const NO_CALL: &str = "ALOHOMORA_TEST_NO_CALL";
 const SOCKET: &str = "ALOHOMORA_TEST_SOCKET";
 const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
 /// Long enough for a slow program to start its prompt.
@@ -89,7 +96,10 @@ fn act_as_the_go_between() {
             look: Duration::from_secs(5),
             back: Duration::from_secs(15),
             prompt: PROMPT_IDLE,
-            change: Patience::default().change,
+            call: match std::env::var_os(NO_CALL) {
+                Some(_) => Duration::ZERO,
+                None => Patience::default().call,
+            },
         };
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
@@ -812,6 +822,58 @@ async fn a_late_approval_changes_nothing_but_what_a_prompt_waits_for(kind: Kind)
     programs.approves(&mut session).await;
     assert!(!prompted.await);
     assert_eq!(programs.world.store.collections().unwrap().len(), 3);
+}
+
+async fn reads_that_nobody_waits_for_make_room(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let transfer = session_of(&bus).await;
+    let (item, _) = find(&bus, "one").await;
+    let begin = Instant::now();
+    // It stays on the bus, but does not listen any more.
+    for _ in 0..10 {
+        let called = get(&bus, &item, &transfer);
+        assert!(timeout(Duration::from_millis(100), called).await.is_err());
+    }
+    let ask_for_sudo = || {
+        let mut question = sudo();
+        question.requester.uid = rustix::process::getuid().as_raw();
+        programs.world.requests.ask(question)
+    };
+    let mut phone = connect(&programs.world).await;
+    for _ in 0..10 {
+        asked(&mut phone).await;
+    }
+    assert!(ask_for_sudo().await.is_err());
+    assert_eq!(programs.look_up_one().ends().await, nothing());
+    for _ in 0..10 {
+        assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    }
+    assert!(begin.elapsed() < Duration::from_secs(28));
+
+    let _sudo = ask_for_sudo().await.unwrap();
+    asked(&mut phone).await;
+    let tool = programs.look_up_one();
+    programs.approves(&mut phone).await;
+    assert_eq!(tool.ends().await, found("secret value one"));
+}
+
+/// `secret-tool lookup` is also what the AWS helper runs.
+async fn an_unlock_waits_longer_than_a_call(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tool = programs.look_up_one();
+    let mut phone = connect(&programs.world).await;
+    let shows = asked(&mut phone).await;
+    sleep(Duration::from_secs(27)).await;
+    assert_eq!(
+        answer(&mut phone, shows.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    assert_eq!(tool.ends().await, found("secret value one"));
 }
 
 async fn the_core_may_come_later(kind: Kind) {
