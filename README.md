@@ -29,9 +29,8 @@ sudo alohomora sudo on               # asks your phone: if you approve, sudo ask
 ```
 
 - **Installing changes nothing about sudo.** Only `sudo on` does, and `sudo alohomora sudo off` takes it back. So does removing the package.
-- **You cannot lock yourself out by switching it on.** If you don't confirm the trial within 10 minutes, or the machine restarts, sudo goes back to how it was.
+- **You cannot lock yourself out by switching it on.** If you don't approve it on your phone within 10 minutes, or it is cut short in any way, sudo goes back to exactly how it was.
 - **Your Linux password still works**, and so does the backup password. If Alohomora itself breaks, only the Linux password does. `sudo on` tells you if you have none.
-- **If you don't approve `sudo on` within 10 minutes**, or it is cut short in any way, sudo goes back to exactly how it was.
 - **On most hosted servers, the first user needs no password for sudo.** `sudo on` changes that: from then on sudo asks your phone.
 - **Every sudo is approved by itself.** `sudo on` stops if another setting would let sudo skip approval for a while after each command, and names the file and line.
 - **Check who built it before you install it**, because installing runs its scripts as root. If you have no `gh`, you trust the download from GitHub.
