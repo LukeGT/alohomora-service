@@ -299,8 +299,8 @@ impl GoBetween {
     async fn end_prompts(&self) {
         let callers: Vec<_> = self.callers().values().cloned().collect();
         for caller in callers {
-            for (path, nothing) in caller.end_prompts() {
-                self.completed(&caller, &path, Err(nothing)).await;
+            for (path, result) in caller.end_prompts() {
+                self.completed(&caller, &path, result).await;
             }
         }
     }
