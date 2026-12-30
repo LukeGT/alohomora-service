@@ -188,6 +188,8 @@ def read_by_alohomora():
 
 
 def compare():
+    # GitHub keeps no modes in what one job hands to the next.
+    (FILES / "phone").chmod(0o755)
     before = {file: file.read_bytes() for file in (MAIN, PAM)}
     others = {file: file.read_bytes() for file in OTHERS.iterdir()}
     for file in others:
