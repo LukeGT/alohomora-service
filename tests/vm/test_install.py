@@ -492,13 +492,15 @@ def a_program_stores_and_reads(uid, answers):
     go_between = lambda: run("systemctl", "show", "-P", "MainPID", f"alohomora-programs@{uid}.service")
     for name in ("4", "5"):
         upgraded(name)
-    # It starts each time, also when everything else starts too.
+    # It starts each time, also when everything else starts too. What failed before was killed by the tests.
+    journal = lambda *since: run("journalctl", "-b", "--no-pager", "-o", "short-precise", "-u", "alohomora-programs@*", *since)
+    print("".join(f"    before: {line}\n" for line in journal().splitlines() if "Failed with result" in line), end="")
+    since = f"@{time.time()}"
     for _ in range(30):
         old = go_between()
         run("systemctl", "restart", "--no-block", "alohomora-core.service", f"alohomora-programs@{uid}.service")
         wait_until(lambda: answers() and go_between() not in (old, "0\n"), "the go-between")
-    starts = run("journalctl", "-b", "--no-pager", "-o", "cat", "-u", "alohomora-programs@*")
-    print(f"    the go-between failed {starts.count('Failed with result')} times")
+    assert "Failed with result" not in journal("--since", since), journal("--since", since)
 
 
 def removing_and_installing_again():
