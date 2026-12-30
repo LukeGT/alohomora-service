@@ -36,6 +36,8 @@ pub fn ended(ended: &Ended) -> &'static str {
         Ended::Expired => EXPIRED,
         Ended::Refused => CHANGED,
         // An approval of something else than what was asked is none.
-        Ended::Cancelled | Ended::Interrupted | Ended::Approved(_) => CANCELLED,
+        Ended::Cancelled | Ended::Interrupted | Ended::Approved(_) | Ended::ToStore(..) => {
+            CANCELLED
+        }
     }
 }

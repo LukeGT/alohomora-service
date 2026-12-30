@@ -25,7 +25,7 @@ STATE = pathlib.Path("/var/lib/alohomora/current")
 PASSWORD = "throwaway-password"
 USER = "tester"
 HOME = f"/home/{USER}"
-SOCKETS = ["alohomora-core.socket", "alohomora-sudo.socket"]
+SOCKETS = ["alohomora-core.socket", "alohomora-sudo.socket", "alohomora-programs.socket"]
 STAND_IN = pathlib.Path("/etc/systemd/system/alohomora-network.service.d/test.conf")
 
 

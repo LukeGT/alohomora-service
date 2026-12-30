@@ -14,15 +14,20 @@ use rustix::fs::{FileType, Stat};
 use sha2::{Digest, Sha256};
 
 use super::{
-    accounts::{group_named, group_with_gid, Account},
     arguments::shorten,
     files::{can_be_a_path, facts, resolve, Budget, Found, Program, Root, Running},
     options::{Options, UnknownOptions},
-    processes,
     runs::Runs,
     sudoers::{SecurePath, Sudoers},
 };
-use crate::{process_tree::ProcTree, root_core::requests::text};
+use crate::{
+    process_tree::ProcTree,
+    root_core::{
+        accounts::{group_named, group_with_gid, Account},
+        processes,
+        requests::text,
+    },
+};
 
 /// The number of the device behind `/dev/null`, and behind `/dev/full`.
 const NULL: (u32, u32) = (1, 3);

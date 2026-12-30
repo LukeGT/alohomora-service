@@ -31,6 +31,7 @@ use rustix::process::{geteuid, getrlimit, kill_process, Pid, Resource, Signal};
 use zeroize::Zeroizing;
 
 const CORE: &str = env!("CARGO_BIN_EXE_alohomora-core");
+const PROGRAMS: &str = env!("CARGO_BIN_EXE_alohomora-programs");
 const NETWORK: &str = env!("CARGO_BIN_EXE_alohomora-network");
 
 struct Scratch(PathBuf);
@@ -128,18 +129,21 @@ fn network_command(socket: &Path) -> Command {
 }
 
 #[test]
-fn the_core_does_not_start_if_it_cannot_lock_its_memory() {
-    let output = Command::new("sh")
-        .args(["-c", "ulimit -l 0; exec \"$0\"", CORE])
-        .output()
-        .unwrap();
+fn whoever_has_secrets_does_not_start_if_it_cannot_lock_its_memory() {
     if geteuid().is_root() {
         return; // Root may lock memory whatever the limit is.
     }
-    assert!(!output.status.success());
-    let text = String::from_utf8_lossy(&output.stderr);
-    assert!(text.contains("Cannot keep memory off the disk"), "{text}");
-    assert_eq!(text.lines().count(), 1, "it went on: {text}");
+    for program in [CORE, PROGRAMS] {
+        let output = Command::new("sh")
+            .args(["-c", "ulimit -l 0; exec \"$0\"", program])
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Cannot keep memory off the disk"), "{text}");
+        assert_eq!(text.lines().count(), 1, "it went on: {text}");
+    }
 }
 
 /// Needs `ulimit -l unlimited`, which CI sets.
@@ -163,18 +167,22 @@ fn either_process_can_end_and_come_back() {
     fs::write(credentials.join("local_key"), &*keep.0.borrow()).unwrap();
     let socket = scratch.0.join("socket");
     let sudo_socket = scratch.0.join("sudo");
+    let programs_socket = scratch.0.join("programs");
 
     // As the socket unit does, it opens the socket and becomes the core on the first connection.
     let start_core = || {
         let _ = fs::remove_file(&socket);
         let _ = fs::remove_file(&sudo_socket);
+        let _ = fs::remove_file(&programs_socket);
         let core = Process::start(
             Command::new("systemd-socket-activate")
                 .arg("--listen")
                 .arg(&socket)
                 .arg("--listen")
                 .arg(&sudo_socket)
-                .arg("--fdname=alohomora-core.socket:alohomora-sudo.socket")
+                .arg("--listen")
+                .arg(&programs_socket)
+                .arg("--fdname=alohomora-core.socket:alohomora-sudo.socket:alohomora-programs.socket")
                 .arg(format!("--setenv=STATE_DIRECTORY={}", state.display()))
                 .arg(format!(
                     "--setenv=CREDENTIALS_DIRECTORY={}",
@@ -329,8 +337,12 @@ fn repository() -> &'static Path {
 }
 
 #[test]
-fn both_units_are_sandboxed() {
-    for unit in ["alohomora-core.service", "alohomora-network.service"] {
+fn every_unit_is_sandboxed() {
+    for unit in [
+        "alohomora-core.service",
+        "alohomora-network.service",
+        "alohomora-programs@.service",
+    ] {
         let output = Command::new("systemd-analyze")
             // 1.5 of 10, where 10 is no protection at all.
             .args(["security", "--offline=yes", "--no-pager", "--threshold=15"])
@@ -345,7 +357,7 @@ fn both_units_are_sandboxed() {
 /// The settings that the design rests on. The score above would hardly notice if one went.
 #[test]
 fn the_units_keep_what_the_design_needs() {
-    let required: [(&str, &[&str]); 4] = [
+    let required: [(&str, &[&str]); 6] = [
         (
             "alohomora-core.socket",
             &[
@@ -364,9 +376,37 @@ fn the_units_keep_what_the_design_needs() {
             ],
         ),
         (
+            "alohomora-programs.socket",
+            &[
+                "ListenStream=/run/alohomora-programs.sock",
+                "Service=alohomora-core.service",
+                // Until somebody says whose programs may ask.
+                "SocketUser=root",
+                "SocketMode=0600",
+            ],
+        ),
+        (
+            "alohomora-programs@.service",
+            &[
+                "Type=notify",
+                "WatchdogSec=60",
+                "Restart=always",
+                "User=%i",
+                "BindsTo=user@%i.service",
+                "LimitMEMLOCK=infinity",
+                "LimitCORE=0",
+                "CapabilityBoundingSet=",
+                "NoNewPrivileges=yes",
+                "PrivateNetwork=yes",
+                "RestrictAddressFamilies=AF_UNIX",
+                "ProtectSystem=strict",
+                "ProtectHome=tmpfs",
+            ],
+        ),
+        (
             "alohomora-core.service",
             &[
-                "Sockets=alohomora-core.socket alohomora-sudo.socket",
+                "Sockets=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket",
                 "Type=notify",
                 "WatchdogSec=60",
                 "LimitMEMLOCK=infinity",

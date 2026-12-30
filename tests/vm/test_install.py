@@ -460,6 +460,47 @@ def whose_programs_ask():
     # sudo still works after all these restarts.
     the_phone("approve")
     sudo_asks_the_phone()
+    if shutil.which("secret-tool"):
+        a_program_stores_and_reads(uid(CLOUD), lambda: answers(CLOUD))
+
+
+def a_program_stores_and_reads(uid, answers):
+    """With the package's own go-between and the phone, also while the package is upgraded."""
+    session = [*as_user(CLOUD), "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"]
+    lookup = [*session, "secret-tool", "lookup", "service", "test"]
+    stored = subprocess.run([*session, "secret-tool", "store", "--label=Test", "service", "test"], input="a value", text=True, capture_output=True, timeout=30)
+    equal((stored.returncode, stored.stderr), (0, ""))
+    equal(run(*lookup, timeout=30), "a value")
+    the_phone("deny")
+    denied = subprocess.run(lookup, text=True, capture_output=True, timeout=30)
+    assert denied.returncode and "a value" not in denied.stdout, denied
+    print("    denied:", denied.stderr.strip())
+
+    def upgraded(name):
+        the_phone("hold")
+        before = len(events("program"))
+        waiting = subprocess.Popen(lookup, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_until(lambda: len(events("program")) > before, "the request")
+        old = go_between()
+        install_package(newer(name))
+        wait_until(lambda: answers() and go_between() != old, "the new go-between")
+        the_phone("approve")
+        said = waiting.communicate(timeout=60)
+        # Who asked the go-between that was replaced gets an error, and never an empty answer.
+        assert waiting.returncode and said[1], (waiting.returncode, said)
+        print("    an upgrade meanwhile:", said[1].strip())
+        equal(run(*lookup, timeout=30), "a value")
+
+    go_between = lambda: run("systemctl", "show", "-P", "MainPID", f"alohomora-programs@{uid}.service")
+    for name in ("4", "5"):
+        upgraded(name)
+    # It starts each time, also when everything else starts too.
+    for _ in range(30):
+        old = go_between()
+        run("systemctl", "restart", "--no-block", "alohomora-core.service", f"alohomora-programs@{uid}.service")
+        wait_until(lambda: answers() and go_between() not in (old, "0\n"), "the go-between")
+    starts = run("journalctl", "-b", "--no-pager", "-o", "cat", "-u", "alohomora-programs@*")
+    print(f"    the go-between failed {starts.count('Failed with result')} times")
 
 
 def removing_and_installing_again():

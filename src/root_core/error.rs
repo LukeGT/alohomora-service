@@ -57,6 +57,18 @@ pub enum StoreError {
     NoPhone,
     #[error("no such {0}")]
     NotFound(&'static str),
+    #[error(
+        "nothing was found, but not every secret can be read, so it may be there. `sudo alohomora devices` \
+         says what is wrong"
+    )]
+    MayBeUnreadable,
+    #[error(
+        "more than one collection cannot be read, and any of them may be the default one, so none can be \
+         repaired. `sudo alohomora devices` says what is wrong"
+    )]
+    MayBeDefault,
+    #[error("the default collection cannot be deleted while there are others")]
+    IsDefault,
     #[error("a label must not be empty")]
     EmptyLabel,
     #[error("the alias is in use by another collection")]

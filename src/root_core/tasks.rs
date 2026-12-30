@@ -231,7 +231,7 @@ impl Tasks {
                     }
                 };
                 let (master, password, unstored) = match ended {
-                    Ended::Approved(Approval::NewPassword(master, password, unstored)) => {
+                    Ended::ToStore(Approval::NewPassword(master, password), unstored) => {
                         (master, password, unstored)
                     }
                     // Nothing else can be wrong with it.

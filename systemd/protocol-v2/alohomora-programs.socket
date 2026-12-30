@@ -1,0 +1,17 @@
+# Where the go-between of the programs asks the root core. Its owner is the user whose programs may ask,
+# and the core serves nobody else. The installer names that user with a drop-in (`SocketUser=`). As long
+# as it is root, no program can ask. systemd keeps it open while the core is restarted, as for sudo.
+[Unit]
+Description=Alohomora: socket of the root core for programs
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
+
+[Socket]
+ListenStream=/run/alohomora-programs.sock
+Service=alohomora-core.service
+SocketUser=root
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

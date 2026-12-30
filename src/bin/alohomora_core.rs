@@ -1,8 +1,7 @@
 //! The root core of Protocol v2. It holds every key and never touches the network; see
 //! `pass_secret_service::root_core` and `systemd/protocol-v2/`.
 //!
-//! So far only sudo's helper and the `alohomora` command can ask it for something: the Secret Service is
-//! not connected yet.
+//! Sudo's helper, the `alohomora` command and the go-between of the programs can ask it for something.
 //!
 //! | Variable | What it sets |
 //! | --- | --- |
@@ -31,6 +30,7 @@ use pass_secret_service::{
         network_link::{self, NetworkUser},
         pairing::{self, attestation::App, Pairing},
         process::protect_memory,
+        programs,
         requests::{Requests, Settings},
         store::Store,
         sudo::{self, ApprovedSudos},
@@ -63,10 +63,14 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let [listener, helpers] =
-        service_manager::listeners(["alohomora-core.socket", "alohomora-sudo.socket"])?;
+    let [listener, helpers, programs] = service_manager::listeners([
+        "alohomora-core.socket",
+        "alohomora-sudo.socket",
+        "alohomora-programs.socket",
+    ])?;
     listener.set_nonblocking(true)?;
     helpers.set_nonblocking(true)?;
+    programs.set_nonblocking(true)?;
     let relay = RelayName::try_from(env::var("ALOHOMORA_RELAY")?)?;
     let runtime = directory("RUNTIME_DIRECTORY")?;
     let pairing = pairing::Settings {
@@ -86,7 +90,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         .block_on(async {
             let listener = UnixListener::from_std(listener)?;
             let helpers = UnixListener::from_std(helpers)?;
+            let programs = UnixListener::from_std(programs)?;
             let user = NetworkUser::owning(&listener)?;
+            let programs_user = programs::user_of(&programs)?;
+            if programs_user.is_none() {
+                log::warn!("No user's programs can ask: alohomora-programs.socket belongs to root");
+            }
             // Before anything else runs, so that it never ends without closing the connections.
             let told = signal(SignalKind::terminate())?;
             let (requests, worker) = Requests::new(store.clone(), settings);
@@ -101,6 +110,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 never = network_link::serve(&listener, user, &*store, &relay, &requests) => match never {},
                 never = sudo::serve(&helpers, &requests, store.clone(), geteuid(), &approved) => match never {},
                 never = commands::serve(&commands, geteuid().as_raw(), pairing, approved.clone()) => match never {},
+                never = programs::serve(&programs, &requests, store.clone(), programs_user) => {
+                    match never {}
+                }
                 end = worker => Ok(end?),
                 () = stop_when_told(told, &requests) => Ok(()),
                 end = service_manager::ready_and_alive() => match end? {},

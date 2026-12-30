@@ -1,7 +1,11 @@
 //! Helpers shared by unit tests.
 
 use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -67,4 +71,70 @@ pub fn hostile_names() -> Vec<String> {
     .into_iter()
     .chain(["a".repeat(100_000), "../".repeat(5_000)])
     .collect()
+}
+
+/// Ends with the test, whatever happens to that.
+pub fn tied(command: &mut Command) -> &mut Command {
+    // SAFETY: only this one call, which is allowed there.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        })
+    }
+}
+
+/// A session bus that nothing else is on. It can start no services, since it knows none.
+pub struct PrivateBus {
+    pub address: String,
+    daemon: Child,
+}
+
+const BUS: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=PATH</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+impl PrivateBus {
+    pub fn is_installed() -> bool {
+        let mut version = Command::new("dbus-daemon");
+        version.arg("--version").stdout(Stdio::null());
+        version.status().is_ok()
+    }
+
+    pub fn start(directory: &Path) -> Self {
+        let config = directory.join("bus.conf");
+        let path = directory.join("bus");
+        fs::write(&config, BUS.replace("PATH", path.to_str().unwrap())).unwrap();
+        let mut command = Command::new("dbus-daemon");
+        command
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut daemon = tied(&mut command).spawn().unwrap();
+        let mut address = String::new();
+        let mut output = BufReader::new(daemon.stdout.take().unwrap());
+        output.read_line(&mut address).unwrap();
+        Self {
+            address: address.trim().to_owned(),
+            daemon,
+        }
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
 }

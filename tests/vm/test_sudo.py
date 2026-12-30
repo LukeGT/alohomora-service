@@ -687,7 +687,7 @@ def main():
     for test in TESTS:
         if ONLY and not any(name in test.__name__ for name in ONLY):
             continue
-        # Three denials in ten minutes would block the user. A new core knows of none.
+        # A user may ask five times in a minute. A new core knows of none of them.
         run("systemctl", "restart", "alohomora-core.service")
         try:
             test()

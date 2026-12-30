@@ -152,6 +152,8 @@ pub enum Settled {
     Cancelled,
     /// Something changed after it was shown.
     Refused,
+    /// What was approved could not be done.
+    Failed,
     /// It ended before the password was there.
     NotWaiting,
 }

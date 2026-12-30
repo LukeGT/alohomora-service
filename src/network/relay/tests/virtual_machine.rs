@@ -116,7 +116,9 @@ impl Log {
 
     fn request(&self, shows: &Shows) {
         let Some(Action::Sudo(sudo)) = &shows.request.action else {
-            panic!("not sudo");
+            // What a program asks. The script knows what that was.
+            let id = hex::encode(&shows.request.request_id);
+            return self.note(&serde_json::json!({ "event": "program", "id": id }));
         };
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let maybe = |bytes: &Option<Vec<u8>>| bytes.as_deref().map(text);

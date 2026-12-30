@@ -461,7 +461,7 @@ fn stand_in_core(directory: &std::path::Path, answer: impl Fn(&mut UnixStream) +
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let _question = crate::sudo_socket::receive(&stream).unwrap();
+            let _question = crate::local_socket::receive(&stream).unwrap();
             answer(&mut stream);
         }
     });

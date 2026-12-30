@@ -271,6 +271,7 @@ async fn approve<D: Disk + Send + Sync + 'static>(
     Ok(Reply::Settled(match settlement {
         Settlement::Settled(Outcome::Approved) => Settled::Approved,
         Settlement::Settled(Outcome::Refused) => Settled::Refused,
+        Settlement::Settled(Outcome::Failed) => Settled::Failed,
         Settlement::Settled(_) => Settled::Cancelled,
         Settlement::NotWaiting => Settled::NotWaiting,
     }))

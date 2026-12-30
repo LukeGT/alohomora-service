@@ -18,7 +18,6 @@ use rustix::process::{geteuid, Pid, Uid};
 use tokio::net::UnixListener;
 
 use super::{
-    processes::*,
     reading::Reading,
     report::Report,
     serve,
@@ -27,6 +26,7 @@ use super::{
 };
 use crate::{
     root_core::{
+        processes::*,
         requests::{text, RequesterProcess, Requests, Settings},
         tests::support::Sample,
     },

@@ -617,28 +617,18 @@ fn ten_requests_of_a_user_and_thirty_in_all_may_wait() {
 }
 
 #[test]
-fn a_user_who_is_denied_too_often_is_blocked_for_ten_minutes() {
-    let mut run = Run::new();
-    for time in [0, 200, 599] {
+fn denials_never_block_anybody_however_many_there_are() {
+    let mut run = Run::with(Settings {
+        requests_per_minute: 1000,
+        ..Settings::default()
+    });
+    for time in 0..100 {
         run.until(time);
         let request = run.ask();
         run.end(request, Outcome::Denied);
+        assert!(run.state.may_ask(ALICE, at(time)).is_ok());
     }
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
-    assert!(run.ask_of(BOB, &[PHONE]).is_ok());
-    run.until(599 + 10 * MINUTE - 1);
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
-    run.until(599 + 10 * MINUTE);
-    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
-
-    // Not if they are further apart.
-    let mut run = Run::new();
-    for time in [0, 200, 600] {
-        run.until(time);
-        let request = run.ask();
-        run.end(request, Outcome::Denied);
-    }
-    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
+    assert_eq!(run.outcomes().len(), 100);
 }
 
 #[test]
@@ -647,10 +637,19 @@ fn a_block_holds_at_once_until_root_ends_it() {
     let (other, denied) = (run.ask(), run.ask());
     run.step(Event::DeniedAndBlocked(denied, PHONE));
     assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
+    assert!(run.ask_of(BOB, &[PHONE]).is_ok());
     assert_eq!(run.outcomes(), [(0, Outcome::Denied)]);
     run.step(Event::Unblock(ALICE));
     assert_eq!(run.outcomes()[1..], [(0, Outcome::Cancelled)]);
     assert!(run.state.prepared(other).is_none());
+    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
+
+    // By itself after ten minutes.
+    let denied = run.ask();
+    run.step(Event::DeniedAndBlocked(denied, PHONE));
+    run.until(10 * MINUTE - 1);
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
+    run.until(10 * MINUTE);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 }
 
@@ -664,12 +663,8 @@ fn only_the_first_end_counts() {
     }
     run.until(2 * HOUR);
     assert_eq!(run.outcomes(), [(0, Outcome::Approved)]);
-    // And a denial that came too late is not held against the user.
-    let next = run.ask();
-    run.end(next, Outcome::Denied);
-    run.until(2 * HOUR + 1);
-    let next = run.ask();
-    run.end(next, Outcome::Denied);
+    // And a block that came too late blocks nobody.
+    run.step(Event::DeniedAndBlocked(request, PHONE));
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 }
 
@@ -891,15 +886,40 @@ fn what_a_phone_knows_is_kept_as_it_happens() {
 }
 
 #[test]
-fn coming_back_counts_for_no_limit() {
+fn as_many_come_back_as_can_wait() {
     let mut run = Run::restarted(100, 0);
+    // One that is asked first takes no place away from those that waited already.
+    let new = run.ask();
     for _ in 0..10 {
+        assert_eq!(run.state.may_return(ALICE), Ok(()));
         run.take_back(50, &[(PHONE, Known::Notified), (TABLET, Known::Notified)]);
     }
-    // They still fill the user's places.
+    // They fill the user's places for new ones.
+    run.end(new, Outcome::Cancelled);
     assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
     run.end(run.state.newest(), Outcome::Cancelled);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
+
+    // Whatever became of them, no more come back, however long this takes.
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    run.until(50 + HOUR);
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    for uid in [BOB, BOB + 1] {
+        for _ in 0..10 {
+            assert_eq!(run.state.may_return(uid), Ok(()));
+            run.step(Event::Asked {
+                uid,
+                origin: Origin::Returned {
+                    asked_at: at(run.now),
+                    phones: Phones::new(),
+                },
+                can_return: true,
+                devices: [PHONE].into(),
+                prepared: (),
+            });
+        }
+    }
+    assert_eq!(run.state.may_return(BOB + 2), Err(TooMany::Requests));
 }
 
 #[test]

@@ -29,9 +29,9 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::super::processes::{self, Disguise};
 use super::{
     arguments::shorten,
-    processes::{self, Disguise},
     reading::{list, Reading},
 };
 

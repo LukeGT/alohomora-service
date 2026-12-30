@@ -11,6 +11,7 @@
 mod handshakes;
 mod pairing;
 mod phone;
+mod programs;
 mod relays;
 mod restarts;
 mod scenarios;
@@ -42,6 +43,7 @@ use crate::{
         pairing::{
             attestation::tests::Maker, tests::settings as pairing_settings, Pairing, WINDOW,
         },
+        programs as core_programs,
         requests::{Question, Requests, Settings, Status, Ticket},
         store::Store,
         sudo::{self, ApprovedSudos},
@@ -61,9 +63,9 @@ struct World {
     maker: Maker,
     worker: JoinHandle<io::Result<()>>,
     settings: Settings,
-    /// The sockets of the network process and of sudo's helpers. As with systemd, they stay open
+    /// The sockets of the network process, of sudo's helpers and of the programs. As with systemd, they stay open
     /// while there is no core.
-    sockets: [std::os::unix::net::UnixListener; 2],
+    sockets: [std::os::unix::net::UnixListener; 3],
     /// What the core does, apart from `worker`.
     core: JoinSet<()>,
     /// How long a pairing may take.
@@ -119,7 +121,8 @@ impl World {
         let directory = Directory(std::env::temp_dir().join(name));
         std::fs::create_dir(&directory.0).unwrap();
         let socket = directory.0.join("socket");
-        let sockets = [&socket, &directory.0.join("sudo")].map(|path| {
+        let sockets = ["socket", "sudo", "programs"].map(|name| {
+            let path = directory.0.join(name);
             let socket = std::os::unix::net::UnixListener::bind(path).unwrap();
             socket.set_nonblocking(true).unwrap();
             socket
@@ -184,7 +187,7 @@ impl World {
 
     /// Everybody who may ask this core something.
     fn serve(&mut self) {
-        let [network, helpers] = self
+        let [network, helpers, programs] = self
             .sockets
             .each_ref()
             .map(|socket| UnixListener::from_std(socket.try_clone().unwrap()).unwrap());
@@ -199,6 +202,11 @@ impl World {
         let same = approved.clone();
         self.core.spawn(async move {
             match sudo::serve(&helpers, &requests, store, geteuid(), &same).await {}
+        });
+        let (store, requests) = (self.store.clone(), self.requests.clone());
+        self.core.spawn(async move {
+            let user = core_programs::user_of(&programs).unwrap();
+            match core_programs::serve(&programs, &requests, store, user).await {}
         });
         let commands = commands::listen(&self.directory.0).unwrap();
         let pairing = Arc::new(Pairing {
