@@ -473,8 +473,7 @@ def a_program_stores_and_reads(uid, answers):
     equal(run(*lookup, timeout=30), "a value")
     the_phone("deny")
     denied = subprocess.run(lookup, text=True, capture_output=True, timeout=30)
-    assert denied.returncode and "a value" not in denied.stdout, denied
-    print("    denied:", denied.stderr.strip())
+    assert denied.returncode and not denied.stdout, denied
 
     def upgraded(name):
         the_phone("hold")
@@ -484,11 +483,10 @@ def a_program_stores_and_reads(uid, answers):
         old = go_between()
         install_package(newer(name))
         wait_until(lambda: answers() and go_between() != old, "the new go-between")
-        the_phone("approve")
+        # Who asked the go-between that was replaced hears that it got nothing, as if it was denied.
         said = waiting.communicate(timeout=60)
-        # Who asked the go-between that was replaced gets an error, and never an empty answer.
-        assert waiting.returncode and said[1], (waiting.returncode, said)
-        print("    an upgrade meanwhile:", said[1].strip())
+        assert waiting.returncode and not said[0], (waiting.returncode, said)
+        the_phone("approve")
         equal(run(*lookup, timeout=30), "a value")
 
     go_between = lambda: run("systemctl", "show", "-P", "MainPID", f"alohomora-programs@{uid}.service")
