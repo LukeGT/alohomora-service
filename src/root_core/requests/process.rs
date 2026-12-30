@@ -1,6 +1,6 @@
 use std::{
     io,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
 };
 
 use rustix::{
@@ -34,6 +34,18 @@ impl RequesterProcess {
             pid,
             pidfd: pidfd_open(pid, PidfdFlags::NONBLOCK)?,
         })
+    }
+
+    /// Fails if it is no pidfd, or if its process has ended.
+    pub fn from_pidfd(pidfd: OwnedFd) -> io::Result<Self> {
+        let path = format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd());
+        let info = std::fs::read_to_string(path)?;
+        let pid = info.lines().find_map(|line| line.strip_prefix("Pid:"));
+        // -1 if it has ended, 0 if it is not to be seen from here.
+        let pid = pid.and_then(|pid| pid.trim().parse().ok());
+        let pid = pid.filter(|pid| *pid > 0).and_then(Pid::from_raw);
+        let pid = pid.ok_or_else(|| io::Error::other("the program that asks has ended"))?;
+        Ok(Self { pid, pidfd })
     }
 
     pub fn is_running(&self) -> bool {

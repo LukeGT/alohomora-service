@@ -9,16 +9,13 @@
 //! | [`options`] | sudo's own options |
 //! | [`runs`] | Which files decide what the command does |
 //! | [`files`] | Files as that process sees them |
-//! | [`processes`], [`accounts`] | Who asks, and who writes to its input |
 //! | [`password`] | The backup password in the place of the Linux password |
 //! | [`sudoers`] | Two settings of the sudoers file |
 
-mod accounts;
 mod arguments;
 mod files;
 pub mod options;
 mod password;
-mod processes;
 mod reading;
 pub mod report;
 mod runs;
@@ -29,7 +26,7 @@ use std::{convert::Infallible, future::pending, io, os::fd::OwnedFd, sync::Arc, 
 use log::{info, warn};
 use rustix::process::{Pid, Uid};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, Interest},
+    io::AsyncReadExt,
     net::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
         UnixListener, UnixStream,
@@ -45,10 +42,11 @@ use super::requests::{
     claim::Claim, Action, Ended, NotAsked, Question, RequesterProcess, Requests, Status, Ticket,
     TooMany,
 };
-use super::{disk::Disk, store::Store};
+use super::{disk::Disk, processes, store::Store};
 use crate::{
+    local_socket::{first_byte, read_line, say},
     process_tree::ProcTree,
-    sudo_socket::{self, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
+    sudo_socket::{End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
 };
 
 /// More than there can be requests. Whoever comes next waits.
@@ -109,7 +107,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     let helper = RequesterProcess::open(helper);
     let (first, descriptors) = timeout(SAY_TIMEOUT, first_byte(&stream)).await??;
     let (mut reader, mut writer) = stream.into_split();
-    let line = timeout(SAY_TIMEOUT, read_line(first, &mut reader)).await??;
+    let line = timeout(SAY_TIMEOUT, read_line(first, &mut reader, MOST_BYTES)).await??;
     let claim = match serde_json::from_slice(&line)? {
         FromHelper::Ask => None,
         FromHelper::AskAgain(Token(token)) => Some(serde_json::from_str::<Claim>(&token)?),
@@ -166,41 +164,14 @@ async fn converse<D: Disk + Send + Sync + 'static>(
         Ended::Approved(_) => End::Approved,
         Ended::Denied => End::Denied,
         Ended::Expired => End::Expired,
-        Ended::Cancelled => End::Cancelled,
+        // Nothing is stored for sudo.
+        Ended::Cancelled | Ended::ToStore(..) => End::Cancelled,
         Ended::Refused => End::Changed,
         // The connection has to stay open until this process has ended. The helper then finds the
         // next core, and not this one again.
         Ended::Interrupted => pending().await,
     };
     say(&mut writer, &ToHelper::Ended(end)).await
-}
-
-/// One byte after the other, so that nothing that follows the line is in a buffer.
-async fn read_line(first: u8, reader: &mut OwnedReadHalf) -> io::Result<Vec<u8>> {
-    let mut line = vec![first];
-    while line.last() != Some(&b'\n') {
-        if line.len() >= MOST_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        line.push(reader.read_u8().await?);
-    }
-    Ok(line)
-}
-
-/// The descriptors that the helper passes come with the first byte.
-async fn first_byte(stream: &UnixStream) -> io::Result<(u8, Vec<OwnedFd>)> {
-    loop {
-        stream.readable().await?;
-        match stream.try_io(Interest::READABLE, || sudo_socket::receive(stream)) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            received => return received,
-        }
-    }
-}
-
-async fn say(writer: &mut OwnedWriteHalf, message: &ToHelper) -> io::Result<()> {
-    let line = serde_json::to_string(message)? + "\n";
-    writer.write_all(line.as_bytes()).await
 }
 
 async fn ask(

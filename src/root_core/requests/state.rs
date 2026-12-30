@@ -39,7 +39,7 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 /// Pending requests (6.7).
 const MAX_PENDING: usize = 30;
 const MAX_PENDING_PER_USER: usize = 10;
-const DENIALS_THAT_BLOCK: usize = 3;
+/// After "Deny and block" on a phone. **Nothing else blocks a user**, however often they deny.
 const BLOCK: Duration = Duration::from_secs(10 * 60);
 /// Push messages to one phone for one user's requests, in a minute (9.3). The limit on new requests
 /// is not enough: up to ten of them may have waited for the relay, and would go out together. The
@@ -137,8 +137,7 @@ pub enum TooMany {
 pub enum Origin {
     /// Only after [`RequestsState::may_ask`].
     New,
-    /// It was asked at that time, of a core that has ended. No limit holds it up, because it passed
-    /// them then.
+    /// Only after [`RequestsState::may_return`]. It was asked at that time, of a core that has ended.
     Returned { asked_at: BootTime, phones: Phones },
 }
 
@@ -256,10 +255,11 @@ struct ConnectionState {
 struct UserState {
     /// The requests of the last minute, whatever became of them.
     asked: VecDeque<BootTime>,
-    denied: VecDeque<BootTime>,
     /// The push messages of the last minute, to all phones. Not those that were never sent.
     pushed: VecDeque<(BootTime, DeviceId, WakeId)>,
     blocked_until: Option<BootTime>,
+    /// How many requests this core has taken back, whatever became of them.
+    returned: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,6 +336,17 @@ impl<P> RequestsState<P> {
         (!too_many).then_some(()).ok_or(TooMany::Requests)
     }
 
+    /// Whether a request of this user can still come back (6.7). It passed the limits on new requests
+    /// when it was asked. **No more can come back than could wait**: a program can keep the ids of
+    /// requests that it has cancelled, and would present them all to the next core. They are counted apart
+    /// from new requests, which may be here first and must not take their places.
+    pub fn may_return(&self, uid: u32) -> Result<(), TooMany> {
+        let own = self.users.get(&uid).map_or(0, |user| user.returned);
+        let all: usize = self.users.values().map(|user| user.returned).sum();
+        let has_room = own < MAX_PENDING_PER_USER && all < MAX_PENDING;
+        has_room.then_some(()).ok_or(TooMany::Requests)
+    }
+
     /// The number of the last request that was asked.
     pub fn newest(&self) -> RequestNumber {
         RequestNumber(self.last_request)
@@ -384,15 +395,14 @@ impl<P> RequestsState<P> {
     fn forget(&mut self, now: BootTime) {
         for user in self.users.values_mut() {
             forget_before(&mut user.asked, |at| *at, now, MINUTE);
-            forget_before(&mut user.denied, |at| *at, now, BLOCK);
             forget_before(&mut user.pushed, |(at, _, _)| *at, now, MINUTE);
             user.blocked_until = user.blocked_until.filter(|until| *until > now);
         }
         self.users.retain(|_, user| {
             !user.asked.is_empty()
-                || !user.denied.is_empty()
                 || !user.pushed.is_empty()
                 || user.blocked_until.is_some()
+                || user.returned > 0
         });
         self.no_wakes_until = self.no_wakes_until.filter(|until| *until > now);
     }
@@ -416,9 +426,6 @@ impl<P> RequestsState<P> {
                 self.ask(request, now, effects);
             }
             Event::Ended(request, outcome, by) => {
-                if let (Outcome::Denied, Some(uid)) = (outcome, self.uid_of(request)) {
-                    self.deny(uid, false, now);
-                }
                 self.end(request, outcome, by, now, effects);
             }
             Event::Storing(number) => {
@@ -433,7 +440,7 @@ impl<P> RequestsState<P> {
             }
             Event::DeniedAndBlocked(request, by) => {
                 if let Some(uid) = self.uid_of(request) {
-                    self.deny(uid, true, now);
+                    self.users.entry(uid).or_default().blocked_until = Some(now + BLOCK);
                 }
                 self.end(request, Outcome::Denied, Some(by), now, effects);
             }
@@ -449,7 +456,6 @@ impl<P> RequestsState<P> {
             Event::Unblock(uid) => {
                 if let Some(user) = self.users.get_mut(&uid) {
                     user.blocked_until = None;
-                    user.denied.clear();
                 }
                 self.end_all(
                     |request| request.uid == uid,
@@ -548,7 +554,10 @@ impl<P> RequestsState<P> {
                 self.users.entry(uid).or_default().asked.push_back(now);
                 (now, Phones::new())
             }
-            Origin::Returned { asked_at, phones } => (asked_at, phones),
+            Origin::Returned { asked_at, phones } => {
+                self.users.entry(uid).or_default().returned += 1;
+                (asked_at, phones)
+            }
         };
         let copy = |known: Option<&Known>| {
             let known = known.copied();
@@ -617,15 +626,6 @@ impl<P> RequestsState<P> {
             request: number,
             remaining,
         })
-    }
-
-    fn deny(&mut self, uid: u32, block: bool, now: BootTime) {
-        let user = self.users.entry(uid).or_default();
-        user.denied.push_back(now);
-        if block || user.denied.len() >= DENIALS_THAT_BLOCK {
-            user.denied.clear();
-            user.blocked_until = Some(now + BLOCK);
-        }
     }
 
     /// Nothing happens if it has ended already: the first end counts.

@@ -136,6 +136,9 @@ impl Unread {
     }
 }
 
+/// Those that can be read, and the ids of the others.
+pub type AllCollections = (Vec<Collection>, BTreeSet<CollectionId>);
+
 /// An open store. The directory stays locked while it exists.
 pub struct Store<D: Disk> {
     disk: D,
@@ -737,6 +740,23 @@ impl<D: Disk> Store<D> {
         Ok(self.folder().collections(&self.keys)?.records)
     }
 
+    /// The same, and the ids of those that cannot be read, or that are missing while there are items of
+    /// theirs.
+    pub fn all_collections(&self) -> Result<AllCollections> {
+        self.collections_with(&*self.read_items()?)
+    }
+
+    fn collections_with(&self, state: &State) -> Result<AllCollections> {
+        let folder = self.folder();
+        let records = folder.collections(&self.keys)?.records;
+        let of_items = state.items.values().map(|item| item.collection);
+        let mut unreadable: BTreeSet<_> = folder.ids()?.into_iter().chain(of_items).collect();
+        for collection in &records {
+            unreadable.remove(&collection.id);
+        }
+        Ok((records, unreadable))
+    }
+
     pub fn create_collection(&self, info: &CollectionInfo) -> Result<CollectionId> {
         let _state = self.write()?;
         let id = CollectionId::generate()?;
@@ -776,12 +796,24 @@ impl<D: Disk> Store<D> {
         folder.write(id, &self.keys.seal_collection(id, &records::encode(info))?)
     }
 
+    #[cfg(test)]
+    pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
+        self.delete_collection_if(id, |_| Ok(()))
+    }
+
     /// Deletes a collection with all its items. If that is interrupted, the collection is still
     /// there with the items that are left, and can be deleted again. An item that cannot be read
     /// stays, because nobody can tell where it belongs.
-    pub fn delete_collection(&self, id: &CollectionId) -> Result<()> {
+    ///
+    /// `check` gets [`Self::all_collections`], and none can change between that and the deletion.
+    pub fn delete_collection_if(
+        &self,
+        id: &CollectionId,
+        check: impl FnOnce(&AllCollections) -> Result<()>,
+    ) -> Result<()> {
         let mut state = self.write()?;
         self.require_collection(&state, id)?;
+        check(&self.collections_with(&state)?)?;
         let inside = state.items.values().filter(|item| item.collection == *id);
         let inside: Vec<_> = inside.map(|item| item.id).collect();
         let folder = self.folder();
@@ -800,6 +832,35 @@ impl<D: Disk> Store<D> {
     /// Every item that can be read, also if its collection cannot.
     pub fn items(&self) -> Result<Vec<Item>> {
         self.search(&BTreeMap::new())
+    }
+
+    /// The same as [`Self::search`], in one collection or in all, for whoever would make a new secret if
+    /// there was none. So **it finds nothing only if every item could be read**.
+    pub fn find(
+        &self,
+        attributes: &BTreeMap<String, String>,
+        within: Option<&CollectionId>,
+    ) -> Result<Vec<Item>> {
+        let mut found = self.search(attributes)?;
+        found.retain(|item| within.is_none_or(|within| item.collection == *within));
+        if found.is_empty() {
+            let state = self.read_items()?;
+            if self.folder().ids()? != state.items.keys().copied().collect() {
+                return Err(StoreError::MayBeUnreadable);
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn item(&self, id: &ItemId) -> Result<Item> {
+        self.find_item(&*self.read_items()?, id).cloned()
+    }
+
+    /// Whether there is a device that could approve something, or was.
+    pub fn is_set_up(&self) -> Result<bool> {
+        let _state = self.read()?;
+        // Damage is no sign of a new store.
+        Ok(!matches!(self.folder().is_uninitialised(), Ok(true)))
     }
 
     /// The items that have all of these attributes. No attributes match every item.

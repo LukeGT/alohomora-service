@@ -688,6 +688,7 @@ async fn approve(core: &mut Core, console: &Console, id: &str) -> Result<String,
         Settled::Approved => return Ok("Approved.".to_owned()),
         Settled::Cancelled => format!("{}, the program that asked is gone", wording::CANCELLED),
         Settled::Refused => wording::CHANGED.to_owned(),
+        Settled::Failed => "it was approved, but could not be done".to_owned(),
         Settled::NotWaiting => "the request ended before that".to_owned(),
     };
     Err(failed(format!("Nothing was approved: {why}.")))

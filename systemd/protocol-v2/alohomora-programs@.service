@@ -1,0 +1,60 @@
+# The go-between of the programs, on the session bus of the user with this number. It runs as that user,
+# because the bus takes nobody else. It is a unit of the system and not of the user's own manager, which
+# could neither lock its memory nor sandbox it.
+[Unit]
+Description=Alohomora: programs of user %i
+# The bus comes and goes with the user's manager.
+BindsTo=user@%i.service
+After=user@%i.service alohomora-programs.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/alohomora/alohomora-programs
+User=%i
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%i/bus
+Restart=always
+RestartSec=1
+WatchdogSec=60
+UMask=0077
+
+# It locks all its memory, and stops if it cannot.
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemoryMax=128M
+TasksMax=16
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+# Nothing of the user's but the bus.
+ProtectHome=tmpfs
+BindReadOnlyPaths=/run/user/%i/bus
+InaccessiblePaths=-/var/lib/alohomora -/var/lib/alohomora-service -/run/alohomora -/run/credentials
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+DevicePolicy=closed
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=user@%i.service

@@ -89,16 +89,21 @@ pub struct NoNetwork;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkUser(u32);
 
+/// Who a socket belongs to. The socket unit says it (`SocketUser=`).
+pub(super) fn owner(listener: &UnixListener) -> io::Result<u32> {
+    let address = listener.local_addr()?;
+    let path = address
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("the socket has no path"))?;
+    Ok(std::fs::symlink_metadata(path)?.uid())
+}
+
 impl NetworkUser {
     /// The owner of the socket, who is the only one but root that can connect to it. So the socket
     /// unit is the one place that names the user. Root is refused: the network process must not run
     /// as root.
     pub fn owning(listener: &UnixListener) -> io::Result<Self> {
-        let address = listener.local_addr()?;
-        let path = address
-            .as_pathname()
-            .ok_or_else(|| io::Error::other("the socket has no path"))?;
-        Self::new(std::fs::symlink_metadata(path)?.uid())
+        Self::new(owner(listener)?)
     }
 
     pub(super) fn new(uid: u32) -> io::Result<Self> {

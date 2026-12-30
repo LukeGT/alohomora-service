@@ -1,15 +1,15 @@
 # The root core: it holds every key and has no network. The network process is a separate unit.
 [Unit]
 Description=Alohomora root core
-Requires=alohomora-core.socket alohomora-sudo.socket
-After=alohomora-core.socket alohomora-sudo.socket
+Requires=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
+After=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
 # Not Requires=: the core works without it.
 Wants=alohomora-network.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-Sockets=alohomora-core.socket alohomora-sudo.socket
+Sockets=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
 ExecStart=/usr/local/lib/alohomora/alohomora-core
 Restart=on-failure
 RestartSec=3
@@ -30,8 +30,8 @@ OOMScoreAdjust=-500
 
 # It needs no capability to read its own files. sudo's helper, which has none of this sandbox, reads the
 # sudo process for it. CAP_SYS_PTRACE would be as good as root: with it, /proc lets the core write to
-# the memory of other processes, whatever system calls are blocked below. Connecting to a user's session
-# bus will need some capability. Add only that, with a reason.
+# the memory of other processes, whatever system calls are blocked below. Nor does it connect to
+# a user's session bus: the go-between does.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 PrivateNetwork=yes

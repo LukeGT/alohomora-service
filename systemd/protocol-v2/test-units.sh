@@ -6,7 +6,9 @@ set -euo pipefail
 # and /var/lib, and leaves everything there.
 #
 # Usage (as root): test-units.sh BIN_DIR
-#   BIN_DIR   holds alohomora-core, alohomora-network, and the test program protocol_v2_processes
+#   BIN_DIR   holds alohomora-core, alohomora-network, alohomora-programs, alohomora, and the test program
+#             protocol_v2_processes
+# It also needs secret-tool (libsecret-tools) and a session bus for each user (dbus-user-session).
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
@@ -20,7 +22,7 @@ lib=/usr/local/lib/alohomora
 store=/var/lib/alohomora/current
 network_user=alohomora-network
 install -d -m 0755 "${lib}"
-install -m 0755 "${bin}/alohomora-core" "${bin}/alohomora-network" "${lib}/"
+install -m 0755 "${bin}"/alohomora-{core,network,programs} "${bin}/alohomora" "${lib}/"
 install -d -m 0700 /var/lib/alohomora "${store}"
 install -m 0644 "${here}"/alohomora-*.service "${here}"/alohomora-*.socket /etc/systemd/system/
 install -D -m 0644 "${here}/alohomora.sysusers" /etc/sysusers.d/alohomora.conf
@@ -30,8 +32,14 @@ DUMMY_STORE="${store}" "${bin}/protocol_v2_processes" --ignored --exact make_a_d
 systemd-creds encrypt --with-key=host --name=local_key "${store}/dummy_local_key" "${store}/local_key.cred"
 rm "${store}/dummy_local_key"
 
+program_user=alohomora-program
+useradd --create-home --shell /bin/bash "${program_user}"
+uid="$(id -u "${program_user}")"
+mkdir -p /etc/systemd/system/alohomora-programs.socket.d
+printf '[Socket]\nSocketUser=%s\n' "${uid}" >/etc/systemd/system/alohomora-programs.socket.d/user.conf
+
 systemctl daemon-reload
-systemctl start alohomora-core.socket alohomora-sudo.socket alohomora-core.service
+systemctl start alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket alohomora-core.service
 pid() { systemctl show -P MainPID "alohomora-$1.service"; }
 wait_active() {
     for _ in {1..40}; do
@@ -120,6 +128,102 @@ systemctl start alohomora-probe.service || {
 }
 ok "nor can it in the sandbox, nor reach localhost or a metadata service"
 
+# ---- Programs ----
+
+systemctl enable --quiet "alohomora-programs@${uid}"
+loginctl enable-linger "${program_user}"
+wait_active "programs@${uid}"
+go_between="$(pid "programs@${uid}")"
+[[ "$(ps -o uid= -p "${go_between}" | tr -d ' ')" == "${uid}" ]] || fail "the go-between has another user"
+as_user() {
+    timeout 60 setpriv --reuid "${uid}" --regid "${uid}" --init-groups --reset-env env \
+        PATH=/usr/bin:/bin DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+}
+[[ "$(as_user busctl --user status org.freedesktop.secrets)" == *"PID=${go_between}"$'\n'* ]] || fail "it does not have the name"
+ok "the go-between starts with the user's manager, and has the name on the user's bus"
+
+[[ "$(awk '/^VmLck:/ { print $2 }' "/proc/${go_between}/status")" -gt 0 ]] || fail "the go-between has no locked memory"
+for entry in environ mem maps auxv; do
+    ! as_user head -c 1 "/proc/${go_between}/${entry}" >/dev/null 2>&1 || fail "its user can read its ${entry}"
+done
+! as_user ls "/proc/${go_between}/fd/" >/dev/null 2>&1 || fail "its user can see its files"
+nsenter --target "${go_between}" --mount test ! -e "/home/${program_user}" || fail "it sees the home"
+ok "its memory is locked, and its user's other programs cannot read it"
+
+# Approves the one request that waits.
+approve() {
+    local id
+    for _ in {1..100}; do
+        id="$("${lib}/alohomora" approve | grep -oE '[0-9a-f]{8,}' | head -1)" || true
+        [[ -z "${id}" ]] || break
+        sleep 0.1
+    done
+    echo dummy | "${lib}/alohomora" approve "${id}"
+}
+secret="a-secret-value-$RANDOM$RANDOM"
+printf %s "${secret}" | as_user secret-tool store --label=Test service test &
+approve >/dev/null
+wait $! || fail "secret-tool stored nothing"
+as_user secret-tool lookup service test >/tmp/looked-up &
+lookup=$!
+sleep 1
+systemctl restart alohomora-core
+wait_active core
+approve >/dev/null
+wait "${lookup}" || fail "the lookup did not survive a restart"
+[[ "$(cat /tmp/looked-up)" == "${secret}" ]] || fail "it is another secret"
+as_user secret-tool lookup service test >/tmp/looked-up &
+lookup=$!
+sleep 1
+kill -KILL "$(pid core)"
+sleep 4
+wait_active core
+approve >/dev/null
+wait "${lookup}" || fail "the lookup did not survive a killed core"
+[[ "$(cat /tmp/looked-up)" == "${secret}" ]] || fail "it is another secret"
+[[ "$(pid "programs@${uid}")" == "${go_between}" ]] || fail "the go-between did not survive"
+ok "a program that waits notices nothing when the core is restarted or killed"
+
+# Every mapping that can be written to.
+search_memory() {
+    python3 -I - "$1" "$2" <<'PYTHON'
+import sys
+pid, text = sys.argv[1], sys.argv[2].encode()
+found = 0
+with open(f"/proc/{pid}/maps") as maps, open(f"/proc/{pid}/mem", "rb", 0) as memory:
+    for line in maps:
+        place, access = line.split()[:2]
+        if not access.startswith("rw"):
+            continue
+        start, end = (int(one, 16) for one in place.split("-"))
+        memory.seek(start)
+        try:
+            found += memory.read(end - start).count(text)
+        except OSError:
+            pass
+print(found)
+PYTHON
+}
+# It has to find what is there.
+sleep 1000 &
+[[ "$(search_memory $! 1000)" -gt 0 ]] || fail "the search finds nothing"
+kill $!
+sleep 1
+[[ "$(search_memory "${go_between}" "${secret}")" -eq 0 ]] || fail "the secret is still in the go-between"
+[[ "$(search_memory "$(pid core)" "${secret}")" -eq 0 ]] || fail "the secret is still in the core"
+ok "no copy of the secret is left in either process"
+
+! setpriv --reuid nobody --clear-groups python3 -I -c \
+    'import socket; socket.socket(socket.AF_UNIX).connect("/run/alohomora-programs.sock")' 2>/dev/null ||
+    fail "another user can reach the core"
+systemctl stop "user@${uid}"
+sleep 2
+! systemctl is-active --quiet "alohomora-programs@${uid}" || fail "it runs without the user's bus"
+systemctl start "user@${uid}"
+wait_active "programs@${uid}"
+ok "it goes and comes back with the user's manager"
+
+core="$(pid core)" network="$(pid network)"
 kill -KILL "${network}"
 sleep 5
 wait_active network
@@ -142,7 +246,8 @@ wait_active network
 [[ "$(pid core)" != "${core}" ]] || fail "the core is still the old one"
 ok "both come back when the core is killed"
 
-systemctl stop alohomora-core.service alohomora-core.socket alohomora-sudo.socket alohomora-network.service
+systemctl stop alohomora-core.service alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket \
+    alohomora-network.service
 [[ "$(systemctl show -P Result alohomora-core.service)" == success ]] || fail "the core did not stop cleanly"
 ok "both stop cleanly"
 

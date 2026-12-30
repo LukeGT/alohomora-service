@@ -1,7 +1,7 @@
 mod collection;
 mod item;
 mod prompt;
-mod secret_transfer;
+pub(crate) mod secret_transfer;
 pub mod service;
 mod session;
 mod unlock_grants;

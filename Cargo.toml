@@ -48,6 +48,10 @@ path = "src/bin/alohomora_core.rs"
 name = "alohomora-network"
 path = "src/bin/alohomora_network.rs"
 
+[[bin]]
+name = "alohomora-programs"
+path = "src/bin/alohomora_programs.rs"
+
 [dependencies]
 aes = { version = "0.8.4", features = ["zeroize"] }
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
