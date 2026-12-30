@@ -4,8 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    answer, approval_request::Action, host_message::Body, Answer, Deny, PairCommit, PairDevice,
-    PairReveal, PairTrial, SetBackupPassword,
+    answer, approval_request::Action, host_message::Body, Answer, Deny, Outcome, PairCommit,
+    PairDevice, PairReveal, PairTrial, SetBackupPassword,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -30,12 +30,12 @@ use crate::{
             tests::{hostile::Hostile, phone::check, questions::sudo},
             Question, Settlement,
         },
-        store::{Device, OnTrial, Store},
-        tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step},
+        store::{Device, NewDevice, OnTrial, Store},
+        tasks::{CodeAnswer, GivenCode, NewPhone as Shown, Progress, Step, Tasks},
         tests::{
             crash::CRASHES,
             never_stored::{contains, forms},
-            sim_disk::SimDisk,
+            sim_disk::{Crash, Fault, SimDisk},
             support::*,
         },
         StoreError,
@@ -1105,4 +1105,214 @@ fn a_password_with_something_invisible_is_refused_and_not_changed() {
         let text = NEW_PASSWORD.replacen('v', &format!("v{hidden}"), 1);
         assert!(Passphrase::chosen(typed(&text)).is_none(), "{hidden:?}");
     }
+}
+
+const FAULTS: [Fault; 4] = [
+    Fault::Full,
+    Fault::ReadOnly,
+    Fault::BrokenSync,
+    Fault::OneSync,
+];
+
+/// The disk fails at each step. What the phone hears is so even after a power cut.
+#[tokio::test]
+async fn a_phone_hears_that_the_password_is_changed_only_if_it_is() {
+    let mut unconfirmed = 0;
+    for fault in FAULTS {
+        for steps in 0.. {
+            let mut host = Host::new(&Maker::new()).await;
+            let tasks = Tasks::default();
+            let Pairing {
+                store, requests, ..
+            } = &*host.pairing;
+            let requester = sudo().requester;
+            let started = tasks.new_password(store.clone(), requests, requester);
+            started.await.unwrap();
+            host.network.connect(APPROVER, &PHONE).await;
+            let pending = host.network.pending().await;
+            let shows = check(&PHONE, &host.network.host, pending).unwrap();
+            host.disk.fail_after(steps, fault);
+            let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
+            host.network.say(APPROVER, answer).await;
+            let outcome = loop {
+                if let Body::Settled(settled) = host.network.message().await {
+                    break settled.outcome();
+                }
+            };
+
+            let opens = |store: &Store<SimDisk>, text| {
+                let opened = store.open_with_password(&passphrase(text));
+                opened.is_ok()
+            };
+            let has_failed = host.disk.has_crashed();
+            let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
+            let step = loop {
+                match tasks.progress(store).await.unwrap().1.step {
+                    Step::Password { .. } => tokio::time::sleep(Duration::from_millis(5)).await,
+                    step => break step,
+                }
+            };
+            let what = format!("{fault:?}, step {steps}, {step:?}");
+            match outcome {
+                Outcome::Approved => {
+                    assert!(matches!(step, Step::PasswordSet { .. }), "{what}");
+                    assert!(opens(&later, NEW_PASSWORD), "{what}");
+                    assert!(!opens(&later, PASSPHRASE), "{what}");
+                }
+                Outcome::Failed => {
+                    let is_unconfirmed = matches!(step, Step::Unconfirmed { .. });
+                    assert!(is_unconfirmed || matches!(step, Step::Failed(_)), "{what}");
+                    assert_eq!(opens(store, NEW_PASSWORD), is_unconfirmed, "{what}");
+                    assert_eq!(opens(store, PASSPHRASE), !is_unconfirmed, "{what}");
+                    if is_unconfirmed {
+                        unconfirmed += 1;
+                        host.disk.repair();
+                        let step = tasks.progress(store).await.unwrap().1.step;
+                        assert!(matches!(step, Step::PasswordSet { .. }), "{what}");
+                        let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
+                        assert!(opens(&later, NEW_PASSWORD), "{what}");
+                        assert!(!opens(&later, PASSPHRASE), "{what}");
+                    } else {
+                        // Whatever of it had reached the disk.
+                        for seed in 0..8 {
+                            let crash = Crash::PartlyWritten(seed);
+                            let later = open(&host.disk.after(crash)).unwrap();
+                            assert!(opens(&later, PASSPHRASE), "{what}, {seed}");
+                        }
+                    }
+                }
+                other => panic!("{other:?}: {what}"),
+            }
+            if steps == 0 {
+                assert_eq!(outcome, Outcome::Failed, "{what}");
+            }
+            if !has_failed {
+                assert_eq!(outcome, Outcome::Approved, "{what}");
+                break;
+            }
+        }
+    }
+    assert!(unconfirmed > 0);
+}
+
+/// The same for the first phone and for another one.
+#[tokio::test]
+async fn a_phone_hears_that_it_is_paired_only_if_it_is() {
+    let mut unconfirmed = 0;
+    for (is_first, fault) in [true, false]
+        .iter()
+        .flat_map(|own| FAULTS.map(|f| (*own, f)))
+    {
+        for steps in 0.. {
+            let (maker, other) = (Maker::new(), new_phone());
+            let mut host = if is_first {
+                let disk = SimDisk::default();
+                Host::with(create(&disk).unwrap(), disk, &maker).await
+            } else {
+                Host::new(&maker).await
+            };
+            let approver = if is_first {
+                Approver::First
+            } else {
+                Approver::BackupPassword
+            };
+            let mut running = host.pair_by(approver, None).await;
+            let new = NewPhone::new(&other, &maker, &running.link);
+            let (sent, reveal) = host.claim(&new, NEW).await;
+            running.found().await;
+            running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+            let trial = host.trial().await;
+            host.disk.fail_after(steps, fault);
+            let shows = new.trial(&host.network.host, &trial);
+            let answer = if is_first {
+                shows.approve_with(&other, NEW_PASSWORD)
+            } else {
+                shows.approve(&other)
+            };
+            host.network.say(NEW, answer).await;
+            let end = running.end().await;
+
+            let what = format!("first: {is_first}, {fault:?}, step {steps}");
+            let has_failed = host.disk.has_crashed();
+            if matches!(end, Ok(Step::Paired { .. })) {
+                assert!(matches!(
+                    host.network.message().await,
+                    Body::PairComplete(_)
+                ));
+                let later = open(&host.disk.after(Crash::PowerCut)).unwrap();
+                assert!(other.unlock(&later).is_ok(), "{what}");
+            } else if end.is_err() {
+                let Body::Settled(settled) = host.network.message().await else {
+                    panic!("it heard something else: {what}");
+                };
+                assert_eq!(settled.outcome(), Outcome::Failed, "{what}");
+                assert_eq!(settled.request_hash, shows.hash.as_bytes(), "{what}");
+                // It comes back, to find out. `AllPendingSent` would say that it is paired.
+                let again = ConnectionId(30);
+                host.network.connect(again, &other).await;
+                loop {
+                    match host.network.next().await {
+                        ToNetwork::Command(Command::ClosePhone { connection }) => {
+                            assert_eq!(connection, again);
+                            break;
+                        }
+                        ToNetwork::Command(Command::Send { .. }) => panic!("it heard: {what}"),
+                        _ => {}
+                    }
+                }
+            }
+            if matches!(end, Ok(Step::Unconfirmed { .. })) {
+                // Nobody knows yet, so the phone hears nothing.
+                unconfirmed += 1;
+                let heard = timeout(Duration::from_millis(50), host.network.message()).await;
+                assert!(heard.is_err(), "it heard {heard:?}: {what}");
+            }
+            if !has_failed {
+                assert!(matches!(end, Ok(Step::Paired { .. })), "{what}");
+                break;
+            }
+        }
+    }
+    assert!(unconfirmed > 0);
+}
+
+#[test]
+fn a_device_that_the_disk_did_not_confirm_counts_or_not_once_it_works_again() {
+    let mut decided = [0, 0];
+    for steps in 0.. {
+        let sample = Sample::new();
+        let (store, disk) = (&sample.store, &sample.disk);
+        let master = PHONE.unlock(store).unwrap();
+        disk.fail_after(steps, Fault::BrokenSync);
+        let (new, old) = (OTHER_PHONE.id(), PHONE.id());
+        let added = store.add_device(
+            &master,
+            NewDevice::Phone(OTHER_PHONE.phone.clone()),
+            Some(&old),
+        );
+        if !disk.has_crashed() {
+            break;
+        }
+        let Err(StoreError::DeviceUnconfirmed { device, .. }) = added else {
+            continue;
+        };
+        assert_eq!(device, new);
+        assert!(store.device(&new).is_ok() && store.device(&old).is_err());
+        // Asking changes nothing for as long as the disk does not work.
+        assert!(store.confirm_device(&new).is_err());
+        for crash in [Crash::PowerCut, Crash::Process] {
+            let found = disk.after(crash);
+            let store = open(&found).unwrap();
+            let counts = store.confirm_device(&new).unwrap();
+            assert_eq!(store.device(&new).is_ok(), counts);
+            assert_eq!(store.device(&old).is_err(), counts);
+            decided[usize::from(counts)] += 1;
+        }
+        disk.repair();
+        assert!(store.confirm_device(&new).unwrap());
+        assert_eq!(store.problems().unwrap(), []);
+        let later = open(&disk.after(Crash::PowerCut)).unwrap();
+        assert!(OTHER_PHONE.unlock(&later).is_ok() && later.device(&old).is_err());
+    }
+    assert!(decided.iter().all(|count| *count > 0), "{decided:?}");
 }

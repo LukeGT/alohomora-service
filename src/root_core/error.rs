@@ -112,6 +112,15 @@ pub enum StoreError {
         device: DeviceId,
         cause: Box<StoreError>,
     },
+    /// The disk failed while this new device was stored, and it could not be taken away again. It
+    /// counts now, but may not after a power cut. [`Store::confirm_device`] tells once the disk works.
+    ///
+    /// [`Store::confirm_device`]: super::store::Store::confirm_device
+    #[error("{cause}")]
+    DeviceUnconfirmed {
+        device: DeviceId,
+        cause: Box<StoreError>,
+    },
     #[error("this is too large to be stored")]
     TooLarge,
 

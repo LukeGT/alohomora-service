@@ -441,10 +441,19 @@ impl<D: Disk> Store<D> {
             (None, _) => (None, Replaced::OneOf(damaged)),
         };
         self.store_device(master, id, &device, replaces.as_ref())?;
-        // Any other is refused already, and the next start tries again.
-        let _state = self.write()?;
-        self.finish_replacements();
+        // Any other is refused already, and the next start tries again. It is no error, because the new
+        // one is stored.
+        if let Ok(_state) = self.write() {
+            self.finish_replacements();
+        }
         Ok(replaced)
+    }
+
+    /// Whether a device counts that [`StoreError::DeviceUnconfirmed`] named. It is an error for as long
+    /// as nobody can say.
+    pub fn confirm_device(&self, id: &DeviceId) -> Result<bool> {
+        let _state = self.write()?;
+        self.folder().confirm_device(&self.keys, id)
     }
 
     /// The backup passwords, with those that each of them outdates, and the devices that are damaged.
