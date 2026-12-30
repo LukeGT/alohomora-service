@@ -7,11 +7,12 @@ use std::{
     process::{Child, Command},
 };
 
+use alohomora_protocol::Outcome;
 use rustix::{
     net::SendFlags,
     process::{geteuid, pidfd_open, Pid, PidfdFlags},
 };
-use tokio::{io::AsyncBufReadExt, io::BufReader, time::Instant};
+use tokio::{io::AsyncBufReadExt, io::BufReader, task::JoinHandle, time::Instant};
 
 use super::*;
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
         requests::Settings,
         store::{CollectionInfo, ItemMetadata, Label},
         tests::{
-            sim_disk::SimDisk,
+            sim_disk::{Fault, SimDisk},
             support::{collection_path, item_path, metadata, passphrase, Sample, PASSPHRASE},
         },
     },
@@ -97,8 +98,9 @@ impl Core {
         self.say(&ask(wanted, None), &[&own_pidfd()]).await
     }
 
-    /// Approves the one request that waits, with the backup password.
-    async fn approve(&self) -> requests::Settlement {
+    /// Approves the one request that waits, with the backup password. The task ends with the request, so
+    /// for a change only when that is stored.
+    async fn approve(&self) -> JoinHandle<requests::Settlement> {
         let end = Instant::now() + Duration::from_secs(20);
         let request = loop {
             if let [request] = &self.requests.list().await.unwrap()[..] {
@@ -109,8 +111,11 @@ impl Core {
         };
         let device = self.sample.emergency;
         let master = self.master();
-        let settled = self.requests.approve_here(request, device, master).await;
-        settled.unwrap()
+        let requests = self.requests.clone();
+        tokio::spawn(async move {
+            let settled = requests.approve_here(request, device, master).await;
+            settled.unwrap()
+        })
     }
 
     fn master(&self) -> MasterKey {
@@ -138,10 +143,12 @@ impl Core {
     /// Asks for a change, approves it, and has it carried out.
     async fn done(&self, wanted: Wanted) -> Option<Answer> {
         let mut peer = self.ask(wanted).await;
-        self.approve().await;
+        let approval = self.approve().await;
         assert!(matches!(peer.answer().await, Some(Answer::Approved)));
         peer.uses(&Use::CarryOut, b"").await;
-        peer.answer().await
+        let answer = peer.answer().await;
+        assert_eq!(settled(approval).await, Outcome::Approved);
+        answer
     }
 
     async fn granted(&self, targets: Vec<Target>) -> Peer {
@@ -149,6 +156,13 @@ impl Core {
         self.approve().await;
         assert!(matches!(peer.answer().await, Some(Answer::Approved)));
         peer
+    }
+}
+
+async fn settled(approval: JoinHandle<requests::Settlement>) -> Outcome {
+    match approval.await.unwrap() {
+        requests::Settlement::Settled(outcome) => outcome,
+        requests::Settlement::NotWaiting => panic!("it did not wait"),
     }
 }
 
@@ -385,9 +399,7 @@ async fn what_changed_meanwhile_was_not_approved() {
     let mut peer = core.ask(Wanted::Unlock(vec![one])).await;
     peer.token().await;
     relabel("harmless");
-    let settled = core.approve().await;
-    let refused = alohomora_protocol::Outcome::Refused;
-    assert_eq!(settled, requests::Settlement::Settled(refused));
+    assert_eq!(settled(core.approve().await).await, Outcome::Refused);
     peer.is_refused().await;
 
     // Once it is approved.
@@ -701,13 +713,11 @@ async fn hoarded_ids_do_not_flood_the_phone_after_a_restart() {
     }
 }
 
-#[tokio::test]
-async fn an_approval_alone_changes_nothing() {
-    let core = Core::new();
-    let before = core.sample.disk.all_contents();
+/// Every kind of change that has to be approved.
+fn changes(core: &Core) -> [Wanted; 7] {
     let one = core.item(0);
     let label = "New".to_owned();
-    let all = [
+    [
         Wanted::Change {
             item: one,
             label: Some(label.clone()),
@@ -728,17 +738,67 @@ async fn an_approval_alone_changes_nothing() {
             label,
         },
         Wanted::Write(new_item(core.collection(0), "new")),
-    ];
-    for wanted in all {
-        // The go-between lets go of it, or uses it for something else.
-        for is_used in [false, true] {
+    ]
+}
+
+/// What the go-between does with the approval of a change.
+fn use_of(wanted: &Wanted) -> Use {
+    match wanted {
+        Wanted::Write(new) => write(new, b"value"),
+        _ => Use::CarryOut,
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_approved_only_once_it_is_stored() {
+    for at in 0..7 {
+        for fault in [None, Some(Fault::ReadOnly), Some(Fault::BrokenSync)] {
+            let core = Core::new();
+            let wanted = changes(&core)[at].clone();
             let mut peer = core.ask(wanted.clone()).await;
-            core.approve().await;
+            let approval = core.approve().await;
+            assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+            sleep(Duration::from_millis(50)).await;
+            assert!(!approval.is_finished(), "nothing is stored yet");
+            // It does not wait any more, so it cannot be approved again.
+            assert!(core.requests.list().await.unwrap().is_empty());
+            if let Some(fault) = fault {
+                core.sample.disk.fail_after(0, fault);
+            }
+            peer.uses(&use_of(&wanted), b"value").await;
+            match fault {
+                None => {
+                    let answer = peer.answer().await;
+                    let is_done = matches!(answer, Some(Answer::Done(_) | Answer::Written { .. }));
+                    assert!(is_done, "{wanted:?}");
+                    assert_eq!(settled(approval).await, Outcome::Approved);
+                }
+                Some(_) => {
+                    peer.fails().await;
+                    assert_eq!(settled(approval).await, Outcome::Failed, "{wanted:?}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_approval_alone_changes_nothing() {
+    let core = Core::new();
+    let before = core.sample.disk.all_contents();
+    let one = core.item(0);
+    for wanted in changes(&core) {
+        // The go-between lets go of it, or uses it for something else.
+        for (is_used, outcome) in [(false, Outcome::Cancelled), (true, Outcome::Refused)] {
+            let mut peer = core.ask(wanted.clone()).await;
+            let approval = core.approve().await;
             assert!(matches!(peer.answer().await, Some(Answer::Approved)));
             if is_used {
                 peer.uses(&Use::Read(vec![one]), b"").await;
                 peer.is_refused().await;
             }
+            drop(peer);
+            assert_eq!(settled(approval).await, outcome);
         }
     }
     let mut peer = core.granted(vec![one]).await;

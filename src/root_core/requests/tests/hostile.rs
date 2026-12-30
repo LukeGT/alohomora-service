@@ -557,7 +557,7 @@ async fn a_new_password_is_approved_only_once_it_is_stored() {
         let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
         hostile.say(PHONES_CONNECTION, answer.clone()).await;
         let (ended, by) = ticket.ended_by().await;
-        let Ended::Approved(Approval::NewPassword(_, _, unstored)) = ended else {
+        let Ended::ToStore(Approval::NewPassword(..), unstored) = ended else {
             panic!("not approved");
         };
         assert_eq!(by, Some(PHONE.id()));
@@ -646,7 +646,7 @@ async fn a_core_that_stops_first_says_how_the_storing_ended() {
     let (ticket, shows) = hostile.asked(question).await;
     let answer = shows.approve_with(&PHONE, NEW_PASSWORD);
     hostile.say(PHONES_CONNECTION, answer).await;
-    let Ended::Approved(Approval::NewPassword(_, _, unstored)) = ticket.ended().await else {
+    let Ended::ToStore(Approval::NewPassword(..), unstored) = ticket.ended().await else {
         panic!("not approved");
     };
     hostile.requests.stop().await;

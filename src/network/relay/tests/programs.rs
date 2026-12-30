@@ -41,7 +41,7 @@ use crate::{
         },
         store::{Item, Store},
         tests::{
-            sim_disk::SimDisk,
+            sim_disk::{Fault, SimDisk},
             support::{collection_path, create, item_path, open, Sample, PHONE},
         },
     },
@@ -57,6 +57,7 @@ with_each_relay!(
     two_programs_that_want_the_same,
     a_denial_and_the_hour_end_it,
     what_was_not_approved_in_time_is_not_stored,
+    what_the_disk_does_not_take_has_failed_for_everybody,
     reads_that_nobody_waits_for_make_room,
     an_unlock_waits_longer_than_a_call,
     a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
@@ -740,6 +741,32 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
     assert!(start.elapsed() > Duration::from_secs(20));
     for (program, (how, said)) in all.into_iter().zip(STORES) {
         programs.was_not_stored(how, &program.ends().await, said, "not approved in time");
+    }
+}
+
+async fn what_the_disk_does_not_take_has_failed_for_everybody(kind: Kind) {
+    let sample = Sample::new();
+    let disk = sample.disk.clone();
+    let Some(programs) = Programs::with(kind, sample.store, settings()).await else {
+        return;
+    };
+    let mut session = None;
+    // The last one only has the collection unlocked, and the phone hears that it is.
+    for (how, said) in &STORES[..2] {
+        let program = programs.stores(how);
+        if session.is_none() {
+            session = Some(connect(&programs.world).await);
+        }
+        let session = session.as_mut().unwrap();
+        let shows = asked(session).await;
+        disk.fail_after(0, Fault::ReadOnly);
+        assert_eq!(
+            answer(session, shows.approve(&PHONE)).await,
+            Outcome::Failed,
+            "{how}"
+        );
+        programs.was_not_stored(how, &program.ends().await, said, "read-only filesystem");
+        disk.repair();
     }
 }
 

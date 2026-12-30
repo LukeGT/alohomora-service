@@ -164,7 +164,8 @@ async fn converse<D: Disk + Send + Sync + 'static>(
         Ended::Approved(_) => End::Approved,
         Ended::Denied => End::Denied,
         Ended::Expired => End::Expired,
-        Ended::Cancelled => End::Cancelled,
+        // Nothing is stored for sudo.
+        Ended::Cancelled | Ended::ToStore(..) => End::Cancelled,
         Ended::Refused => End::Changed,
         // The connection has to stay open until this process has ended. The helper then finds the
         // next core, and not this one again.

@@ -40,7 +40,8 @@ use super::{
     keys::MasterKey,
     processes::{self, Disguise},
     requests::{
-        self, claim::Claim, Approval, Ended, NotAsked, RequesterProcess, Requests, Stopping, Ticket,
+        self, claim::Claim, Approval, Ended, NotAsked, RequesterProcess, Requests, Stopping,
+        Ticket, Unstored,
     },
     store::{self, apart, Store},
     StoreError,
@@ -283,9 +284,10 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
                 return Ok(Some(Answer::No(refusal)));
             }
         };
-        let approval = match self.wait(ticket).await? {
+        let (approval, mut unstored) = match self.wait(ticket).await? {
             None => return Ok(None),
-            Some(Ended::Approved(approval)) => approval,
+            Some(Ended::Approved(approval)) => (approval, None),
+            Some(Ended::ToStore(approval, unstored)) => (approval, Some(unstored)),
             // As above.
             Some(Ended::Interrupted) => return pending().await,
             Some(ended) => {
@@ -298,8 +300,17 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
             Approval::Decision => None,
             Approval::NewPassword(..) => return Ok(None),
         };
-        say(self.writer, &Answer::Approved).await?;
-        self.once(master, process, &action).await
+        let answer = self.once(master, &mut unstored, process, &action).await;
+        // Nothing was stored if it is still here.
+        if let Some(unstored) = unstored {
+            match &answer {
+                Ok(Some(Answer::No(Refusal::NotApproved(_)))) => unstored.changed(),
+                Ok(Some(_)) => drop(unstored),
+                // The program or the go-between has gone, or it was too late for them.
+                Ok(None) | Err(_) => unstored.unwanted(),
+            }
+        }
+        answer
     }
 
     fn question(
@@ -351,12 +362,15 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
     }
 
     /// Uses the approval for one thing, if that comes in time. The master key is wiped after this.
+    /// `unstored` is taken for whatever stores something.
     async fn once(
         &mut self,
         master: Option<MasterKey>,
+        unstored: &mut Option<Unstored>,
         process: RequesterProcess,
         shown: &Action,
     ) -> io::Result<Option<Answer>> {
+        say(self.writer, &Answer::Approved).await?;
         let line = async {
             let first = self.reader.read_u8().await?;
             read_line(first, self.reader, MOST_QUESTION_BYTES).await
@@ -396,7 +410,9 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
         }
         let store = self.store.clone();
         let done = match (used, master) {
-            (Use::CarryOut, master) => return Ok(Some(self.carry_out(master).await)),
+            (Use::CarryOut, master) => {
+                return Ok(Some(self.carry_out(master, unstored.take()).await));
+            }
             // The kind of the approval follows from the action.
             (Use::Read(_) | Use::Write { .. }, None) => Err(StoreError::Refused),
             (Use::Read(targets), Some(master)) => {
@@ -412,7 +428,12 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
                 }
                 let mut value = Zeroizing::new(vec![0; length]);
                 timeout(SAY_TIMEOUT, self.reader.read_exact(&mut value)).await??;
-                apart(move || wanted::write(&store, &master, &write, &value)).await
+                let unstored = unstored.take();
+                apart(move || {
+                    let written = wanted::write(&store, &master, &write, &value);
+                    then_say(written, unstored)
+                })
+                .await
             }
         };
         Ok(Some(match done {
@@ -435,9 +456,9 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
     }
 
     /// Everything that needs nothing more from the program.
-    async fn carry_out(&self, master: Option<MasterKey>) -> Answer {
+    async fn carry_out(&self, master: Option<MasterKey>, unstored: Option<Unstored>) -> Answer {
         let (store, wanted) = (self.store.clone(), self.wanted.clone());
-        let done = apart(move || match (&*wanted, master) {
+        let change = move || match (&*wanted, master) {
             (
                 Wanted::Change {
                     item,
@@ -457,12 +478,22 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
             }
             // The kind of the approval follows from the action.
             _ => Err(StoreError::Refused),
-        });
-        match done.await {
+        };
+        match apart(move || then_say(change(), unstored)).await {
             Ok(created) => Answer::Done(created),
             Err(error) => Answer::No(refusal(&error)),
         }
     }
+}
+
+/// The phones hear how the storing went. **This is right after it**, whatever becomes of who asked.
+fn then_say<T>(stored: Result<T, StoreError>, unstored: Option<Unstored>) -> Result<T, StoreError> {
+    match (&stored, unstored) {
+        (Ok(_), Some(unstored)) => unstored.stored(),
+        // Dropping it says that it failed. Without one, the phones have heard of an unlock already.
+        (Err(_), Some(_)) | (_, None) => {}
+    }
+    stored
 }
 
 /// The program that asks, by the pidfd that came with the question. It has to be the user's own.

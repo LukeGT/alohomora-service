@@ -63,6 +63,25 @@ impl Kind {
     }
 }
 
+/// Whether an approval has something stored, which the phones hear of when it is done (6.8). The commands
+/// of root that change devices or keys answer the phone at once, and say on the computer how it went.
+pub fn is_stored(action: &Action) -> bool {
+    match action {
+        Action::Write(_)
+        | Action::ChangeMetadata(_)
+        | Action::Delete(_)
+        | Action::CreateCollection(_)
+        | Action::RenameCollection(_)
+        | Action::SetBackupPassword(_) => true,
+        Action::Sudo(_)
+        | Action::Read(_)
+        | Action::PairDevice(_)
+        | Action::RotateMaster(_)
+        | Action::RekeyHost(_)
+        | Action::ConfirmPairing(_) => false,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MessageError {
     /// Something in it is over a limit, or empty. Nothing is left out silently (6.1).
@@ -229,6 +248,8 @@ pub struct Prepared {
     /// The backup password alone is no approval: a phone that is added takes a code too, and a new
     /// password comes from a phone.
     pub is_for_phones: bool,
+    /// As [`is_stored`] says.
+    pub is_stored: bool,
     pub request: RequestBytes,
     compressed: Vec<u8>,
 }
@@ -243,6 +264,7 @@ impl Prepared {
     ) -> Result<Self, MessageError> {
         let kind = Kind::of(&action);
         let is_for_phones = matches!(action, Action::PairDevice(_) | Action::SetBackupPassword(_));
+        let is_stored = is_stored(&action);
         let answer_key = AnswerKey::generate()?;
         let request = RequestBytes::new(requester, action, lasting, &answer_key)?;
         let copies = devices.iter().filter_map(|(id, device)| match device {
@@ -269,6 +291,7 @@ impl Prepared {
             answer_key,
             copies: copies.collect::<Result<_, StoreError>>()?,
             is_for_phones,
+            is_stored,
             compressed: request.compressed(),
             request,
         })
