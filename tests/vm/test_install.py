@@ -308,14 +308,11 @@ def left_of_the_go_between():
 
 
 def another_keyring(uid, answers):
-    """gnome-keyring, if `run.py` was given it. It may never have the name while programs ask Alohomora."""
-    if (FILES / "keyring.tar").exists():
-        (FILES / "keyring").mkdir()
-        run("tar", "-x", "-C", FILES / "keyring", "-f", FILES / "keyring.tar")
-        environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-        run("dpkg", "--install", *(FILES / "keyring").glob("*.deb"), env=environment)
-    else:
-        return print("    without gnome-keyring")
+    """gnome-keyring, which `programs.sh` got. It may never have the name while programs ask Alohomora."""
+    (FILES / "keyring").mkdir()
+    run("tar", "-x", "-C", FILES / "keyring", "-f", FILES / "keyring.tar")
+    environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    run("dpkg", "--install", *(FILES / "keyring").glob("*.deb"), env=environment)
     theirs = run("sh", "-c", "dpkg -V gnome-keyring; ls -lR /usr/share/dbus-1 /usr/lib/systemd/user | md5sum")
     session = [*as_user(USER), "env", f"HOME={HOME}", f"XDG_RUNTIME_DIR=/run/user/{uid}",
                f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"]
@@ -425,10 +422,9 @@ def another_keyring(uid, answers):
 
 
 def whose_programs_ask():
-    if not pathlib.Path("/usr/lib/systemd/system/alohomora-programs.socket").exists():
-        return print("    this package has no go-between for programs")
-    if not pathlib.Path("/usr/lib/systemd/user/dbus.socket").exists():
-        return print("    this machine has no session bus")
+    # Without these it would be a test of nothing.
+    for needed in (FILES / "keyring.tar", pathlib.Path("/usr/lib/systemd/user/dbus.socket")):
+        assert needed.exists(), f"{needed} is missing: give run.py what tests/vm/programs.sh got"
 
     def uid(user):
         return pwd.getpwnam(user).pw_uid
@@ -460,8 +456,7 @@ def whose_programs_ask():
     # sudo still works after all these restarts.
     the_phone("approve")
     sudo_asks_the_phone()
-    if shutil.which("secret-tool"):
-        a_program_stores_and_reads(uid(CLOUD), lambda: answers(CLOUD))
+    a_program_stores_and_reads(uid(CLOUD), lambda: answers(CLOUD))
 
 
 def a_program_stores_and_reads(uid, answers):
@@ -483,9 +478,10 @@ def a_program_stores_and_reads(uid, answers):
         old = go_between()
         install_package(newer(name))
         wait_until(lambda: answers() and go_between() != old, "the new go-between")
-        # Who asked the go-between that was replaced hears that it got nothing, as if it was denied.
+        # Who asked the go-between that was replaced gets an error, and never the answer that there is nothing.
         said = waiting.communicate(timeout=60)
-        assert waiting.returncode and not said[0], (waiting.returncode, said)
+        assert waiting.returncode and not said[0] and said[1], (waiting.returncode, said)
+        print("    an upgrade meanwhile:", said[1].strip())
         the_phone("approve")
         equal(run(*lookup, timeout=30), "a value")
 

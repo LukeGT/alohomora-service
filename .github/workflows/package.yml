@@ -72,7 +72,7 @@ jobs:
           - https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
           - https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img
           - https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
-        test: [all, power-cuts, copied, by-hand, harm, endings, sudoers]
+        test: [all, units, power-cuts, copied, by-hand, harm, endings, sudoers]
         include:
           - image: https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
             name: Ubuntu 24.04
@@ -100,7 +100,18 @@ jobs:
           sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils
           sudo chmod 0666 /dev/kvm
           curl -sSfL --retry 3 -o image "${{ matrix.image }}"
-      - name: test_install.py ${{ matrix.test }}
-        run: tests/vm/run.py image dist/alohomora_amd64.deb dist/phone test_install.py ${{ matrix.test }}
+      # Without them these tests fail.
+      - name: secret-tool, gnome-keyring and a session bus
+        if: contains(fromJSON('["all", "classic", "units"]'), matrix.test)
+        run: tests/vm/programs.sh image dist/programs
+      - name: Test
+        run: |
+          case "${TEST}" in
+            all | classic) export MORE_FILES="dist/cut.so dist/programs"; test=(test_install.py "${TEST}") ;;
+            units) export MORE_FILES=dist/programs; test=(test-units.sh) ;;
+            *) test=(test_install.py "${TEST}") ;;
+          esac
+          tests/vm/run.py image dist/alohomora_amd64.deb dist/phone "${test[@]}"
         env:
+          TEST: ${{ matrix.test }}
           MORE_FILES: dist/cut.so

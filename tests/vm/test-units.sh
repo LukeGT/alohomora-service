@@ -4,8 +4,7 @@ set -euo pipefail
 # Checks what only a real system can show of the units, from the package and with a store that no phone
 # connects to. ONLY FOR A THROWAWAY VIRTUAL MACHINE, which `run.py` starts.
 #
-# MORE_FILES of `run.py` has to have keyring.tar, with the packages that the image lacks of libsecret-tools,
-# gnome-keyring and dbus-user-session.
+# MORE_FILES of `run.py` has to be what `programs.sh` got.
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }

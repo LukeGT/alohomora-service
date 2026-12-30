@@ -10,6 +10,8 @@ Usage: run.py IMAGE PACKAGE PHONE TEST [ARGUMENT...]
 It needs qemu (QEMU: its program, QEMU_ARGUMENTS: more arguments) and ssh. **The machine has no network**, so
 nothing in it can reach a real relay. With TPM=<socket of swtpm> it has a TPM.
 
+MORE_FILES are files, or directories with files, that the test needs besides these: what `programs.sh` got.
+
 A test that ends with exit code 75 has asked for a power cut, after which it is started again.
 """
 
@@ -108,7 +110,9 @@ def main():
         shutil.copy(phone, files / "phone")
         shutil.copytree(REPOSITORY / "systemd/protocol-v2", files / "units")
         for more in os.environ.get("MORE_FILES", "").split():
-            shutil.copy(more, files)
+            more = pathlib.Path(more)
+            for one in more.iterdir() if more.is_dir() else [more]:
+                shutil.copy(one, files)
         machine = Machine(image, scratch)
         try:
             machine.start()
