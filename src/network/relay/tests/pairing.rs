@@ -92,9 +92,17 @@ impl World {
         panic!("no {text:?}, but: {last}");
     }
 
-    /// The link that the command prints.
+    /// The link that the command prints. The network process may still be on its way to the core.
     pub(super) async fn link(&self, words: &[&str]) -> String {
-        link_in(&self.says(words).await)
+        for _ in 0..100 {
+            match runs(words, &self.commands).await {
+                Err(error) if error.to_string().contains("is not running. Try again") => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                said => return link_in(&said.unwrap_or_else(|error| panic!("{error}")).text),
+            }
+        }
+        panic!("the network process does not come");
     }
 
     /// The host may still be on its way to the relay, for which a phone waits.

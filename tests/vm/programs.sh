@@ -22,8 +22,9 @@ trap 'rm -rf "${scratch}"' EXIT
 mkdir -p "${directory}" "${scratch}"/{lists,cache/archives}/partial
 "${here}/run.py" "${image}" /dev/null /dev/null programs.sh | tar -xz -C "${scratch}"
 
-distribution="$(. "${scratch}/usr/lib/os-release" && echo "${ID}")"
-release="$(. "${scratch}/usr/lib/os-release" && echo "${VERSION_CODENAME}")"
+about() { sed -n "s/^$1=//p" "${scratch}/usr/lib/os-release" | tr -d '"'; }
+distribution="$(about ID)"
+release="$(about VERSION_CODENAME)"
 case "${distribution}" in
 ubuntu)
     archive=http://archive.ubuntu.com/ubuntu security=http://security.ubuntu.com/ubuntu parts="main universe" ;;
