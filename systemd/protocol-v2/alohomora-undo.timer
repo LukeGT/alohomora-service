@@ -1,7 +1,8 @@
-# `alohomora sudo on` starts it, and nothing else. A restart of the machine ends the trial at once.
+# `alohomora sudo on` starts it, and nothing else. That command waits for the phone for 10 minutes and then puts
+# sudo back by itself. This is for one that was cut short. A restart of the machine ends the trial at once.
 [Unit]
 Description=Alohomora: the end of a trial of sudo
 
 [Timer]
-OnActiveSec=10min
+OnActiveSec=11min
 AccuracySec=1s

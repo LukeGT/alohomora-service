@@ -1,10 +1,10 @@
 //! `alohomora sudo on` and `off`: whether sudo asks the phones (6.14).
 //!
-//! **Nothing of this can lock anybody out.** The first `on` only starts a trial, and writes [`TRIAL`]
-//! before anything else. The second one ends it, and has to run in a sudo that a phone approved. Without
-//! that, `alohomora-undo.service` runs `undo`: after [`TRIAL_MINUTES`], or when the machine starts, and
-//! again until it succeeds. That takes back only what the trial added: [`TRIAL`] holds what was confirmed
-//! before. `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
+//! **Nothing of this can lock anybody out.** `on` starts a trial, and writes [`TRIAL`] before anything else.
+//! Then it runs `confirm` through the real sudo, as the user it is for ([`super::sudo_trial`]). Only if a
+//! phone approves that does the trial become permanent. Otherwise `on` puts everything back. If it is cut
+//! short, `alohomora-undo.service` does that: when the timer ends, or when the machine starts, and again
+//! until it succeeds. Only what the trial added is taken back: [`TRIAL`] holds what was confirmed before. `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
 //!
 //! **The rules in [`SUDOERS`] need the lines in the PAM files.** Without them, whoever has no Linux
 //! password could not use sudo at all. **Who replaced those files decides what becomes of that**:
@@ -30,28 +30,30 @@ use std::{
         unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use argh::FromArgs;
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
     failed, output_of,
     show::escape,
     store::STATE,
-    sudo_rules::{self, Free},
+    sudo_rules::{self, Free, LinuxPassword},
+    sudo_trial::{self, NotApproved, Stops},
     systemctl, Console, Core, ToolError,
 };
-use crate::control::{Ask, PasswordState, Reply};
+use crate::control::PasswordState;
 
 const BLOCK: &str = include_str!("../../pam/protocol-v2/auth");
 const SETTINGS: &str = include_str!("../../pam/protocol-v2/sudoers");
 const PAM: [&str; 2] = ["/etc/pam.d/sudo", "/etc/pam.d/sudo-i"];
 /// The last in the directory, so that its rules are too.
 const SUDOERS: &str = "/etc/sudoers.d/zz-alohomora";
-/// It is there while the files are on trial, or half taken out.
+/// It is there while the files are on trial, or half taken out. It holds a [`Mark`].
 const TRIAL: &str = "/var/lib/alohomora/sudo-trial";
 /// Why sudo stopped asking without anybody saying `off`, as a text for the user.
 const WHY_OFF: &str = "/var/lib/alohomora/sudo-why-off";
@@ -59,10 +61,13 @@ const WHY_OFF: &str = "/var/lib/alohomora/sudo-why-off";
 /// anybody could hold it and keep a trial from ending.
 const LOCK_DIRECTORY: &str = "/run/alohomora-tool";
 const LOCK: &str = "/run/alohomora-tool/sudo.lock";
-/// No command holds it for long: none waits for a phone meanwhile, or can be suspended from a terminal.
+/// Held for as long as `on` waits for the phone. A trial without it was cut short.
+const WAITING: &str = "/run/alohomora-tool/waiting.lock";
+/// No command holds [`LOCK`] for long: none waits for a phone meanwhile, or can be suspended from a terminal.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const TIMER: &str = "alohomora-undo.timer";
-/// As in that timer.
+const UNDO: &str = "alohomora-undo.service";
+/// How long `on` waits for the phone. That timer comes a minute later.
 const TRIAL_MINUTES: u32 = 10;
 
 /// Let sudo ask your phone, or stop that.
@@ -77,27 +82,30 @@ pub struct SudoCommand {
 #[argh(subcommand)]
 enum Switch {
     On(On),
+    Confirm(Confirm),
     Off(Off),
     Undo(Undo),
     Repair(Repair),
     Check(Check),
 }
 
-/// Let sudo ask your phone. Run it twice: the first starts a trial that ends by itself, and the second,
-/// which you approve on your phone, keeps it.
+/// Let sudo ask your phone. It asks for this too: if you approve, it stays, and otherwise sudo goes back to
+/// how it was.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "on")]
 struct On {
     /// who uses sudo here (default: who ran this with sudo)
     #[argh(option)]
     user: Option<String>,
-    /// also ask this user for what sudo now allows without a password
-    #[argh(switch)]
-    end_nopasswd: bool,
-    /// go on although this user has no Linux password, and so no way into sudo if Alohomora breaks
+    /// go on although this user has no Linux password, and could lose root access if Alohomora breaks
     #[argh(switch)]
     without_linux_password: bool,
 }
+
+/// What your phone approves for `sudo on`, which runs this through sudo. By itself it changes nothing.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "confirm")]
+struct Confirm {}
 
 /// Put sudo back as it was before.
 #[derive(FromArgs)]
@@ -124,7 +132,21 @@ struct Repair {
 #[argh(subcommand, name = "check")]
 struct Check {}
 
-/// What a phone confirmed. [`TRIAL`] holds it, or is empty if there was nothing.
+/// What [`TRIAL`] holds. If it cannot be read, or is empty, nothing was confirmed.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Mark {
+    /// Of one `on`, so that none confirms the trial of another.
+    trial: Uuid,
+    before: Option<Confirmed>,
+}
+
+impl Mark {
+    fn read() -> io::Result<Option<Self>> {
+        Ok(serde_json::from_str(&read_if_there(TRIAL)?).ok())
+    }
+}
+
+/// What a phone confirmed.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Confirmed {
     sudoers: String,
@@ -143,11 +165,6 @@ impl Confirmed {
         };
         let blocks = [first, second];
         Ok((!sudoers.is_empty()).then_some(Self { sudoers, blocks }))
-    }
-
-    /// Whatever cannot be read confirms nothing.
-    fn of_the_trial() -> io::Result<Option<Self>> {
-        Ok(serde_json::from_str(&read_if_there(TRIAL)?).ok())
     }
 }
 
@@ -168,6 +185,7 @@ pub async fn run(
 ) -> Result<String, ToolError> {
     match command.switch {
         Switch::On(on) => switch_on(on, socket, console).await,
+        Switch::Confirm(Confirm {}) => sudo_trial::confirm(socket).await,
         Switch::Off(Off {}) => off(),
         Switch::Undo(Undo {}) => undo(),
         Switch::Repair(Repair { upgrade }) => repair(upgrade),
@@ -206,32 +224,42 @@ async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, T
     // The core is asked before the lock is taken, because it may take its time.
     let mut core = Core::connect(socket).await?;
     let devices = core.devices().await?;
-    let is_approved = match core.ask(&Ask::IsApproved).await? {
-        Reply::IsApproved(is_approved) => is_approved,
-        _ => return Err(ToolError::OutOfPlace),
-    };
     let lock = lock()?;
-    let state = state()?;
-    if state == State::Trial {
-        return keep(is_approved);
+    let Some(_waiting) = try_lock(WAITING)? else {
+        return Err(failed(
+            "Another `alohomora sudo on` waits for a phone already. To stop it: sudo alohomora sudo off",
+        ));
+    };
+    if fs::exists(TRIAL)? {
+        // Nothing waits for it, so it was cut short.
+        put_back(Mark::read()?.and_then(|mark| mark.before).as_ref())?;
     }
+    let state = state()?;
     if devices.phones.is_empty() || devices.password != PasswordState::Set {
         return Err(failed(
             "This needs a paired phone and a backup password first. Run: sudo alohomora setup",
         ));
     }
     let user = on.user.as_ref().or(console.caller.as_ref());
-    let user = user.ok_or_else(|| {
-        failed("Say who uses sudo here: alohomora sudo on --user <name>. That user then ends the trial.")
-    })?;
+    let user =
+        user.ok_or_else(|| failed("Say who uses sudo here: alohomora sudo on --user <name>"))?;
     if !is_plain_name(user) {
         return Err(failed(
             "This user name cannot be written into a sudoers file.",
         ));
     }
     let free = sudo_rules::free(&console.sudo, user)?;
-    let has_password = sudo_rules::has_linux_password(&fs::read_to_string("/etc/shadow")?, user);
-    let hindrances = hindrances(user, &on, &free, has_password);
+    let today = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let today = today.map_or(0, |since| (since.as_secs() / (24 * 60 * 60)) as i64);
+    let password = sudo_rules::linux_password(&fs::read_to_string("/etc/shadow")?, user, today);
+    let sudoers = sudoers(&read_if_there(SUDOERS)?, user, &free);
+    let mut hindrances = hindrances(user, console, &on, &free, password);
+    let graces = sudo_rules::grace_periods(Some((SUDOERS.as_ref(), &sudoers)));
+    hindrances.extend(
+        graces
+            .iter()
+            .map(|grace| format!("{grace} Then run this again.")),
+    );
     if !hindrances.is_empty() {
         let text = hindrances.join("\n\n");
         return Err(failed(format!("{text}\n\nNothing was changed.")));
@@ -251,38 +279,109 @@ async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, T
         })?;
         files.push((file, text));
     }
-    let sudoers = sudoers(&read_if_there(SUDOERS)?, user, &free);
-    let before = Confirmed::now()?;
-    let begun = begin(before.as_ref(), &files, &sudoers).and_then(|()| {
+    let mark = Mark {
+        trial: Uuid::new_v4(),
+        before: Confirmed::now()?,
+    };
+    // From here on Ctrl+C and a closed terminal are heard, and no reason to leave this half done.
+    let mut stops = Stops::new()?;
+    let begun = begin(&mark, &files, &sudoers).and_then(|()| {
         let left = sudo_rules::free(&console.sudo, user)?.asking_instead;
         if left.is_empty() {
             return Ok(());
         }
         Err(failed(format!(
-            "a rule comes after Alohomora's and still lets {user} use sudo without a password. The last \
+            "a rule comes after Alohomora's and still lets {user} use sudo without a password: {}. The last \
              rule counts. Put it before the line \"@includedir /etc/sudoers.d\" in /etc/sudoers, or into \
-             a file whose name comes before zz-alohomora"
+             a file whose name comes before zz-alohomora",
+            sudo_rules::free_rules_after(SUDOERS.as_ref(), user)
         )))
     });
     if let Err(error) = begun {
-        let undone = match put_back(before.as_ref()) {
+        let undone = match put_back(mark.before.as_ref()) {
             Ok(()) => "Everything was put back.".to_owned(),
             Err(error) => format!("Could not put everything back: {error}"),
         };
         return Err(failed(format!("sudo was not changed: {error}. {undone}")));
     }
-    remove(WHY_OFF)?;
     drop(lock);
-    let notes = notes(user, &free)?;
-    Ok(format!(
-        "{notes}sudo now asks your phone, on trial for {TRIAL_MINUTES} minutes. To keep it, run this as \
-         {user}, and approve it on your phone:\n  sudo alohomora sudo on\n\
-         Otherwise sudo goes back to how it was, by itself. To do that now: sudo alohomora sudo off"
-    ))
+    let mut notes = notes(user, &free)?;
+    if !free.asking_instead.is_empty() {
+        notes += FROM_NOW_ON;
+    }
+    // Whoever reads it may have gone, which the trial finds out by itself.
+    let _ = console.say(&format!(
+        "{notes}Asking your phone. Approve it there within {TRIAL_MINUTES} minutes, and sudo asks your phone \
+         from now on. Otherwise sudo goes back to how it was."
+    ));
+    let is_on = || Ok(Mark::read()?.is_some_and(|now| now.trial == mark.trial));
+    let patience = Duration::from_secs(60 * u64::from(TRIAL_MINUTES));
+    let end = sudo_trial::ask(user, console, &mut stops, patience, is_on).await;
+    settle(&mark, end)
 }
 
+/// Keeps the trial, or puts everything back.
+fn settle(mark: &Mark, end: Result<(), NotApproved>) -> Result<String, ToolError> {
+    let settled = lock().and_then(|lock| {
+        // The time was up, or somebody said `off`. That has put everything back.
+        if Mark::read()?.is_none_or(|now| now.trial != mark.trial) {
+            return Ok(false);
+        }
+        match &end {
+            Ok(()) => {
+                remove(TRIAL)?;
+                remove(WHY_OFF)?;
+                let _ = systemctl(&["stop", TIMER]);
+            }
+            Err(why) => {
+                if why.is_unheard() {
+                    note_cut_short();
+                }
+                put_back(mark.before.as_ref())?;
+            }
+        }
+        drop(lock);
+        Ok(end.is_ok())
+    });
+    let why =
+        match (settled, end) {
+            (Ok(true), _) => return Ok(
+                "Approved: sudo asks your phone from now on. To stop that: sudo alohomora sudo off"
+                    .to_owned(),
+            ),
+            (Ok(false), Err(why)) => why,
+            (Ok(false), Ok(())) => NotApproved::Elsewhere,
+            (Err(error), _) => {
+                // It tries again until it succeeds.
+                let _ = systemctl(&["start", "--no-block", UNDO]);
+                return Err(failed(format!(
+                "sudo may still ask your phone: {error}. Alohomora goes on trying to put it back."
+            )));
+            }
+        };
+    Err(failed(format!("sudo is as it was before: {why}.")))
+}
+
+/// For `status`, since whoever ran `on` may not have seen its end.
+fn note_cut_short() {
+    let text = format!(
+        "sudo does not ask your phone: `sudo on` was cut short before your phone approved it. {ON_AGAIN}\n"
+    );
+    let _ = replace(WHY_OFF, &text, 0o600);
+}
+
+/// For a user with NOPASSWD, to whom running the command is the consent.
+const FROM_NOW_ON: &str =
+    "sudo doesn't ask for a password now. From now on it will ask your phone.\n";
+
 /// What the user has to settle or to accept first, each with the way out.
-fn hindrances(user: &str, on: &On, free: &Free, has_password: bool) -> Vec<String> {
+fn hindrances(
+    user: &str,
+    console: &Console,
+    on: &On,
+    free: &Free,
+    password: LinuxPassword,
+) -> Vec<String> {
     let mut found = Vec::new();
     if !free.may_use_sudo {
         found.push(format!("{user} may not use sudo here."));
@@ -295,17 +394,34 @@ fn hindrances(user: &str, on: &On, free: &Free, has_password: bool) -> Vec<Strin
                 .to_owned(),
         );
     }
-    if !free.asking_instead.is_empty() && !on.end_nopasswd {
+    let is_own = console.caller.as_deref() == Some(user);
+    let account = match is_own {
+        true => "Your account".to_owned(),
+        false => format!("The account {user}"),
+    };
+    let problem = match password {
+        LinuxPassword::Usable => return found,
+        // With it, sudo lets in whoever a phone has just denied.
+        LinuxPassword::Empty => {
+            found.push(format!(
+                "{account} has an empty Linux password, so sudo needs neither a password nor your phone. To \
+                 set one: sudo passwd {user}"
+            ));
+            return found;
+        }
+        LinuxPassword::None => format!("{account} has no Linux password."),
+        LinuxPassword::Locked => format!("{account} has a Linux password that is locked."),
+        LinuxPassword::Expired => format!("{account} has a Linux password that has expired."),
+    };
+    if !on.without_linux_password {
+        let whose = match is_own {
+            true => String::new(),
+            false => format!(" --user {user}"),
+        };
         found.push(format!(
-            "{user} can use sudo without a password (NOPASSWD), so sudo would never ask your phone. To \
-             let it ask, add: --end-nopasswd"
-        ));
-    }
-    if !has_password && !on.without_linux_password {
-        found.push(format!(
-            "{user} has no Linux password. If Alohomora ever breaks, that password is the way back into \
-             sudo. Set one: sudo passwd {user}\nIf you can become root in another way, such as a \
-             console, add instead: --without-linux-password"
+            "{problem} If Alohomora breaks, you could lose root access.\n\
+             To set one: sudo passwd {user}\n\
+             To go on without one: sudo alohomora sudo on{whose} --without-linux-password"
         ));
     }
     found
@@ -325,27 +441,12 @@ fn notes(user: &str, free: &Free) -> io::Result<String> {
     Ok(notes)
 }
 
-/// The second `on`.
-fn keep(is_approved: bool) -> Result<String, ToolError> {
-    if !is_approved {
-        return Err(failed(
-            "The trial goes on, because your phone did not approve this command. Run it again as the \
-             user who uses sudo, and approve it on your phone: sudo alohomora sudo on\n\
-             If your phone is not asked, sudo goes back to how it was by itself.",
-        ));
-    }
-    remove(TRIAL)?;
-    // If it still comes, it finds no trial.
-    let _ = systemctl(&["stop", TIMER]);
-    Ok("Done: sudo asks your phone. To stop that: sudo alohomora sudo off".to_owned())
-}
-
-fn begin(
-    before: Option<&Confirmed>,
-    files: &[(&str, String)],
-    sudoers: &str,
-) -> Result<(), ToolError> {
-    replace(TRIAL, &mark(before)?, 0o600)?;
+fn begin(mark: &Mark, files: &[(&str, String)], sudoers: &str) -> Result<(), ToolError> {
+    replace(
+        TRIAL,
+        &serde_json::to_string(mark).map_err(io::Error::from)?,
+        0o600,
+    )?;
     systemctl(&["restart", TIMER])?;
     // PAM first: a user who loses NOPASSWD needs it.
     for (file, text) in files {
@@ -358,12 +459,6 @@ fn begin(
     fs::rename(&new, SUDOERS)?;
     sync_directory(SUDOERS)?;
     visudo(&["-c"])
-}
-
-fn mark(before: Option<&Confirmed>) -> io::Result<String> {
-    before.map_or(Ok(String::new()), |before| {
-        Ok(serde_json::to_string(before)?)
-    })
 }
 
 const OFF: &str = "sudo is as it was before, and does not ask your phone.";
@@ -387,8 +482,8 @@ fn undo() -> Result<String, ToolError> {
     if !fs::exists(TRIAL)? {
         return Ok("There is no trial. Nothing was changed.".to_owned());
     }
-    let before = Confirmed::of_the_trial()?;
-    put_back(before.as_ref())?;
+    note_cut_short();
+    put_back(Mark::read()?.and_then(|mark| mark.before).as_ref())?;
     Ok(match state()? {
         State::Off => OFF,
         _ => "The trial has ended. sudo asks your phone as before it.",
@@ -728,26 +823,32 @@ fn lock() -> Result<File, ToolError> {
         // SAFETY: ignoring a signal runs no code of ours.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        if let Some(file) = try_lock(LOCK)? {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            return Err(failed(
+                "Another `alohomora sudo` command is still running. Nothing was changed. Try again.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `None` if another command has it.
+fn try_lock(path: &str) -> io::Result<Option<File>> {
     match DirBuilder::new().mode(0o700).create(LOCK_DIRECTORY) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         made => made?,
     }
     let mut options = File::options();
-    let file = options.create(true).append(true).mode(0o600).open(LOCK)?;
-    let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(file),
-            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(rustix::io::Errno::WOULDBLOCK) => {
-                return Err(failed(
-                    "Another `alohomora sudo` command is still running. Nothing was changed. Try again.",
-                ))
-            }
-            Err(error) => return Err(io::Error::from(error).into()),
-        }
+    let file = options.create(true).append(true).mode(0o600).open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -862,16 +963,16 @@ mod tests {
         assert_ne!(on_trial, confirmed);
         assert_eq!(with(&on_trial, &old).unwrap(), confirmed);
         // Nor does an empty mark confirm anything.
-        assert!(serde_json::from_str::<Confirmed>("").is_err());
-        let before = Confirmed {
-            sudoers: SETTINGS.to_owned(),
-            blocks: [old.clone(), old],
+        assert!(serde_json::from_str::<Mark>("").is_err());
+        let mark = Mark {
+            trial: Uuid::new_v4(),
+            before: Some(Confirmed {
+                sudoers: SETTINGS.to_owned(),
+                blocks: [old.clone(), old],
+            }),
         };
-        assert_eq!(
-            serde_json::from_str::<Confirmed>(&mark(Some(&before)).unwrap()).unwrap(),
-            before
-        );
-        assert_eq!(mark(None).unwrap(), "");
+        let text = serde_json::to_string(&mark).unwrap();
+        assert_eq!(serde_json::from_str::<Mark>(&text).unwrap(), mark);
     }
 
     #[test]
@@ -949,26 +1050,53 @@ mod tests {
     }
 
     #[test]
-    fn everything_that_is_in_the_way_is_said_at_once() {
-        let on = |end_nopasswd, without_linux_password| On {
-            user: None,
-            end_nopasswd,
-            without_linux_password,
+    fn everything_that_is_in_the_way_is_said() {
+        let console = |caller: &str| {
+            let null = File::open("/dev/null").unwrap();
+            Console::new(&null, &null, &null, Some(caller.to_owned()), "sudo".into()).unwrap()
         };
-        let cloud = Free {
-            may_use_sudo: true,
-            asking_instead: vec!["(ALL) PASSWD: ALL".to_owned()],
-            ..Free::default()
+        let said = |caller: &str, without_linux_password, password| {
+            let on = On {
+                user: None,
+                without_linux_password,
+            };
+            let cloud = Free {
+                may_use_sudo: true,
+                asking_instead: vec!["(ALL) PASSWD: ALL".to_owned()],
+                ..Free::default()
+            };
+            hindrances("ubuntu", &console(caller), &on, &cloud, password).join("\n")
         };
-        let count = |on, has_password| hindrances("ubuntu", &on, &cloud, has_password).len();
-        assert_eq!(count(on(false, false), false), 2);
-        assert_eq!(count(on(true, false), false), 1);
-        assert_eq!(count(on(true, false), true), 0);
-        assert_eq!(count(on(true, true), false), 0);
+        assert_eq!(said("ubuntu", false, LinuxPassword::Usable), "");
         assert_eq!(
-            hindrances("bob", &on(true, true), &Free::default(), true).len(),
-            1
+            said("ubuntu", false, LinuxPassword::None),
+            "Your account has no Linux password. If Alohomora breaks, you could lose root access.\n\
+             To set one: sudo passwd ubuntu\n\
+             To go on without one: sudo alohomora sudo on --without-linux-password"
         );
+        let other = said("bob", false, LinuxPassword::Locked);
+        assert!(other.starts_with("The account ubuntu has a Linux password that is locked."));
+        assert!(other.ends_with("sudo on --user ubuntu --without-linux-password"));
+        for password in [
+            LinuxPassword::None,
+            LinuxPassword::Locked,
+            LinuxPassword::Expired,
+        ] {
+            assert_eq!(said("ubuntu", true, password), "");
+        }
+        assert!(said("ubuntu", true, LinuxPassword::Empty).contains("an empty Linux password"));
+        let on = On {
+            user: None,
+            without_linux_password: true,
+        };
+        let nobody = hindrances(
+            "bob",
+            &console("bob"),
+            &on,
+            &Free::default(),
+            LinuxPassword::Usable,
+        );
+        assert_eq!(nobody.len(), 1);
     }
 
     #[test]
@@ -981,9 +1109,9 @@ mod tests {
 
     /// The timer is what keeps the promise.
     #[test]
-    fn the_timer_has_the_time_that_is_said() {
+    fn the_timer_comes_after_the_time_that_is_said() {
         let timer = include_str!("../../systemd/protocol-v2/alohomora-undo.timer");
-        assert!(timer.contains(&format!("\nOnActiveSec={TRIAL_MINUTES}min\n")));
+        assert!(timer.contains(&format!("\nOnActiveSec={}min\n", TRIAL_MINUTES + 1)));
         let service = include_str!("../../systemd/protocol-v2/alohomora-undo.service");
         assert!(service.contains(&format!("\nConditionPathExists={TRIAL}\n")));
     }

@@ -129,7 +129,10 @@ pub enum NotAsked {
 pub enum Approval {
     /// The master key. Dropping it wipes it.
     Release(MasterKey),
+    /// By a phone.
     Decision,
+    /// With the backup password, which says nothing of the phones.
+    DecisionByPassword,
     /// It is strong enough.
     NewPassword(MasterKey, Passphrase),
 }
@@ -542,7 +545,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         };
         let approval = match waiting.prepared.kind {
             Kind::Release => Approval::Release(master),
-            Kind::Decision => Approval::Decision,
+            Kind::Decision => Approval::DecisionByPassword,
             // Not one of those that are listed.
             Kind::NewPassword => return Settlement::NotWaiting,
         };

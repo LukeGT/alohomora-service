@@ -22,7 +22,7 @@ mod processes;
 mod reading;
 pub mod report;
 mod runs;
-mod sudoers;
+pub mod sudoers;
 
 use std::{
     convert::Infallible,
@@ -49,8 +49,8 @@ use zeroize::Zeroizing;
 
 use self::{password::Passwords, report::Report};
 use super::requests::{
-    claim::Claim, Action, Ended, NotAsked, Question, RequesterProcess, Requests, Status, Ticket,
-    TooMany,
+    claim::Claim, Action, Approval, Ended, NotAsked, Question, RequesterProcess, Requests, Status,
+    Ticket, TooMany,
 };
 use super::{disk::Disk, store::Store};
 use crate::{
@@ -65,9 +65,9 @@ const MOST_BYTES: usize = 64 * 1024;
 /// How long a helper may take to say what it wants.
 const SAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The sudo processes that still run after their request was approved. Nothing else knows that, and
-/// `alohomora sudo on` has to: only an approval proves that sudo asks the phones. Each entry ends with
-/// its process, and all of them with the core.
+/// The sudo processes that still run after a phone approved their request. Nothing else knows that, and
+/// `alohomora sudo on` has to: only that proves that sudo asks the phones. A password does not. Each entry
+/// ends with its process, and all of them with the core.
 #[derive(Clone, Default)]
 pub struct ApprovedSudos(Arc<Mutex<Vec<RequesterProcess>>>);
 
@@ -78,12 +78,13 @@ impl ApprovedSudos {
         sudos
     }
 
-    /// Whether one of them is an ancestor of this process.
-    pub fn started(&self, process: Pid) -> bool {
+    /// The nearest of them that is an ancestor of this process.
+    pub fn above(&self, process: Pid) -> Option<u32> {
         let sudos = self.running();
         let tree = ProcTree::system();
-        let mut ancestors = tree.ancestors(process.as_raw_nonzero().get().unsigned_abs());
-        ancestors.any(|ancestor| sudos.iter().any(|sudo| sudo.number() == ancestor.pid))
+        let ancestors = tree.ancestors(process.as_raw_nonzero().get().unsigned_abs());
+        let is_sudo = |pid: &u32| sudos.iter().any(|sudo| sudo.number() == *pid);
+        ancestors.map(|ancestor| ancestor.pid).find(is_sudo)
     }
 }
 
@@ -172,7 +173,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     let ended = match ask(helper, descriptors, requests, claim.clone()).await {
         Ok((ticket, sudo)) => match wait(ticket, &mut reader, &mut writer).await? {
             Some(ended) => {
-                if matches!(ended, Ended::Approved(_)) {
+                if matches!(ended, Ended::Approved(Approval::Decision)) {
                     approved.running().push(sudo);
                 }
                 ended

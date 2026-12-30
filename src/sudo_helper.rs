@@ -651,8 +651,8 @@ impl User {
                 errors,
                 is_non_interactive: true,
             } => {
-                let text = "Alohomora: waiting for approval on your phone, for up to an hour\n";
-                say(errors.as_mut(), text);
+                let text = format!("Alohomora: {}\n", wording::WAITING);
+                say(errors.as_mut(), &text);
             }
             // As before there was Alohomora.
             Self::Elsewhere { .. } => {}

@@ -6,6 +6,7 @@ ONLY FOR A THROWAWAY VIRTUAL MACHINE, which `run.py` starts.
 Usage, as root:
   test_install.py all          everything but the power cuts
   test_install.py classic      the same with the older sudo, where sudo-rs is what the distribution uses
+  test_install.py endings      every way that `alohomora sudo on` can end, and what can be in its way
   test_install.py power-cuts   cuts the power at every step of `alohomora sudo on` and `off`
   test_install.py harm         what other users, packages and full disks can do to it
   test_install.py by-hand      somebody takes the lines out of sudo's files, and starts the machine again
@@ -16,6 +17,7 @@ import base64
 import os
 import pathlib
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +52,8 @@ def user_of_the_image():
 
 CLOUD = user_of_the_image()
 ON = "sudo alohomora sudo on"
+APPROVED = "Approved: sudo asks your phone from now on. To stop that: sudo alohomora sudo off"
+FROM_NOW_ON = "sudo doesn't ask for a password now. From now on it will ask your phone."
 
 
 def as_cloud(command, status=0, terminal=False):
@@ -146,53 +150,34 @@ def setting_up():
 def what_is_in_the_way_is_said():
     said = as_cloud(ON, status=1)
     print("\n".join(f"    | {line}" for line in said.splitlines()))
-    for part in ("--end-nopasswd", f"sudo passwd {CLOUD}", "--without-linux-password", "Nothing was changed"):
-        assert part in said, said
+    warning = f"""Your account has no Linux password. If Alohomora breaks, you could lose root access.
+To set one: sudo passwd {CLOUD}
+To go on without one: sudo alohomora sudo on --without-linux-password
+
+Nothing was changed.
+"""
+    equal(said, warning)
     sudo_is_as_before()
     linux_password(PASSWORD, CLOUD)
-    said = as_cloud(ON, status=1)
-    assert "--end-nopasswd" in said and f"passwd {CLOUD}" not in said, said
-    sudo_is_as_before()
 
 
-def begin():
-    said = as_cloud(f"{ON} --end-nopasswd")
-    assert "on trial for 10 minutes" in said, said
-    return said
-
-
-def a_trial_ends_by_itself():
-    # As the timer, but sooner.
-    short = pathlib.Path("/etc/systemd/system/alohomora-undo.timer.d/test.conf")
-    short.parent.mkdir()
-    short.write_text("[Timer]\nOnActiveSec=\nOnActiveSec=8s\n")
-    run("systemctl", "daemon-reload")
-    begin()
-    assert TRIAL.exists() and SUDOERS.exists()
-    says("on trial", "doctor", status=1)
-    wait_until(lambda: not TRIAL.exists(), "its end", 30)
-    sudo_is_as_before()
-    short.unlink()
-    run("systemctl", "daemon-reload")
-
-
-def only_the_phone_ends_a_trial():
-    said = begin()
-    print("\n".join(f"    | {line}" for line in said.splitlines()))
-    the_phone("deny")
-    sudo = Sudo(ON, user=CLOUD)
-    sudo.shows("denied. Use your password or backup password.")
-    sudo.asks()
-    sudo.types(PASSWORD + "\n")
-    equal(sudo.ends(), 1)
-    assert "The trial goes on" in sudo.shown, sudo.shown
-    # Root is not asked, so that proves nothing.
-    says("The trial goes on", "sudo", "on", status=1)
+def turned_on(*options, user=CLOUD):
+    """Approved on the phone."""
     the_phone("approve")
-    sudo = Sudo(ON, user=CLOUD)
-    equal(sudo.ends(), 0)
-    assert "Done: sudo asks your phone" in sudo.shown, sudo.shown
-    equal((TRIAL.exists(), run("systemctl", "show", "-P", "ActiveState", "alohomora-undo.timer")), (False, "inactive\n"))
+    sudo = Sudo(" ".join([ON, *options]), user=user)
+    equal((sudo.ends(), sudo.shown if sudo.status else ""), (0, ""))
+    assert APPROVED in sudo.shown, sudo.shown
+    equal((is_on(), run("systemctl", "show", "-P", "ActiveState", "alohomora-undo.timer")), (True, "inactive\n"))
+    return sudo
+
+
+def the_phone_turns_it_on():
+    sudo = turned_on()
+    print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()))
+    assert FROM_NOW_ON in sudo.shown, sudo.shown
+    # NOPASSWD: the only request is that of the command itself, for this user.
+    requests = events("request", sudo.since)
+    equal([(request["user"], request["argv"][-2:]) for request in requests], [(CLOUD, ["sudo", "confirm"])])
     sudo_asks_the_phone()
     says("asks your phone already", "sudo", "on", "--user", CLOUD)
     sudo = Sudo("sudo alohomora doctor", user=CLOUD)
@@ -200,6 +185,15 @@ def only_the_phone_ends_a_trial():
     print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()[1:]))
     equal(wrong_in(sudo.shown), ["Relay"])
     assert "sudo: asks your phone" in sudo.shown, sudo.shown
+
+
+def denied():
+    the_phone("deny")
+    sudo = Sudo(ON, user=CLOUD)
+    equal(sudo.ends(), 1)
+    print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()))
+    assert "sudo is as it was before: it was denied on your phone.\r\n" in sudo.shown, sudo.shown
+    sudo_is_as_before()
 
 
 def every_way_into_sudo():
@@ -289,9 +283,7 @@ def an_upgrade_that_does_not_start():
     install_package(newer("2", broken))
     sudo_is_as_before()
     install_package(newer("3"))
-    begin()
-    the_phone("approve")
-    equal(Sudo(ON, user=CLOUD).ends(), 0)
+    turned_on()
     sudo_asks_the_phone()
 
 
@@ -301,9 +293,7 @@ def off_and_on_again():
     equal(sudo.ends(), 0)
     assert "sudo is as it was before" in sudo.shown, sudo.shown
     sudo_is_as_before()
-    begin()
-    sudo = Sudo(ON, user=CLOUD)
-    equal(sudo.ends(), 0)
+    turned_on()
     sudo_asks_the_phone()
 
 
@@ -485,19 +475,14 @@ def removing_and_installing_again():
     phone_in_place_of_the_network()
     run("systemctl", "restart", "alohomora-core.service", "alohomora-network.service")
     says("Paired phones", "devices")
-    begin()
-    the_phone("approve")
-    equal(Sudo(ON, user=CLOUD).ends(), 0)
+    turned_on()
 
 
 def without_a_linux_password():
     alohomora("sudo", "off")
     linux_password(None, CLOUD)
-    as_cloud(f"{ON} --end-nopasswd", status=1)
-    said = as_cloud(f"{ON} --end-nopasswd --without-linux-password")
-    assert "on trial" in said, said
-    the_phone("approve")
-    equal(Sudo(ON, user=CLOUD).ends(), 0)
+    as_cloud(ON, status=1)
+    turned_on("--without-linux-password")
     sudo_asks_the_phone()
     the_phone("hold")
     equal(types_password(BACKUP, user=CLOUD).ends(), 0)
@@ -517,7 +502,7 @@ def without_a_linux_password():
 def a_file_that_is_not_understood():
     changed = PAM[0].read_text().replace("@include common-auth", "auth optional pam_own.so\n@include common-auth")
     PAM[0].write_text(changed)
-    said = as_cloud(f"{ON} --end-nopasswd --without-linux-password", status=1)
+    said = as_cloud(f"{ON} --without-linux-password", status=1)
     assert "is not as this version of Alohomora knows it" in said and "pam_own.so" in said, said
     equal((PAM[0].read_text(), SUDOERS.exists(), TRIAL.exists()), (changed, False, False))
     PAM[0].write_bytes((ORIGINAL / "sudo").read_bytes())
@@ -525,8 +510,7 @@ def a_file_that_is_not_understood():
 
 
 ALL = [
-    installing_changes_nothing, setting_up, what_is_in_the_way_is_said, a_trial_ends_by_itself,
-    only_the_phone_ends_a_trial, every_way_into_sudo, without_the_daemon, without_the_relay,
+    installing_changes_nothing, setting_up, what_is_in_the_way_is_said, denied, the_phone_turns_it_on, every_way_into_sudo, without_the_daemon, without_the_relay,
     an_upgrade_with_a_request_waiting, an_upgrade_that_does_not_start, off_and_on_again,
     whose_programs_ask, removing_and_installing_again, without_a_linux_password, a_file_that_is_not_understood,
 ]
@@ -545,11 +529,33 @@ def short_trials():
     run("systemctl", "daemon-reload")
 
 
+def normal_trials():
+    pathlib.Path("/etc/systemd/system/alohomora-undo.timer.d/test.conf").unlink(missing_ok=True)
+    run("systemctl", "daemon-reload")
+
+
 def switched_on(*options, user=CLOUD):
-    alohomora("sudo", "on", "--user", user, "--end-nopasswd", *options)
     the_phone("approve")
-    equal(Sudo(ON, terminal=False, user=user).ends(), 0)
-    assert is_on()
+    said = alohomora("sudo", "on", "--user", user, *options)
+    assert is_on() and APPROVED in said, said
+    return said
+
+
+def waiting_for_the_phone(*options, user=CLOUD):
+    """The command, as root and with nobody left to put things back but the timer."""
+    the_phone("hold")
+    before = len(events("request"))
+    command = subprocess.Popen(["alohomora", "sudo", "on", "--user", user, *options], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_until(lambda: len(events("request")) > before, "the request")
+    assert TRIAL.exists() and SUDOERS.exists()
+    return command
+
+
+def cut_short(*options, user=CLOUD):
+    command = waiting_for_the_phone(*options, user=user)
+    command.kill()
+    command.wait()
+    assert TRIAL.exists()
 
 
 def gets_root(user=CLOUD):
@@ -593,7 +599,7 @@ def locks_of_others():
         held = list(iter(holder.stdout.readline, "ready\n"))
         print("   ", held)
         equal(ends_within(60, "alohomora", "sudo", "off").returncode, 0)
-        alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd")
+        cut_short()
         wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
         sudo_is_as_before()
         equal(held, [])
@@ -603,7 +609,7 @@ def locks_of_others():
 
 def a_command_that_never_ends():
     """Root's own, for example one that somebody stopped. The undoing must come as soon as it is gone."""
-    alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd")
+    cut_short()
     lock = next(file for file in pathlib.Path("/run").rglob("*sudo.lock"))
     holder = subprocess.Popen(["flock", lock, "sleep", "600"], start_new_session=True)
     try:
@@ -623,7 +629,11 @@ def a_trial_for_somebody_else():
     free = pathlib.Path("/etc/sudoers.d/tester")
     free.write_text(f"{USER} ALL=(ALL) {NEEDS_NO_PASSWORD}\n")
     free.chmod(0o440)
-    alohomora("sudo", "on", "--user", USER, "--end-nopasswd", "--without-linux-password")
+    # It says no, and then the command is cut short.
+    the_phone("deny")
+    alohomora("sudo", "on", "--user", USER, "--without-linux-password", status=1)
+    equal((is_on(), SUDOERS.read_bytes()), (True, rules))
+    cut_short("--without-linux-password", user=USER)
     assert TRIAL.exists() and SUDOERS.read_bytes() != rules
     wait_until(lambda: not TRIAL.exists(), "the end of the trial", 40)
     equal((is_on(), SUDOERS.read_bytes()), (True, rules))
@@ -788,7 +798,7 @@ def no_room_for_a_file():
     run("mount", "-t", "tmpfs", "-o", "nr_inodes=200,size=2m,mode=0755", "tmpfs", place)
     try:
         run("cp", "-a", f"{kept}/.", place)
-        alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+        cut_short("--without-linux-password")
         try:
             for number in range(1000):
                 (place / f"full-{number}").touch()
@@ -805,7 +815,7 @@ def no_room_for_a_file():
 
 
 def an_undoing_that_fails_at_first():
-    alohomora("sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+    cut_short("--without-linux-password")
     run("chattr", "+i", PAM[0])
     time.sleep(15)
     run("chattr", "-i", PAM[0])
@@ -818,10 +828,11 @@ def a_rule_after_ours():
     original = sudoers.read_text()
     sudoers.write_text(f"{original}\n{CLOUD} ALL=(ALL:ALL) {NEEDS_NO_PASSWORD}\n")
     try:
-        end = ends_within(60, "alohomora", "sudo", "on", "--user", CLOUD, "--end-nopasswd", "--without-linux-password")
+        end = ends_within(60, "alohomora", "sudo", "on", "--user", CLOUD, "--without-linux-password")
         print("   ", end.stderr)
         equal(end.returncode, 1)
-        assert "comes after" in end.stderr, end.stderr
+        number = len(sudoers.read_text().splitlines())
+        assert "comes after" in end.stderr and f"/etc/sudoers, line {number}." in end.stderr, end.stderr
         sudo_is_as_before()
     finally:
         sudoers.write_text(original)
@@ -835,13 +846,14 @@ HARM = [
 ]
 
 
-def harm():
+def one_after_the_other(tests):
     keep_the_original()
     install_package()
     setting_up_quietly()
-    short_trials()
+    if tests is HARM:
+        short_trials()
     failed = []
-    for test in HARM:
+    for test in tests:
         linux_password(PASSWORD, CLOUD)
         run("systemctl", "restart", "alohomora-core.service")
         wait_until(lambda: events("ready"), "the phone")
@@ -859,6 +871,270 @@ def harm():
                 file.write_bytes((ORIGINAL / file.name).read_bytes())
     if failed:
         sys.exit(f"FAILED: {failed}")
+
+
+# ---- How it can end ----
+
+
+def ends_as_before(sudo, why, seconds=20, status=1):
+    equal((sudo.ends(seconds), sudo.shown if sudo.status != status else ""), (status, ""))
+    said = sudo.shown.replace("\r", "")
+    assert f"sudo is as it was before: {why}.\n" in said, said
+    print("      |", said.strip().splitlines()[-1])
+    sudo_is_as_before()
+
+
+def asking(phone="hold", terminal=True):
+    the_phone(phone)
+    sudo = Sudo(ON, terminal, user=CLOUD)
+    sudo.shows("Asking your phone.")
+    if phone == "hold":
+        sudo.asked = sudo.request()
+    assert TRIAL.exists() and SUDOERS.exists()
+    return sudo
+
+
+def the_phone_says_no():
+    ends_as_before(asking("deny"), "it was denied on your phone")
+
+
+def control_c():
+    sudo = asking()
+    sudo.types("\x03")
+    ends_as_before(sudo, "you pressed Ctrl+C")
+    equal(sudo.outcome(sudo.asked), "CANCELLED")
+
+
+def the_terminal_is_closed():
+    sudo = asking()
+    os.close(sudo.terminal)
+    wait_until(lambda: not TRIAL.exists(), "the undoing", 5)
+    sudo_is_as_before()
+    says("`sudo on` was cut short before your phone approved it", "status", status=3)
+    equal(sudo.outcome(sudo.asked), "CANCELLED")
+
+
+def it_is_killed():
+    sudo = asking()
+    run("pkill", "-KILL", "-x", "alohomora")
+    run("systemctl", "is-active", "alohomora-undo.timer")
+    short_trials()
+    run("systemctl", "restart", "alohomora-undo.timer")
+    says("sudo: is on trial until your phone approves it", "doctor", status=1)
+    assert TRIAL.exists()
+    # What the phone says now counts for nothing.
+    the_phone("approve")
+    wait_until(lambda: not TRIAL.exists(), "the undoing", 30)
+    sudo_is_as_before()
+    says("`sudo on` was cut short before your phone approved it", "status", status=3)
+    normal_trials()
+
+
+def it_is_killed_and_run_again():
+    asking()
+    run("pkill", "-KILL", "-x", "alohomora")
+    assert TRIAL.exists()
+    turned_on()
+    alohomora("sudo", "off")
+    sudo_is_as_before()
+
+
+def two_at_once():
+    sudo = asking()
+    end = subprocess.run(["alohomora", "sudo", "on", "--user", CLOUD], text=True, capture_output=True)
+    assert end.returncode == 1 and "waits for a phone already" in end.stderr, end
+    alohomora("sudo", "off")
+    ends_as_before(sudo, "the trial was ended before your phone approved it")
+    equal(sudo.outcome(sudo.asked), "CANCELLED")
+
+
+def the_helper_hangs():
+    sudo = asking()
+    os.kill(int(run("pgrep", "-x", "alohomora-sudo")), 19)
+    ends_as_before(sudo, "Alohomora: stopped responding", 40)
+
+
+def the_daemon_is_stopped():
+    sudo = asking()
+    run("systemctl", "stop", *SOCKETS, "alohomora-core.service")
+    ends_as_before(sudo, "Alohomora: stopped while you waited", 90)
+    run("systemctl", "start", *SOCKETS, "alohomora-core.service")
+
+
+def the_backup_password_is_no_phone():
+    """Typed for the very request on another terminal."""
+    sudo = asking()
+    listed = alohomora("approve")
+    request = re.search(r"^  ([0-9a-f]+) ", listed, re.MULTILINE)[1]
+    said = alohomora("approve", request, typed=BACKUP + "\n")
+    print("      |", said.strip().splitlines()[-1])
+    ends_as_before(sudo, "it was not approved on your phone")
+
+
+def the_request_of_somebody_else():
+    sudo = asking()
+    linux_password(PASSWORD)
+    other = Sudo("sudo -n alohomora sudo confirm", terminal=False)
+    other.request()
+    the_phone("approve")
+    equal(other.ends(), 0)
+    # Both were approved, and each says so only of itself.
+    equal(sudo.ends(), 0)
+    assert int(other.shown.split()[-1]) and APPROVED in sudo.shown, (other.shown, sudo.shown)
+    alohomora("sudo", "off")
+    # Theirs alone, while this one is denied.
+    the_phone("deny")
+    sudo = Sudo(f"{ON}; sudo -n alohomora sudo confirm", user=CLOUD)
+    sudo.shows("it was denied on your phone")
+    sudo.ends()
+    sudo_is_as_before()
+
+
+def nobody_is_there_for_ten_minutes():
+    """The real time, with a phone that is not connected."""
+    start = time.monotonic()
+    sudo = asking("away")
+    ends_as_before(sudo, "it was not approved in time. Your phone may be offline", 640)
+    assert 595 < time.monotonic() - start < 625
+    assert "Alohomora: phone not reached yet, open the app" in sudo.shown, sudo.shown
+
+
+# ---- What can be in its way ----
+
+
+def accounts_and_passwords():
+    """With and without NOPASSWD, and with every kind of password."""
+    free = [file for file in pathlib.Path("/etc/sudoers.d").iterdir() if "NOPASSWD" in file.read_text()]
+    kept = {file: file.read_text() for file in free}
+    shadow = pathlib.Path("/etc/shadow").read_text()
+    kinds = {
+        "a password": (lambda: linux_password(PASSWORD, CLOUD), None),
+        "none": (lambda: linux_password(None, CLOUD), "has no Linux password."),
+        "locked": (lambda: (linux_password(PASSWORD, CLOUD), run("usermod", "--lock", CLOUD)), "has a Linux password that is locked."),
+        "expired": (lambda: (linux_password(PASSWORD, CLOUD), run("chage", "-d", "0", CLOUD)), "has a Linux password that has expired."),
+        "empty": (lambda: run("usermod", "--password", "", CLOUD), "has an empty Linux password"),
+    }
+    for asks_nobody in (True, False):
+        for file, text in kept.items():
+            file.write_text(text if asks_nobody else text.replace("NOPASSWD:", ""))
+        for kind, (change, warning) in kinds.items():
+            pathlib.Path("/etc/shadow").write_text(shadow)
+            change()
+            before = {file: file.read_bytes() for file in [*PAM, *free]}
+            words = ["sudo", "on", "--user", CLOUD]
+            the_phone("approve")
+            asked = len(events("request"))
+            if warning:
+                said = alohomora(*words, status=1)
+                assert warning in said and FROM_NOW_ON not in said and "Nothing was changed." in said, said
+                equal(len(events("request")), asked)
+                assert not SUDOERS.exists() and not TRIAL.exists()
+                words.append("--without-linux-password")
+            end = subprocess.run(["alohomora", *words], text=True, capture_output=True)
+            said = end.stdout + end.stderr
+            print(f"    NOPASSWD {asks_nobody}, {kind}: {end.returncode} {said.strip().splitlines()[-1]}")
+            works = kind not in ("empty", "expired")
+            if works:
+                equal(end.returncode, 0)
+                equal(FROM_NOW_ON in said, asks_nobody)
+                equal(len(events("request")), asked + 1)
+                assert is_on() and gets_root()
+            else:
+                equal(end.returncode, 1)
+            alohomora("sudo", "off")
+            equal({file: file.read_bytes() for file in before}, before)
+            assert not SUDOERS.exists()
+    for file, text in kept.items():
+        file.write_text(text)
+    pathlib.Path("/etc/shadow").write_text(shadow)
+    sudo_is_as_before()
+
+
+def other_grace_periods():
+    """Each that would win over ours stops it. Those that come later are said, and the phone hears of them."""
+    main = pathlib.Path("/etc/sudoers")
+    original_text = main.read_text()
+    early, late = (pathlib.Path("/etc/sudoers.d", name) for name in ("aa-other", "zzz-other"))
+    elsewhere = pathlib.Path("/etc/other-sudoers")
+    host = run("hostname").strip()
+    at_the_end = lambda line: main.write_text(f"{original_text}\n{line}\n")
+    number = len(original_text.splitlines()) + 2
+    line = "timestamp_timeout=5"
+    cases = [
+        ("for everybody, before ours", early, f"Defaults {line}", False),
+        ("for everybody, after ours", late, f"Defaults {line}", True),
+        ("for a user", early, f"Defaults:{CLOUD} {line}", True),
+        ("for two users", late, f"Defaults:{USER}, {CLOUD} {line}", True),
+        ("for a host", early, f"Defaults@{host} {line}", True),
+        ("for a target", early, f"Defaults>root {line}", True),
+        ("for a command", early, f"Defaults!/usr/bin/true {line}", True),
+        ("after @includedir", None, f"Defaults {line}", True),
+        ("in an included file", elsewhere, f"Defaults {line}", True),
+        ("without an end", late, "Defaults timestamp_timeout=-1", True),
+    ]
+    problems = []
+    for name, file, text, counts in cases:
+        def put():
+            if file is None:
+                at_the_end(text)
+                return f"/etc/sudoers, line {number}"
+            file.write_text(f"# by somebody else\n{text}\n")
+            file.chmod(0o440)
+            if file == elsewhere:
+                at_the_end(f"@include {elsewhere}")
+            return f"{file}, line 2"
+
+        def take_away():
+            main.write_text(original_text)
+            for other in (early, late, elsewhere):
+                other.unlink(missing_ok=True)
+        try:
+            place = put()
+            if subprocess.run(["visudo", "-c"], capture_output=True).returncode:
+                print(f"    {name}: this sudo does not know it")
+                continue
+            time_of = "without a time limit" if "=-1" in text else "for 5 minutes"
+            message = f"sudo is set to skip approval {time_of} after each command: {place}. Remove that line."
+            the_phone("approve")
+            if counts:
+                end = subprocess.run(["alohomora", "sudo", "on", "--user", CLOUD], text=True, capture_output=True)
+                assert end.returncode == 1 and f"{message} Then run this again.\n\nNothing was changed." in end.stderr, end
+                assert not SUDOERS.exists() and not TRIAL.exists()
+                take_away()
+                switched_on()
+                put()
+            else:
+                switched_on()
+            # What it really does.
+            sudo = Sudo("sudo true && sudo true", user=CLOUD)
+            equal(sudo.ends(), 0)
+            requests = events("request", sudo.since)
+            is_real = len(requests) < 2
+            print(f"    {name}: stops it {counts}, a second sudo is not asked {is_real}, the phone hears {requests[0]['grace']} s")
+            assert counts or not is_real
+            equal(requests[0]["grace"], (2**32 - 1 if "=-1" in text else 300) if counts else 0)
+            for command, status in (("status", 3), ("doctor", 1)):
+                equal(message in alohomora(command, status=status), counts)
+            assert is_on()
+        except AssertionError as error:
+            print(f"    {name}: {error}"[:700])
+            problems.append(name)
+        finally:
+            take_away()
+            alohomora("sudo", "off")
+    # Nothing that it cannot read is taken for harmless.
+    at_the_end("# a long comment \\")
+    says("Cannot tell whether sudo is set to skip approval", "sudo", "on", "--user", CLOUD, status=1)
+    main.write_text(original_text)
+    assert not problems, problems
+    sudo_is_as_before()
+
+
+ENDINGS = [
+    the_phone_says_no, control_c, the_terminal_is_closed, it_is_killed, it_is_killed_and_run_again, two_at_once,
+    the_helper_hangs, the_daemon_is_stopped, the_backup_password_is_no_phone, the_request_of_somebody_else,
+    accounts_and_passwords, other_grace_periods, nobody_is_there_for_ten_minutes,
+]
 
 
 # ---- Power cuts ----
@@ -892,13 +1168,15 @@ def is_on():
 
 
 def power_cuts():
-    begin_command = f"alohomora sudo on --user {CLOUD} --end-nopasswd"
+    """`waiting` is cut while the phone has the request."""
+    command = f"alohomora sudo on --user {CLOUD}"
+    phases = ["on", "denied", "waiting", "off"]
     if not PROGRESS.exists():
         keep_the_original()
         install_package()
         setting_up_quietly()
         linux_password(PASSWORD, CLOUD)
-        phase, step = "on", 0
+        phase, step = phases[0], 0
     else:
         phase, step = PROGRESS.read_text().split()
         # The simulated phone does not sync what it writes, so this can be full of zeros.
@@ -910,29 +1188,33 @@ def power_cuts():
         found = "on" if is_on() else "off"
         if found == "off":
             sudo_is_as_before()
-        elif phase == "on":
-            raise AssertionError("it was never confirmed")
+        elif phase in ("denied", "waiting"):
+            raise AssertionError("it was never approved")
         else:
             the_phone("approve")
             sudo_asks_the_phone()
         print(f"ok      power cut at step {step} of {phase}: sudo is {found}", flush=True)
+        if phase == "waiting":
+            phase, step = "off", 0
     while True:
         step += 1
-        the_phone("approve")
         wait_until(lambda: events("ready"), "the phone")
+        the_phone("approve")
         alohomora("sudo", "off")
-        command = begin_command
-        if phase != "on":
-            equal(Sudo(f"sudo -n {begin_command}", terminal=False, user=CLOUD).ends(), 0)
-            command = "alohomora sudo on"
-        if phase == "off":
-            equal(Sudo(ON, terminal=False, user=CLOUD).ends(), 0)
-            command = "alohomora sudo off"
+        # Three denials in ten minutes would block the user. A new core knows of none.
+        run("systemctl", "restart", "alohomora-core.service")
         remember(phase, step)
-        if cut_at(step, command):
+        if phase == "waiting":
+            waiting_for_the_phone()
+            run("sync")
+            sys.exit(POWER_CUT)
+        if phase == "off":
+            switched_on()
+        if phase == "denied":
+            the_phone("deny")
+        if cut_at(step, "alohomora sudo off" if phase == "off" else command):
             sys.exit(POWER_CUT)
         print(f"        {phase} has {step - 1} steps", flush=True)
-        phases = ["on", "keep", "off"]
         if phase == "off":
             return
         phase, step = phases[phases.index(phase) + 1], 0
@@ -945,8 +1227,7 @@ def copied():
         install_package()
         setting_up_quietly()
         linux_password(PASSWORD, CLOUD)
-        begin()
-        equal(Sudo(ON, user=CLOUD).ends(), 0)
+        turned_on()
         pathlib.Path("/etc/machine-id").write_text(run("systemd-id128", "new"))
         remember("copied", 0)
         sys.exit(POWER_CUT)
@@ -1008,7 +1289,9 @@ def main():
     if sys.argv[1:] == ["power-cuts"]:
         power_cuts()
     elif sys.argv[1:] == ["harm"]:
-        harm()
+        one_after_the_other(HARM)
+    elif sys.argv[1:] == ["endings"]:
+        one_after_the_other(ENDINGS)
     elif sys.argv[1:] == ["by-hand"]:
         by_hand()
     elif sys.argv[1:] == ["copied"]:

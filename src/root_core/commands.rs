@@ -182,7 +182,7 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             Reply::Done
         }
         Ask::Relay => Reply::Relay(pairing.settings.relay.as_str().to_owned()),
-        Ask::IsApproved => Reply::IsApproved(approved.started(command)),
+        Ask::Approved => Reply::Approved(approved.above(command)),
         Ask::Requests => {
             let requests = requests.list().await?.into_iter();
             let waiting = requests.map(|listed| Waiting {

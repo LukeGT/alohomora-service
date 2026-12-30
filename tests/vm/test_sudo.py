@@ -68,11 +68,8 @@ def install():
     run("systemctl", "start", "alohomora-core.service")
     wait_until(lambda: events("ready"), "the phone")
 
-    alohomora("sudo", "on", "--user", USER)
     the_phone("approve")
-    sudo = Sudo("sudo alohomora sudo on")
-    equal(sudo.ends(), 0)
-    assert "Done: sudo asks your phone" in sudo.shown, sudo.shown
+    assert "Approved: sudo asks your phone" in alohomora("sudo", "on", "--user", USER)
 
 
 # ---- The tests ----

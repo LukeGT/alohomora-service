@@ -10,6 +10,7 @@
 //! | [`show`] | Text for the terminal, and the QR code |
 //! | [`store`] | Makes the store at the first `setup` |
 //! | [`sudo_switch`] | Lets sudo ask the phones, or stops that |
+//! | [`sudo_trial`] | Has a phone approve that, through the real sudo |
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
 //! | [`programs`] | Chooses whose programs may ask for secrets |
 //! | [`doctor`] | Says what works |
@@ -20,6 +21,7 @@ mod show;
 mod store;
 mod sudo_rules;
 mod sudo_switch;
+mod sudo_trial;
 mod terminal;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -455,10 +457,17 @@ async fn status(core: &mut Core) -> Result<Said, ToolError> {
     Ok(said)
 }
 
-/// Something to add if sudo stopped asking by itself.
+/// Something to add if sudo stopped asking by itself, or does not always ask.
 fn about_sudo() -> String {
     match sudo_switch::why_off() {
-        Ok(None) => String::new(),
+        Ok(None) => match sudo_switch::state() {
+            Ok(sudo_switch::State::On | sudo_switch::State::Trial) => {
+                let graces = sudo_rules::grace_periods(None).into_iter();
+                graces.map(|grace| format!("\nWarning: {grace}")).collect()
+            }
+            // Whoever may not read that asked for something else.
+            Ok(_) | Err(_) => String::new(),
+        },
         Ok(Some(why)) => format!("\nWarning: {}", why.trim_end()),
         Err(why) => format!("\nWarning: cannot see whether sudo asks your phone: {why}"),
     }

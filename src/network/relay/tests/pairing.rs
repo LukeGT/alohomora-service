@@ -659,7 +659,7 @@ async fn the_backup_password_approves_a_request(kind: Kind) {
         .unwrap();
     assert!(matches!(
         command.ended().await,
-        Ended::Approved(Approval::Decision)
+        Ended::Approved(Approval::DecisionByPassword)
     ));
     // The phone hears who it was.
     let settled = session.settled().await;

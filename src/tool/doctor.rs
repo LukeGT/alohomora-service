@@ -173,10 +173,13 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
             report.says(Mark::Wrong, "sudo", text);
         }
         State::Trial => {
-            let text = "asks your phone, on trial. To keep it, run: sudo alohomora sudo on";
+            let text = "is on trial until your phone approves it. To stop that, run: sudo alohomora sudo off";
             report.says(Mark::OnTrial, "sudo", text);
         }
         State::On => report.says(Mark::Good, "sudo", "asks your phone"),
+    }
+    for grace in sudo_rules::grace_periods(None) {
+        report.says(Mark::Wrong, "sudo", &grace);
     }
     let Some(user) = &console.caller else {
         return Ok(());
@@ -184,9 +187,8 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
     let free = sudo_rules::free(&console.sudo, user)?;
     let name = escape(user.as_bytes());
     if !free.asking_instead.is_empty() || free.never_asks {
-        let text = format!(
-            "but not for {name}, who needs no password. Run: sudo alohomora sudo on --end-nopasswd"
-        );
+        let text =
+            format!("but not for {name}, who needs no password. Run: sudo alohomora sudo on");
         report.says(Mark::Wrong, "sudo", &text);
     }
     for rule in &free.some_commands {

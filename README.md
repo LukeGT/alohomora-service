@@ -25,14 +25,15 @@ gh attestation verify alohomora_*.deb --repo LukeGT/alohomora-service    # who b
 sudo apt install ./alohomora_*.deb
 sudo alohomora setup                 # prints a link. Open it on your phone, which then shows a code
 sudo alohomora code 123456           # that code. The phone then lets you choose a backup password
-sudo alohomora sudo on               # starts a trial
-sudo alohomora sudo on               # approve this one on your phone, and it stays on
+sudo alohomora sudo on               # asks your phone: if you approve, sudo asks it from now on
 ```
 
 - **Installing changes nothing about sudo.** Only `sudo on` does, and `sudo alohomora sudo off` takes it back. So does removing the package.
 - **You cannot lock yourself out by switching it on.** If you don't confirm the trial within 10 minutes, or the machine restarts, sudo goes back to how it was.
 - **Your Linux password still works**, and so does the backup password. If Alohomora itself breaks, only the Linux password does. `sudo on` tells you if you have none.
-- **On most hosted servers, the first user needs no password for sudo.** Then `sudo on` asks you to add `--end-nopasswd`, or your phone would never be asked.
+- **If you don't approve `sudo on` within 10 minutes**, or it is cut short in any way, sudo goes back to exactly how it was.
+- **On most hosted servers, the first user needs no password for sudo.** `sudo on` changes that: from then on sudo asks your phone.
+- **Every sudo is approved by itself.** `sudo on` stops if another setting would let sudo skip approval for a while after each command, and names the file and line.
 - **Check who built it before you install it**, because installing runs its scripts as root. If you have no `gh`, you trust the download from GitHub.
 - **If another package replaces sudo's files**, Alohomora puts its lines back. If it does not understand the new files, sudo goes back to how it was.
 - **If you take the lines out by hand**, that switches sudo approval off, and nothing puts them back. `alohomora status` says so.
@@ -46,7 +47,7 @@ sudo alohomora sudo on               # approve this one on your phone, and it st
 - Give the user the link from `setup`, and nobody else. Ask for the 6 digits that the phone shows.
 - `sudo alohomora status` says how far the pairing is. Exit code 0: done, 1: failed, 2: waiting, 3: nothing started.
 - `sudo alohomora doctor` says what works. Exit code 0: everything, 1: something is wrong, 2: sudo is on trial, 3: not finished.
-- Don't choose `--end-nopasswd` or `--without-linux-password` for the user. Say what they mean, and ask.
+- Don't choose `--without-linux-password` for the user. Say what it means, and ask.
 
 **Copies of a machine.** Copy a server before `alohomora setup`, not after. A copy with another machine ID or TPM cannot open the store, and says so: move `/var/lib/alohomora` away there, and set it up again. A copy with the same machine ID has the same keys, and your phone cannot tell the two apart.
 

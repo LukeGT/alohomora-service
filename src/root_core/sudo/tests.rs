@@ -492,12 +492,12 @@ fn a_command_belongs_to_the_sudo_that_started_it() {
     let approved = ApprovedSudos::default();
     let mut child = Command::new("sleep").arg("60").spawn().unwrap();
     let command = Pid::from_child(&child);
-    assert!(!approved.started(command));
+    assert_eq!(approved.above(command), None);
     let own = RequesterProcess::open(rustix::process::getpid()).unwrap();
     approved.running().push(own);
-    assert!(approved.started(command));
+    assert_eq!(approved.above(command), Some(std::process::id()));
     // Not of what is beside it.
-    assert!(!approved.started(Pid::INIT));
+    assert_eq!(approved.above(Pid::INIT), None);
 
     // It is forgotten when it ends.
     let mut other = Command::new("true").spawn().unwrap();

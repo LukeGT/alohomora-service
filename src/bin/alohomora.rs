@@ -28,7 +28,7 @@ async fn main() -> ExitCode {
             ExitCode::from(exit as u8)
         }
         Err(error) => {
-            eprintln!("{error}");
+            let _ = writeln!(stderr(), "{error}");
             match error {
                 ToolError::Interrupted => ExitCode::from(INTERRUPTED),
                 ToolError::NotSetUp => ExitCode::from(Exit::Nothing as u8),
