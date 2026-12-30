@@ -31,6 +31,9 @@ const MOST_READ: u64 = 16 * 1024 * 1024;
 const FIRST_LINE: u64 = 256;
 /// As many as Linux follows.
 const MOST_LINKS: usize = 40;
+/// How often a file is opened again because something was renamed or mounted at the same time. Anybody
+/// can cause that by renaming files of their own all the time.
+const MOST_TRIES: usize = 10_000;
 /// File systems that keep the owners and modes that this machine gave them: ext, XFS, Btrfs, tmpfs,
 /// overlayfs, SquashFS, ZFS, F2FS, EROFS and bcachefs. FUSE is not one: any user can make one that says
 /// that its files are root's.
@@ -120,9 +123,9 @@ impl Root {
         // Without the last, `/dev/stdin` would be the core's own.
         let resolve = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
         let flags = OFlags::PATH | OFlags::CLOEXEC | more;
-        for _ in 0..8 {
+        for _ in 0..MOST_TRIES {
             match fs::openat2(&self.directory, path, flags, Mode::empty(), resolve) {
-                // Something was renamed at the same time.
+                // Something was renamed at the same time, anywhere on the machine.
                 Err(Errno::AGAIN) => {}
                 opened => return Ok(opened?),
             }
@@ -145,9 +148,15 @@ impl Root {
         Ok(Path::new("/").join(inside))
     }
 
-    pub fn is_executable(&self, path: &Path) -> bool {
-        let stat = self.stat(path);
-        stat.is_ok_and(|stat| is_file(&stat) && stat.st_mode & 0o111 != 0)
+    /// An error if that cannot be told.
+    fn is_executable(&self, path: &Path) -> io::Result<bool> {
+        match self.stat(path) {
+            Ok(stat) => Ok(is_file(&stat) && stat.st_mode & 0o111 != 0),
+            Err(error) => match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(false),
+                _ => Err(error),
+            },
+        }
     }
 
     /// `None` if there is no such regular file now. `path` is absolute.
@@ -376,8 +385,10 @@ pub fn resolve(root: &Root, command: &[u8], working: &Path, path: Option<&str>) 
                 .split(':')
                 .map(|directory| Path::new(directory).join(name));
             candidates.find(|candidate| {
-                is_certain &= root.is_certain(candidate);
-                candidate.is_absolute() && root.is_executable(candidate)
+                let is_executable = root.is_executable(candidate);
+                // If this one may be there, a later one is not certain.
+                is_certain &= root.is_certain(candidate) && is_executable.is_ok();
+                candidate.is_absolute() && is_executable.unwrap_or(false)
             })
         })
     };

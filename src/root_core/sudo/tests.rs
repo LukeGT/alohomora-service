@@ -61,10 +61,11 @@ impl Waiting {
         self.0.id()
     }
 
-    /// Once it is the shell, and not still this program.
+    /// Once it is the shell, and not still this program. Linux sets the name first and the environment
+    /// last, and shows neither arguments nor environment in between.
     fn read(&self) -> Reading {
-        let name = || fs::read(format!("/proc/{}/comm", self.pid())).unwrap();
-        while name() != b"bash\n" {
+        let shown = |file| fs::read(format!("/proc/{}/{file}", self.pid())).unwrap();
+        while shown("comm") != b"bash\n" || shown("environ").is_empty() {
             std::thread::yield_now();
         }
         // As it is on most machines. Only root can read what it is here.
