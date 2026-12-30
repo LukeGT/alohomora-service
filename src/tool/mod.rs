@@ -462,8 +462,14 @@ fn about_sudo() -> String {
     match sudo_switch::why_off() {
         Ok(None) => match sudo_switch::state() {
             Ok(sudo_switch::State::On | sudo_switch::State::Trial) => {
-                let graces = sudo_rules::grace_periods(None).into_iter();
-                graces.map(|grace| format!("\nWarning: {grace}")).collect()
+                let unfinished = match sudo_switch::unfinished() {
+                    Ok(text) => text,
+                    Err(why) => Some(format!("cannot see how far the trial of sudo is: {why}")),
+                };
+                let warnings = unfinished
+                    .into_iter()
+                    .chain(sudo_rules::grace_periods(None));
+                warnings.map(|text| format!("\nWarning: {text}")).collect()
             }
             // Whoever may not read that asked for something else.
             Ok(_) | Err(_) => String::new(),

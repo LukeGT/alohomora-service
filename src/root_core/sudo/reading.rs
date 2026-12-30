@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::{
     accounts::{group_named, group_with_gid, Account},
     arguments::shorten,
-    files::{facts, resolve, Budget, Found, Program, Root, Running},
+    files::{can_be_a_path, facts, resolve, Budget, Found, Program, Root, Running},
     options::{Options, UnknownOptions},
     processes,
     runs::Runs,
@@ -236,7 +236,8 @@ impl Reading {
             Ok(options) => &options.command[..],
             Err(_) => &[],
         };
-        let named = arguments.iter().filter_map(|argument| {
+        let paths = arguments.iter().filter(|argument| can_be_a_path(argument));
+        let named = paths.filter_map(|argument| {
             let path = self.data_directory.join(OsStr::from_bytes(argument));
             root.find(&path)
         });

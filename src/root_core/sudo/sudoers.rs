@@ -3,6 +3,10 @@
 //! **A grace period counts unless it is certain that sudo ignores it.** Among the lines for everybody the last
 //! one counts. The two kinds of sudo do not agree on when a line for some users, hosts, targets or commands comes
 //! before another, so each of those counts, wherever it is.
+//!
+//! **Only what every sudo reads alike is read.** Around comments, quotes, and lines that go on in the next, they
+//! differ, and one can hide a setting there from the other ([`Unclear::Odd`]). `tests/vm/sudoers.py` compares
+//! this with the real ones.
 
 use std::{
     borrow::Cow,
@@ -20,6 +24,7 @@ const DEFAULT_GRACE: u32 = 15 * 60;
 const DEEPEST: usize = 128;
 const GRACE: &str = "timestamp_timeout";
 const PATH: &str = "secure_path";
+const DEFAULTS: &str = "Defaults";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurePath {
@@ -40,22 +45,24 @@ pub struct Sudoers {
 impl Sudoers {
     pub fn read() -> Self {
         let found = FILES.iter().find(|file| Path::new(file).exists());
-        let lines = found.and_then(|file| whole(Path::new(file), None, 0).ok());
-        lines.map_or(Self::UNKNOWN, |lines| Self::of(&lines))
+        let lines = found.map(|file| whole(Path::new(file), None, 0));
+        let (Some(Ok(lines)), Ok(graces)) = (lines, graces(None)) else {
+            return Self::UNKNOWN;
+        };
+        Self {
+            secure_path: secure_path_in(&lines),
+            grace_seconds: longest(&graces),
+        }
     }
 
     const UNKNOWN: Self = Self {
         secure_path: SecurePath::Unknown,
         grace_seconds: DEFAULT_GRACE,
     };
+}
 
-    fn of(lines: &[Line]) -> Self {
-        let graces = graces_in(lines);
-        Self {
-            secure_path: secure_path_in(lines),
-            grace_seconds: graces.iter().map(|grace| grace.seconds).max().unwrap_or(0),
-        }
-    }
+fn longest(graces: &[Grace]) -> u32 {
+    graces.iter().map(|grace| grace.seconds).max().unwrap_or(0)
 }
 
 /// A file, and a line in it.
@@ -88,6 +95,8 @@ pub enum Unclear {
     /// Not every sudo takes the next line for a part of it.
     #[error("{0} is a comment that ends with a backslash")]
     LongComment(Place),
+    #[error("{0} is written in a way that not every sudo understands alike")]
+    Odd(Place),
     #[error("{SOURCES}, line {0}, lets sudo take rules from a server")]
     Server(usize),
 }
@@ -104,7 +113,7 @@ pub fn graces(file: Option<(&Path, &str)>) -> Result<Vec<Grace>, Unclear> {
     let mut found = Vec::new();
     for main in FILES.map(Path::new) {
         if main.exists() {
-            for grace in graces_in(&whole(main, file, 0)?) {
+            for grace in graces_in(&whole(main, file, 0)?)? {
                 if !found.contains(&grace) {
                     found.push(grace);
                 }
@@ -150,18 +159,35 @@ fn line_with_a_server(sources: &str) -> Option<usize> {
     sources.lines().position(is_one).map(|at| at + 1)
 }
 
-fn graces_in(lines: &[Line]) -> Vec<Grace> {
-    let mut for_all = Grace {
+fn graces_in(lines: &[Line]) -> Result<Vec<Grace>, Unclear> {
+    // The last one that every sudo knows, and those after it that maybe not every sudo does: one with a word that
+    // it does not know makes sudo-rs ignore the whole line.
+    let mut for_all = vec![Grace {
         seconds: DEFAULT_GRACE,
         set_in: None,
-    };
+    }];
     let mut for_some = Vec::new();
     for line in lines {
-        let Some((is_for_all, settings)) = settings(&line.text) else {
+        if !line.text.contains(GRACE) || line.text.starts_with('#') {
             continue;
-        };
+        }
+        let odd = || Unclear::Odd(line.place.clone());
+        let Defaults {
+            is_for_all,
+            settings,
+            comment,
+        } = settings(&line.text).ok_or_else(odd)?;
+        // sudo 1.9 takes `#1` for a user, and not for a comment.
+        let is_comment = |text: &str| !text.starts_with(|c: char| c.is_ascii_digit() || c == '-');
+        let has_plain_end = comment.as_deref().is_none_or(is_comment);
+        if !has_plain_end && comment.is_some_and(|text| text.contains(GRACE)) {
+            return Err(odd());
+        }
         for (at, setting) in settings.iter().enumerate() {
             let Some(value) = value_of(GRACE, setting, is_for_all) else {
+                if setting.contains(GRACE) {
+                    return Err(odd());
+                }
                 continue;
             };
             // Before it there may be a list of those whom it is for.
@@ -171,15 +197,31 @@ fn graces_in(lines: &[Line]) -> Vec<Grace> {
                 seconds: value.map_or(0, seconds),
                 set_in: Some((line.place.clone(), is_alone)),
             };
-            match is_for_all {
-                true => for_all = grace,
-                false => for_some.push(grace),
+            if !is_for_all {
+                for_some.push(grace);
+            } else if settings.len() == 1 && has_plain_end && is_plain(setting) {
+                for_all = vec![grace];
+            } else {
+                for_all.push(grace);
             }
         }
     }
-    for_some.insert(0, for_all);
-    for_some.retain(|grace| grace.seconds > 0);
-    for_some
+    for_all.append(&mut for_some);
+    for_all.retain(|grace| grace.seconds > 0);
+    Ok(for_all)
+}
+
+/// Whether every sudo knows it: `!timestamp_timeout`, or a number without a sign and quotes.
+fn is_plain(setting: &str) -> bool {
+    if let Some(name) = setting.strip_prefix('!') {
+        return name.trim_start() == GRACE;
+    }
+    let value = setting.strip_prefix(GRACE).map(str::trim_start);
+    let value = value.and_then(|value| value.strip_prefix('='));
+    value.map(str::trim_start).is_some_and(|value| {
+        let mut parts = value.splitn(2, '.');
+        parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
 }
 
 /// They are minutes, with decimals. A negative number never ends.
@@ -195,7 +237,12 @@ fn seconds(value: &str) -> u32 {
 fn secure_path_in(lines: &[Line]) -> SecurePath {
     let mut path = SecurePath::Unset;
     for line in lines {
-        let Some((is_for_all, settings)) = settings(&line.text) else {
+        let Some(Defaults {
+            is_for_all,
+            settings,
+            ..
+        }) = settings(&line.text)
+        else {
             continue;
         };
         for setting in &settings {
@@ -245,44 +292,103 @@ fn whole(path: &Path, other: Option<(&Path, &str)>, depth: usize) -> Result<Vec<
         None => Cow::Owned(fs::read(path).map_err(|_| unreadable())?),
     };
     let directory = path.parent().ok_or_else(unreadable)?;
+    // sudo-rs reads no other file at all.
+    let text = std::str::from_utf8(&text).map_err(|_| unreadable())?;
     let mut whole_file = Vec::new();
-    let text = String::from_utf8_lossy(&text);
-    let mut lines = text.lines().zip(1..);
+    let mut lines = text.split_terminator('\n').zip(1..);
     while let Some((line, number)) = lines.next() {
         let place = Place {
             file: path.to_owned(),
             line: number,
         };
-        let mut line = line.trim_start().to_owned();
-        let words = line.strip_prefix(['@', '#']);
-        let included = words.and_then(|words| words.split_once(char::is_whitespace));
-        match included {
-            Some(("include", file)) => {
-                let file = directory.join(unquoted(file));
-                whole_file.extend(whole(&file, other, depth + 1)?);
+        let odd = || Unclear::Odd(place.clone());
+        let line = plain(line).ok_or_else(odd)?;
+        match statement(line).ok_or_else(odd)? {
+            Statement::Include(file) => {
+                whole_file.extend(whole(&directory.join(file), other, depth + 1)?);
                 continue;
             }
-            Some(("includedir", included)) => {
-                for file in files_in(&directory.join(unquoted(included)), other)? {
+            Statement::IncludeDirectory(included) => {
+                for file in files_in(&directory.join(included), other)? {
                     whole_file.extend(whole(&file, other, depth + 1)?);
                 }
                 continue;
             }
-            _ => {}
+            Statement::Other => {}
         }
-        if line.starts_with('#') && line.ends_with('\\') {
+        if line.starts_with('#') && line.trim_end().ends_with('\\') {
             return Err(Unclear::LongComment(place));
         }
-        while line.ends_with('\\') {
-            line.pop();
-            let Some((next, _)) = lines.next() else {
-                break;
-            };
-            line += next;
+        let mut text = line.to_owned();
+        let mut splits_a_word = false;
+        while text.trim_end().ends_with('\\') {
+            text = text.strip_suffix('\\').ok_or_else(odd)?.to_owned();
+            let next = lines.next().and_then(|(next, _)| plain(next));
+            let next = next.ok_or_else(odd)?;
+            let start = next.trim_start();
+            // What one sudo takes for a part of this line is a line of its own for the other.
+            let is_own =
+                start.is_empty() || start.starts_with(['#', '@']) || start.starts_with(DEFAULTS);
+            if is_own || text.contains('#') || text.ends_with('\\') {
+                return Err(odd());
+            }
+            // They do not agree on whether the blanks around it count.
+            splits_a_word |= !text.ends_with([' ', '\t', ',']) && start == next;
+            splits_a_word |= text.matches('"').count() % 2 == 1;
+            text += next;
         }
-        whole_file.push(Line { place, text: line });
+        if splits_a_word && text.starts_with(DEFAULTS) {
+            return Err(odd());
+        }
+        whole_file.push(Line { place, text });
     }
     Ok(whole_file)
+}
+
+/// Without the blanks at the start. `None` if there is something in it that only looks like a blank or the end of
+/// a line, or cannot be seen.
+fn plain(line: &str) -> Option<&str> {
+    let line = match line.strip_suffix('\r') {
+        // Not every sudo goes on in the next line then.
+        Some(line) if !line.trim_end().ends_with('\\') => line,
+        _ => line,
+    };
+    let is_odd = |c: char| c != ' ' && c != '\t' && (c.is_whitespace() || c.is_control());
+    (!line.contains(is_odd)).then(|| line.trim_start())
+}
+
+enum Statement {
+    Include(String),
+    IncludeDirectory(String),
+    Other,
+}
+
+/// `None` if not every sudo understands it alike.
+fn statement(line: &str) -> Option<Statement> {
+    let Some(words) = line.strip_prefix(['@', '#']) else {
+        return Some(Statement::Other);
+    };
+    let (kind, rest): (fn(String) -> Statement, _) = match words.strip_prefix("includedir") {
+        Some(rest) => (Statement::IncludeDirectory, rest),
+        None => match words.strip_prefix("include") {
+            Some(rest) => (Statement::Include, rest),
+            None => return line.starts_with('#').then_some(Statement::Other),
+        },
+    };
+    if !rest.starts_with([' ', '\t']) {
+        // `#includes` is a comment, and sudo takes `#include"file"`.
+        let is_comment = line.starts_with('#') && !rest.starts_with(['"', '\\']);
+        return is_comment.then_some(Statement::Other);
+    }
+    let file = rest.trim();
+    let quoted = file
+        .strip_prefix('"')
+        .and_then(|file| file.strip_suffix('"'));
+    let may_have_blanks = quoted.is_some();
+    let file = quoted.unwrap_or(file);
+    // `%h` is the name of the host.
+    let is_odd = |c: char| "\"\\#%".contains(c) || (!may_have_blanks && c.is_whitespace());
+    (!file.is_empty() && !file.contains(is_odd)).then(|| kind(file.to_owned()))
 }
 
 fn files_in(directory: &Path, other: Option<(&Path, &str)>) -> Result<Vec<PathBuf>, Unclear> {
@@ -306,16 +412,24 @@ fn files_in(directory: &Path, other: Option<(&Path, &str)>) -> Result<Vec<PathBu
     Ok(files)
 }
 
-/// The settings of a `Defaults` line, and whether they are for everybody.
-fn settings(line: &str) -> Option<(bool, Vec<String>)> {
-    let rest = line.trim_start().strip_prefix("Defaults")?;
-    let is_for_all = rest.starts_with(char::is_whitespace);
+/// What a `Defaults` line sets.
+struct Defaults {
+    is_for_all: bool,
+    settings: Vec<String>,
+    /// What comes after the number sign.
+    comment: Option<String>,
+}
+
+fn settings(line: &str) -> Option<Defaults> {
+    let rest = line.trim_start().strip_prefix(DEFAULTS)?;
+    let is_for_all = rest.starts_with([' ', '\t']);
     // `Defaults:user`, `Defaults@host`, `Defaults>target` or `Defaults!command`.
     if !is_for_all && !rest.starts_with([':', '@', '>', '!']) {
         return None;
     }
     let mut settings = vec![String::new()];
     let (mut is_quoted, mut is_escaped) = (false, false);
+    let mut comment = None;
     let mut letters = rest.chars().peekable();
     while let Some(c) = letters.next() {
         match c {
@@ -330,6 +444,7 @@ fn settings(line: &str) -> Option<(bool, Vec<String>)> {
             '#' if !is_quoted => {
                 let is_number = letters.peek().is_some_and(char::is_ascii_digit);
                 if is_for_all || !is_number {
+                    comment = Some(letters.collect());
                     break;
                 }
             }
@@ -340,7 +455,11 @@ fn settings(line: &str) -> Option<(bool, Vec<String>)> {
         }
     }
     let settings = settings.iter().map(|setting| setting.trim().to_owned());
-    Some((is_for_all, settings.collect()))
+    Some(Defaults {
+        is_for_all,
+        settings: settings.collect(),
+        comment,
+    })
 }
 
 fn unquoted(value: &str) -> String {
@@ -354,13 +473,25 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
 
+    /// For `tests/vm/sudoers.py`, which compares it with the real sudo.
+    #[test]
+    #[ignore = "reads the files of the machine"]
+    fn what_this_machine_says() {
+        let certainty = graces(None).map_or("unclear", |_| "certain");
+        println!("GRACE {} {certainty}", Sudoers::read().grace_seconds);
+    }
+
     fn read(text: &str) -> Sudoers {
         let lines = whole(
             Path::new("/sudoers"),
             Some((Path::new("/sudoers"), text)),
             0,
         );
-        Sudoers::of(&lines.unwrap())
+        let lines = lines.unwrap();
+        Sudoers {
+            secure_path: secure_path_in(&lines),
+            grace_seconds: longest(&graces_in(&lines).unwrap()),
+        }
     }
 
     fn grace(text: &str) -> u32 {
@@ -379,7 +510,7 @@ mod tests {
         assert_eq!(secure_path(ubuntu), set("/usr/sbin:/bin"));
         let two = "Defaults secure_path=/a\nDefaults env_reset, secure_path = /b\\:/c, use_pty";
         assert_eq!(secure_path(two), set("/b:/c"));
-        assert_eq!(secure_path("Defaults secure_path=\\\n/a"), set("/a"));
+        assert_eq!(secure_path("Defaults \\\n secure_path=/a"), set("/a"));
         assert_eq!(
             secure_path("Defaults secure_path=/a\nDefaults !secure_path"),
             SecurePath::Unset
@@ -462,7 +593,7 @@ mod tests {
         let found = |main: &str| {
             fs::write(place("sudoers"), main).unwrap();
             let lines = whole(&place("sudoers"), Some((&ours.0, ours.1)), 0)?;
-            let said = graces_in(&lines).into_iter().map(|grace| {
+            let said = graces_in(&lines)?.into_iter().map(|grace| {
                 let place = grace
                     .set_in
                     .map(|(place, is_alone)| (place.to_string(), is_alone));
@@ -511,6 +642,64 @@ mod tests {
         );
     }
 
+    /// Each of these hid 5 minutes from this, or 0 from a sudo. `tests/vm/sudoers.py` has more.
+    #[test]
+    fn what_a_sudo_could_read_otherwise_is_unclear() {
+        let file = Path::new("/sudoers");
+        let graces = |text: &str| graces_in(&whole(file, Some((file, text)), 0)?);
+        for odd in [
+            "Defaults env_reset, \\ \n timestamp_timeout=5",
+            "Defaults env_reset, \\\t\n timestamp_timeout=5",
+            "# one \\ \nDefaults timestamp_timeout=5",
+            "Defaults env_reset # one \\\nDefaults timestamp_timeout=5",
+            "root ALL=(ALL) ALL # one \\\nDefaults timestamp_timeout=5",
+            "root ALL=(ALL) ALL \\\nDefaults timestamp_timeout=5",
+            "root ALL=(ALL) ALL, \\\n@include x",
+            "Defaults badpass_message=\"a \\\n b\", timestamp_timeout=5",
+            "Defaults badpass_message=\"a, timestamp_timeout=5",
+            "Defaults badpass_message=a\\, timestamp_timeout=5",
+            "Defaults\\\ntimestamp_timeout=5",
+            "Defaults timestamp_\\\ntimeout=0",
+            "Defaults env_reset, \\\\\n timestamp_timeout=5",
+            "Defaults env_reset, \\\r\n timestamp_timeout=5",
+            "Defaults env_reset #1, timestamp_timeout=5",
+            "Defaults timestamp_timeout=5 \\",
+            "Defaults\u{a0}timestamp_timeout=0",
+            "\u{feff}Defaults timestamp_timeout=0",
+            "# one\rDefaults timestamp_timeout=5",
+            "# one\0",
+            "@include\"x\"",
+            "#include\"x\"",
+            "@include /etc/%h",
+            "@include a\\ b",
+            "@include a # one",
+        ] {
+            assert!(graces(odd).is_err(), "{odd}");
+        }
+        // Not every sudo knows such a line, so what comes before still counts.
+        for maybe in [
+            "timestamp_timeout=\"0\"",
+            "timestamp_timeout=-0",
+            "timestamp_timeout=0,",
+            "!!timestamp_timeout",
+            "unknown, timestamp_timeout=0",
+            "timestamp_timeout=0 #1 one",
+        ] {
+            let text = format!("Defaults timestamp_timeout=5\nDefaults {maybe}\n");
+            assert_eq!(grace(&text), 300, "{text}");
+            assert_eq!(grace(&format!("{text}Defaults timestamp_timeout=0")), 0);
+        }
+        for fine in [
+            "Cmnd_Alias A = /bin/a, \\\n\t/bin/b # one\r\n#1000 ALL = A\n#includes nothing",
+            "Defaults env_reset, \\\n  !lecture # timestamp_timeout",
+            "Defaults badpass_message=\"a # b\"",
+            "# Defaults timestamp_timeout=5",
+        ] {
+            let text = format!("Defaults timestamp_timeout=0\n{fine}\n");
+            assert_eq!(grace(&text), 0, "{text}");
+        }
+    }
+
     #[test]
     fn a_rule_that_asks_for_nothing_is_found() {
         let is_ours = |word: &str| ["alice", "ALL", "%admin"].contains(&word);
@@ -544,7 +733,11 @@ mod tests {
         file("d/10", "Defaults secure_path=/10");
         file("d/30.bak", "Defaults secure_path=/30");
         file("other", "Defaults timestamp_timeout=0");
-        let read = Sudoers::of(&whole(&main, None, 0).unwrap());
+        let lines = whole(&main, None, 0).unwrap();
+        let read = Sudoers {
+            secure_path: secure_path_in(&lines),
+            grace_seconds: longest(&graces_in(&lines).unwrap()),
+        };
         let expected = Sudoers {
             secure_path: SecurePath::Set("/20".into()),
             grace_seconds: 0,

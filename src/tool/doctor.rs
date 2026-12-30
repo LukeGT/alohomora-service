@@ -173,8 +173,14 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
             report.says(Mark::Wrong, "sudo", text);
         }
         State::Trial => {
-            let text = "is on trial until your phone approves it. To stop that, run: sudo alohomora sudo off";
-            report.says(Mark::OnTrial, "sudo", text);
+            // It may have ended just now.
+            let text =
+                sudo_switch::unfinished()?.unwrap_or_else(|| "the trial has ended".to_owned());
+            report.says(
+                Mark::OnTrial,
+                "sudo",
+                text.strip_prefix("sudo ").unwrap_or(&text),
+            );
         }
         State::On => report.says(Mark::Good, "sudo", "asks your phone"),
     }

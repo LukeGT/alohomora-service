@@ -10,6 +10,7 @@ Usage, as root:
   test_install.py power-cuts   cuts the power at every step of `alohomora sudo on` and `off`
   test_install.py harm         what other users, packages and full disks can do to it
   test_install.py by-hand      somebody takes the lines out of sudo's files, and starts the machine again
+  test_install.py sudoers      whether the sudoers files are read as the real sudo reads them
   test_install.py copied       what becomes of a copy of the machine
 """
 
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 
+import sudoers
 from common import (
     FILES, HOME, PACKAGE, PASSWORD, PHONE, SOCKETS, STAND_IN, STATE, USER, Sudo, alohomora, as_user, equal, events,
     install_package, linux_password, only_in_a_throwaway_machine, phone_in_place_of_the_network, run, the_phone,
@@ -922,7 +924,8 @@ def it_is_killed():
     run("systemctl", "is-active", "alohomora-undo.timer")
     short_trials()
     run("systemctl", "restart", "alohomora-undo.timer")
-    says("sudo: is on trial until your phone approves it", "doctor", status=1)
+    says_the_trial_runs()
+    says("sudo: is on trial until ", "doctor", status=1)
     assert TRIAL.exists()
     # What the phone says now counts for nothing.
     the_phone("approve")
@@ -930,6 +933,60 @@ def it_is_killed():
     sudo_is_as_before()
     says("`sudo on` was cut short before your phone approved it", "status", status=3)
     normal_trials()
+
+
+def says_the_trial_runs():
+    end = time.strftime("%H:%M %Z", time.localtime(TRIAL.stat().st_mtime + 11 * 60))
+    text = f"sudo is on trial until {end} at the latest, because no phone has approved it yet. Then it goes back to how it was. To end the trial now: sudo alohomora sudo undo"
+    says(text, "status", status=3)
+
+
+def it_is_killed_and_ended_now():
+    """As `status` says it."""
+    asking()
+    run("pkill", "-KILL", "-x", "alohomora")
+    # As somebody has it who does not live by UTC.
+    run("timedatectl", "set-timezone", "Europe/Zurich")
+    time.tzset()
+    says_the_trial_runs()
+    alohomora("sudo", "undo")
+    sudo_is_as_before()
+
+
+def off_is_interrupted():
+    """By a kill at each step. It is finished without a word of `sudo on`."""
+    steps, waited = 0, False
+    while True:
+        steps += 1
+        switched_on()
+        short_trials()
+        CUT.unlink(missing_ok=True)
+        environment = {**os.environ, "LD_PRELOAD": str(FILES / "cut.so"), "CUT_AT": str(steps), "CUT_FILE": str(CUT)}
+        off = subprocess.Popen(["alohomora", "sudo", "off"], env=environment, stdout=subprocess.DEVNULL)
+        wait_until(lambda: CUT.exists() or off.poll() is not None, f"step {steps}")
+        if off.poll() is not None:
+            break
+        off.kill()
+        off.wait()
+        if TRIAL.exists():
+            said = says("`sudo off` was interrupted, so sudo may still ask your phone", "status", status=3)
+            assert "sudo on" not in said, said
+            says("`sudo off` was interrupted", "doctor", status=1)
+            run("systemctl", "is-active", "alohomora-undo.timer")
+            if not waited:
+                wait_until(lambda: not TRIAL.exists(), "the undoing", 30)
+                waited = True
+            run("systemctl", "start", "alohomora-undo.service")
+            said = alohomora("status", status=3)
+            assert "sudo on" not in said, said
+            sudo_is_as_before()
+        else:
+            alohomora("sudo", "off")
+    assert steps > 4, steps
+    print(f"      off was interrupted at {steps - 1} steps")
+    CUT.unlink(missing_ok=True)
+    normal_trials()
+    sudo_is_as_before()
 
 
 def it_is_killed_and_run_again():
@@ -1133,7 +1190,8 @@ def other_grace_periods():
 
 
 ENDINGS = [
-    the_phone_says_no, control_c, the_terminal_is_closed, it_is_killed, it_is_killed_and_run_again, two_at_once,
+    the_phone_says_no, control_c, the_terminal_is_closed, it_is_killed, it_is_killed_and_ended_now,
+    it_is_killed_and_run_again, off_is_interrupted, two_at_once,
     the_helper_hangs, the_daemon_is_stopped, the_backup_password_is_no_phone, the_request_of_somebody_else,
     accounts_and_passwords, other_grace_periods, nobody_is_there_for_ten_minutes,
 ]
@@ -1296,6 +1354,8 @@ def main():
         one_after_the_other(ENDINGS)
     elif sys.argv[1:] == ["by-hand"]:
         by_hand()
+    elif sys.argv[1] == "sudoers":
+        sudoers.compare()
     elif sys.argv[1:] == ["copied"]:
         copied()
     elif sys.argv[1:] in (["all"], ["classic"]):

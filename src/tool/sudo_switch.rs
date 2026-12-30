@@ -4,7 +4,8 @@
 //! Then it runs `confirm` through the real sudo, as the user it is for ([`super::sudo_trial`]). Only if a
 //! phone approves that does the trial become permanent. Otherwise `on` puts everything back. If it is cut
 //! short, `alohomora-undo.service` does that: when the timer ends, or when the machine starts, and again
-//! until it succeeds. Only what the trial added is taken back: [`TRIAL`] holds what was confirmed before. `off` writes [`TRIAL`] too, so that one which was cut short is finished the same way.
+//! until it succeeds. Only what the trial added is taken back: [`TRIAL`] holds what was confirmed before.
+//! `off` writes an empty [`TRIAL`], so that one which was cut short is finished the same way.
 //!
 //! **The rules in [`SUDOERS`] need the lines in the PAM files.** Without them, whoever has no Linux
 //! password could not use sudo at all. **Who replaced those files decides what becomes of that**:
@@ -34,6 +35,7 @@ use std::{
 };
 
 use argh::FromArgs;
+use jiff::{tz::TimeZone, Timestamp, Zoned};
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -132,7 +134,7 @@ struct Repair {
 #[argh(subcommand, name = "check")]
 struct Check {}
 
-/// What [`TRIAL`] holds. If it cannot be read, or is empty, nothing was confirmed.
+/// What [`TRIAL`] holds. If it is empty, `off` wrote it, and there is nothing to go back to.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
     /// Of one `on`, so that none confirms the trial of another.
@@ -209,6 +211,44 @@ pub fn state() -> io::Result<State> {
         true if complete.iter().all(|is_so| *is_so) => State::On,
         true => State::Partly,
     })
+}
+
+/// What is under way, until when, and how to end it now.
+pub fn unfinished() -> io::Result<Option<String>> {
+    let began = match fs::metadata(TRIAL) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?.modified()?,
+    };
+    // The timer started right after it was written.
+    let end = began + Duration::from_secs(60 * u64::from(TRIAL_MINUTES + 1));
+    let end = Timestamp::try_from(end).map_err(io::Error::other)?;
+    let is_over = end < Timestamp::now();
+    let end = end.to_zoned(TimeZone::system());
+    Ok(Some(about_unfinished(
+        Mark::read()?.is_some(),
+        &end,
+        is_over,
+    )))
+}
+
+fn about_unfinished(is_trial: bool, end: &Zoned, is_over: bool) -> String {
+    let time = end.strftime("%H:%M %Z");
+    match (is_trial, is_over) {
+        (true, false) => format!(
+            "sudo is on trial until {time} at the latest, because no phone has approved it yet. Then it goes \
+             back to how it was. To end the trial now: sudo alohomora sudo undo"
+        ),
+        (true, true) => "sudo still asks your phone although the trial is over. Alohomora goes on trying to \
+                         put it back. To try now: sudo alohomora sudo undo"
+            .to_owned(),
+        (false, false) => format!(
+            "`sudo off` was interrupted, so sudo may still ask your phone until {time}. To finish it now: \
+             sudo alohomora sudo off"
+        ),
+        (false, true) => "`sudo off` was interrupted, so sudo may still ask your phone. Alohomora goes on \
+                          trying to finish it. To try now: sudo alohomora sudo off"
+            .to_owned(),
+    }
 }
 
 /// Why sudo does not ask any more, and what to do, if nobody said `off`.
@@ -471,6 +511,8 @@ fn off() -> Result<String, ToolError> {
     }
     // If there is no room for it, a power cut now leaves the lines without the rules, which harms nobody.
     if Path::new(STATE).exists() {
+        // Whatever ends this command, it is finished then.
+        let _ = systemctl(&["restart", TIMER]);
         let _ = rewrite(TRIAL, "", 0o600);
     }
     take_out()?;
@@ -482,8 +524,14 @@ fn undo() -> Result<String, ToolError> {
     if !fs::exists(TRIAL)? {
         return Ok("There is no trial. Nothing was changed.".to_owned());
     }
+    let Some(mark) = Mark::read()? else {
+        // It is what somebody wanted, and no news.
+        remove(WHY_OFF)?;
+        take_out()?;
+        return Ok(OFF.to_owned());
+    };
     note_cut_short();
-    put_back(Mark::read()?.and_then(|mark| mark.before).as_ref())?;
+    put_back(mark.before.as_ref())?;
     Ok(match state()? {
         State::Off => OFF,
         _ => "The trial has ended. sudo asks your phone as before it.",
@@ -1097,6 +1145,21 @@ mod tests {
             LinuxPassword::Usable,
         );
         assert_eq!(nobody.len(), 1);
+    }
+
+    #[test]
+    fn it_says_until_when_and_how_to_end_it() {
+        let end = jiff::civil::date(2026, 12, 30).at(14, 5, 0, 0);
+        let end = end.to_zoned(TimeZone::UTC).unwrap();
+        assert_eq!(
+            about_unfinished(true, &end, false),
+            "sudo is on trial until 14:05 UTC at the latest, because no phone has approved it yet. Then it goes \
+             back to how it was. To end the trial now: sudo alohomora sudo undo"
+        );
+        for is_over in [false, true] {
+            let off = about_unfinished(false, &end, is_over);
+            assert!(off.starts_with("`sudo off` was interrupted") && !off.contains("sudo on"));
+        }
     }
 
     #[test]
