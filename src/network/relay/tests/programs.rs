@@ -54,6 +54,7 @@ with_each_relay!(
     two_programs_that_want_the_same,
     a_denial_and_the_hour_end_it,
     what_was_not_approved_in_time_is_not_stored,
+    a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
     what_is_not_certain_is_never_nothing,
@@ -88,7 +89,7 @@ fn act_as_the_go_between() {
             look: Duration::from_secs(5),
             back: Duration::from_secs(15),
             prompt: PROMPT_IDLE,
-            store: Patience::default().store,
+            change: Patience::default().change,
         };
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
@@ -730,6 +731,87 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
     for (program, (how, said)) in all.into_iter().zip(STORES) {
         programs.was_not_stored(how, &program.ends().await, said, "not approved in time");
     }
+}
+
+/// For a program that stays on the bus. It is told that each of these failed.
+async fn a_late_approval_changes_nothing_but_what_a_prompt_waits_for(kind: Kind) {
+    let sample = Sample::new();
+    let (disk, other) = (sample.disk.clone(), sample.collections[1]);
+    let Some(programs) = Programs::with(kind, sample.store, settings()).await else {
+        return;
+    };
+    let bus = programs.connect().await;
+    let transfer = session_of(&bus).await;
+    let (item, _) = find(&bus, "one").await;
+    let other = crate::go_between::path_of(&other);
+    let default = format!("{BASE}/aliases/default");
+    // This one has a prompt, and waits as long as that.
+    let label = Value::from("Prompted");
+    let properties = HashMap::from([("org.freedesktop.Secret.Collection.Label", label)]);
+    let made = call(&bus, BASE, SERVICE, "CreateCollection", &(properties, "")).await;
+    let (_, prompt): (OwnedObjectPath, OwnedObjectPath) =
+        made.unwrap().body().deserialize().unwrap();
+    let prompted = start(&bus, &prompt).await;
+
+    let set = |path: OwnedObjectPath, interface: &'static str, name: &'static str, value| {
+        let bus = bus.clone();
+        async move {
+            let body: (_, _, Value<'static>) = (interface, name, value);
+            call(&bus, &path, "org.freedesktop.DBus.Properties", "Set", &body).await
+        }
+    };
+    let secret = || (&transfer, vec![0_u8; 0], b"new".to_vec(), "text/plain");
+    let create = (HashMap::<&str, Value>::new(), secret(), false);
+    let attributes = Value::from(HashMap::from([("service", "other")]));
+    let set_secret = (secret(),);
+    let changes = async {
+        tokio::join!(
+            call(&bus, &default, COLLECTION, "CreateItem", &create),
+            call(&bus, &item, ITEM, "SetSecret", &set_secret),
+            call(&bus, &item, ITEM, "Delete", &()),
+            call(&bus, &other, COLLECTION, "Delete", &()),
+            set(item.clone(), ITEM, "Label", Value::from("New")),
+            set(item.clone(), ITEM, "Attributes", attributes),
+            set(other.clone(), COLLECTION, "Label", Value::from("New")),
+        )
+    };
+    let before = disk.all_contents();
+    let phone = async {
+        let mut session = connect(&programs.world).await;
+        let mut shown = Vec::new();
+        for _ in 0..8 {
+            shown.push(asked(&mut session).await);
+        }
+        for _ in 0..7 {
+            assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
+        }
+        let is_prompted =
+            |shows: &Shows| matches!(shows.request.action, Some(Action::CreateCollection(_)));
+        let (prompted, late): (Vec<_>, Vec<_>) = shown.into_iter().partition(is_prompted);
+        assert_eq!(late.len(), 7);
+        for shows in late {
+            session.say(shows.approve(&PHONE)).await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        (session, prompted)
+    };
+    let begin = Instant::now();
+    let (ends, (session, shown)) = tokio::join!(changes, phone);
+    assert!(begin.elapsed() > Duration::from_secs(20));
+    let (a, b, c, d, e, f, g) = ends;
+    for end in [a, b, c, d, e, f, g] {
+        assert_eq!(end.unwrap_err(), "org.freedesktop.DBus.Error.AccessDenied");
+    }
+    assert_eq!(disk.all_contents(), before);
+    // Those answers were for nothing that waits, so the phone was thrown out.
+    drop(session);
+    let mut session = connect(&programs.world).await;
+    let [_] = &shown[..] else {
+        panic!("{} prompts", shown.len());
+    };
+    programs.approves(&mut session).await;
+    assert!(!prompted.await);
+    assert_eq!(programs.world.store.collections().unwrap().len(), 3);
 }
 
 async fn the_core_may_come_later(kind: Kind) {

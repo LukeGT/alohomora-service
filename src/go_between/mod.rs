@@ -600,7 +600,8 @@ impl GoBetween {
         };
         match member {
             "Delete" => {
-                self.other(caller, &Wanted::Delete(own)).await?;
+                self.other(caller, &Wanted::Delete(own), Some(called))
+                    .await?;
                 reply(call, &(no_path(),))
             }
             "SearchItems" => {
@@ -643,7 +644,8 @@ impl GoBetween {
         let own = target_of(&self.find_item(place, item).await?);
         match member {
             "Delete" => {
-                self.other(caller, &Wanted::Delete(own)).await?;
+                self.other(caller, &Wanted::Delete(own), Some(called))
+                    .await?;
                 reply(call, &(no_path(),))
             }
             "GetSecret" => {
@@ -723,7 +725,7 @@ impl GoBetween {
 
     /// The same for a write, in the item or collection that is `covered`.
     ///
-    /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::store`]).
+    /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::change`]).
     /// A prompt could wait longer, but libsecret does not tell its caller if a prompt for a write was
     /// denied, and `secret-tool store` would then say that it stored the secret.
     ///
@@ -751,18 +753,38 @@ impl GoBetween {
             }
         }
         let wanted = Wanted::Write(write.clone());
-        let approved = self.core.ask(caller.program(), &wanted, None);
+        let done = self.approved(caller, &wanted, &work, Some(called)).await?;
+        self.written(done).await
+    }
+
+    /// Does `work` with an approval of its own. `called` is when the program called, if it waits for the
+    /// answer to that call. **If the approval comes too late, or the program has gone, nothing is done**:
+    /// the core is told what to do only after both were checked.
+    async fn approved(
+        &self,
+        caller: &Caller,
+        wanted: &Wanted,
+        work: &core::Work,
+        called: Option<Instant>,
+    ) -> Result<Outcome, Fault> {
         // Dropping it cancels the request.
-        let approved = timeout_at(called + self.core.patience.store, approved).await;
+        let asked = self.core.ask(caller.program(), wanted, None);
+        let asked = match called {
+            Some(called) => timeout_at(called + self.core.patience.change, asked).await,
+            None => Ok(asked.await),
+        };
         let too_late = |_| {
-            let why = "not approved in time, so nothing was stored".to_owned();
+            let why = "not approved in time, so nothing was changed".to_owned();
             NoAnswer::from(Refusal::NotApproved(why))
         };
-        let Outcome::Granted(connection) = approved.map_err(too_late)?? else {
-            return Err(NoAnswer::NotAnswering.into());
-        };
-        let done = self.core.use_grant(connection, &work).await;
-        self.written(done.ok_or(NoAnswer::NotAnswering)??).await
+        match asked.map_err(too_late)?? {
+            Outcome::Granted(connection) => {
+                let done = self.core.use_grant(connection, work).await;
+                Ok(done.ok_or(NoAnswer::NotAnswering)??)
+            }
+            // There was nothing to change.
+            done => Ok(done),
+        }
     }
 
     async fn written(&self, done: Outcome) -> Result<Target, Fault> {
@@ -776,7 +798,13 @@ impl GoBetween {
     }
 
     /// Whatever needs neither a secret nor a value. `None` unless it made a collection.
-    async fn other(&self, caller: &Caller, wanted: &Wanted) -> Result<Option<CollectionId>, Fault> {
+    /// `called` is as in [`Self::approved`].
+    async fn other(
+        &self,
+        caller: &Caller,
+        wanted: &Wanted,
+        called: Option<Instant>,
+    ) -> Result<Option<CollectionId>, Fault> {
         // They are gone after it was deleted.
         let aliases = match wanted {
             Wanted::Delete(target) | Wanted::Change { item: target, .. } => {
@@ -784,7 +812,11 @@ impl GoBetween {
             }
             _ => vec![],
         };
-        let done = self.core.ask(caller.program(), wanted, None).await?;
+        let work = core::Work {
+            used: Use::CarryOut,
+            value: Zeroizing::default(),
+        };
+        let done = self.approved(caller, wanted, &work, called).await?;
         let Outcome::Done(Answer::Done(created)) = done else {
             return Err(NoAnswer::NotAnswering.into());
         };
@@ -884,7 +916,7 @@ impl GoBetween {
             }
             Work::CreateCollection { label } => {
                 let wanted = Wanted::CreateCollection { label };
-                let created = self.other(caller, &wanted).await?;
+                let created = self.other(caller, &wanted, None).await?;
                 let created = created.ok_or(NoAnswer::NotAnswering)?;
                 Ok(Value::from(collection_path(&created)))
             }
@@ -985,12 +1017,13 @@ impl GoBetween {
                 reply(call, &(all,))
             }
             "Set" => {
+                let called = Instant::now();
                 let (interface, name, value): (String, String, Value) = parse(&body)?;
                 require(&interface)?;
                 let caller = self.caller(call).await?;
                 let wanted = self.change(object, &name, value).await?;
                 tokio::select! {
-                    changed = self.other(&caller, &wanted) => changed?,
+                    changed = self.other(&caller, &wanted, Some(called)) => changed?,
                     () = caller.gone.cancelled() => return Err(NoAnswer::NotAnswering.into()),
                 };
                 reply(call, &())

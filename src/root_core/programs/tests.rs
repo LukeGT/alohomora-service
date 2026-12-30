@@ -135,6 +135,15 @@ impl Core {
         }
     }
 
+    /// Asks for a change, approves it, and has it carried out.
+    async fn done(&self, wanted: Wanted) -> Option<Answer> {
+        let mut peer = self.ask(wanted).await;
+        self.approve().await;
+        assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+        peer.uses(&Use::CarryOut, b"").await;
+        peer.answer().await
+    }
+
     async fn granted(&self, targets: Vec<Target>) -> Peer {
         let mut peer = self.ask(Wanted::Unlock(targets)).await;
         self.approve().await;
@@ -465,9 +474,7 @@ async fn a_label_is_never_part_of_a_path() {
         let wanted = Wanted::CreateCollection {
             label: label.clone(),
         };
-        let mut peer = core.ask(wanted).await;
-        core.approve().await;
-        let Some(Answer::Done(Some(collection))) = peer.answer().await else {
+        let Some(Answer::Done(Some(collection))) = core.done(wanted).await else {
             panic!("{label:?} was not made");
         };
         let path = format!("store/collections/{collection}");
@@ -476,9 +483,8 @@ async fn a_label_is_never_part_of_a_path() {
             collection,
             item: None,
         });
-        let mut peer = core.ask(wanted).await;
-        core.approve().await;
-        assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+        let done = core.done(wanted).await;
+        assert!(matches!(done, Some(Answer::Done(None))));
         assert_eq!(core.sample.disk.files(), before);
     }
 }
@@ -520,9 +526,8 @@ async fn a_repaired_default_collection_is_still_the_default() {
             false => core.sample.disk.put(&core.path(0), "damaged"),
         }
         assert_eq!(core.seen().await, (vec![other], None));
-        let mut peer = core.ask(core.repair(0)).await;
-        core.approve().await;
-        assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+        let done = core.done(core.repair(0)).await;
+        assert!(matches!(done, Some(Answer::Done(None))));
         let (mut readable, now) = core.seen().await;
         assert_eq!(now, Some(default));
         readable.sort_unstable();
@@ -534,9 +539,8 @@ async fn a_repaired_default_collection_is_still_the_default() {
     // Another one does not become it.
     let core = Core::new();
     core.sample.disk.put(&core.path(1), "damaged");
-    let mut peer = core.ask(core.repair(1)).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let done = core.done(core.repair(1)).await;
+    assert!(matches!(done, Some(Answer::Done(None))));
     assert_eq!(core.seen().await.1, Some(core.sample.collections[0]));
 
     // If it could be either, nobody is asked, until one of them is back.
@@ -549,9 +553,8 @@ async fn a_repaired_default_collection_is_still_the_default() {
         core.ask(core.repair(at)).await.fails().await;
     }
     core.sample.disk.put(&core.path(1), intact);
-    let mut peer = core.ask(core.repair(0)).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let done = core.done(core.repair(0)).await;
+    assert!(matches!(done, Some(Answer::Done(None))));
     assert_eq!(core.seen().await.1, Some(core.sample.collections[0]));
 }
 
@@ -577,9 +580,8 @@ async fn the_default_collection_is_deleted_only_if_it_is_the_last() {
     assert_eq!(core.store.items().unwrap().len(), 3);
 
     // The other one can go, and then this one.
-    let mut peer = core.ask(delete(&core, 1)).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let done = core.done(delete(&core, 1)).await;
+    assert!(matches!(done, Some(Answer::Done(None))));
     let mut peer = core.ask(delete(&core, 0)).await;
     peer.token().await;
     // Unless there is another by then.
@@ -591,9 +593,8 @@ async fn the_default_collection_is_deleted_only_if_it_is_the_last() {
     assert!(matches!(deleted, Err(StoreError::IsDefault)));
     core.store.item(&core.sample.items[0]).unwrap();
     core.store.delete_collection(&new).unwrap();
-    let mut peer = core.ask(delete(&core, 0)).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let done = core.done(delete(&core, 0)).await;
+    assert!(matches!(done, Some(Answer::Done(None))));
     // An empty store gets a new one.
     let (all, default) = core.seen().await;
     assert!(all.len() == 1 && default == Some(all[0]) && default != Some(collection));
@@ -663,9 +664,8 @@ async fn an_item_without_a_label_or_attributes() {
         collection: id,
         label: "Repaired".to_owned(),
     };
-    let mut peer = core.ask(wanted).await;
-    core.approve().await;
-    assert!(matches!(peer.answer().await, Some(Answer::Done(None))));
+    let done = core.done(wanted).await;
+    assert!(matches!(done, Some(Answer::Done(None))));
     let collections = core.store.collections().unwrap();
     let repaired = collections.iter().find(|one| one.id == id).unwrap();
     let CollectionInfo { label, .. } = &repaired.info;
@@ -699,4 +699,51 @@ async fn hoarded_ids_do_not_flood_the_phone_after_a_restart() {
             _ => peer.is_refused().await,
         }
     }
+}
+
+#[tokio::test]
+async fn an_approval_alone_changes_nothing() {
+    let core = Core::new();
+    let before = core.sample.disk.all_contents();
+    let one = core.item(0);
+    let label = "New".to_owned();
+    let all = [
+        Wanted::Change {
+            item: one,
+            label: Some(label.clone()),
+            attributes: None,
+        },
+        Wanted::Change {
+            item: one,
+            label: None,
+            attributes: Some(BTreeMap::new()),
+        },
+        Wanted::Delete(one),
+        Wanted::Delete(core.collection(1)),
+        Wanted::CreateCollection {
+            label: label.clone(),
+        },
+        Wanted::RenameCollection {
+            collection: core.sample.collections[0],
+            label,
+        },
+        Wanted::Write(new_item(core.collection(0), "new")),
+    ];
+    for wanted in all {
+        // The go-between lets go of it, or uses it for something else.
+        for is_used in [false, true] {
+            let mut peer = core.ask(wanted.clone()).await;
+            core.approve().await;
+            assert!(matches!(peer.answer().await, Some(Answer::Approved)));
+            if is_used {
+                peer.uses(&Use::Read(vec![one]), b"").await;
+                peer.is_refused().await;
+            }
+        }
+    }
+    let mut peer = core.granted(vec![one]).await;
+    peer.uses(&Use::CarryOut, b"").await;
+    peer.is_refused().await;
+    assert!(core.requests.list().await.unwrap().is_empty());
+    assert_eq!(core.sample.disk.all_contents(), before);
 }

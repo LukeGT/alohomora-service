@@ -36,9 +36,9 @@ pub struct Patience {
     pub back: Duration,
     /// For a program to start a prompt. Then the prompt is taken away.
     pub prompt: Duration,
-    /// For the approval of a secret to be stored, from the program's call. Programs wait 25 s for an
-    /// answer. **Whoever was told that it failed must not find it stored later**, so this is shorter.
-    pub store: Duration,
+    /// For the approval of a change, from the program's call. Programs wait 25 s for an answer.
+    /// **Whoever was told that it failed must not find it done later**, so this is shorter.
+    pub change: Duration,
 }
 
 impl Default for Patience {
@@ -47,7 +47,7 @@ impl Default for Patience {
             look: Duration::from_secs(20),
             back: Duration::from_secs(60),
             prompt: Duration::from_secs(60),
-            store: Duration::from_secs(24),
+            change: Duration::from_secs(24),
         }
     }
 }
@@ -209,8 +209,8 @@ impl Core {
         match (connection.finish().await, &work.used) {
             (Some(done), _) => Some(done),
             (None, Use::Read(_)) => None,
-            (None, Use::Write { .. }) => Some(Err(Refusal::Failed(
-                "Alohomora was restarted meanwhile, and may or may not have stored this".to_owned(),
+            (None, Use::Write { .. } | Use::CarryOut) => Some(Err(Refusal::Failed(
+                "Alohomora was restarted meanwhile, and may or may not have done this".to_owned(),
             )
             .into())),
         }

@@ -293,17 +293,13 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
                 return Ok(Some(Answer::No(Refusal::NotApproved(why))));
             }
         };
-        match approval {
-            Approval::Release(master) => match &*self.wanted {
-                Wanted::Unlock(_) | Wanted::Write(_) => {
-                    say(self.writer, &Answer::Approved).await?;
-                    self.once(master, process, &action).await
-                }
-                _ => Ok(Some(self.carry_out(Some(master)).await)),
-            },
-            Approval::Decision => Ok(Some(self.carry_out(None).await)),
-            Approval::NewPassword(..) => Ok(None),
-        }
+        let master = match approval {
+            Approval::Release(master) => Some(master),
+            Approval::Decision => None,
+            Approval::NewPassword(..) => return Ok(None),
+        };
+        say(self.writer, &Answer::Approved).await?;
+        self.once(master, process, &action).await
     }
 
     fn question(
@@ -357,7 +353,7 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
     /// Uses the approval for one thing, if that comes in time. The master key is wiped after this.
     async fn once(
         &mut self,
-        master: MasterKey,
+        master: Option<MasterKey>,
         process: RequesterProcess,
         shown: &Action,
     ) -> io::Result<Option<Answer>> {
@@ -388,6 +384,8 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
                 wire::Write::Replace(target) => *target,
             }),
             (Use::Read(targets), _) => targets.iter().all(approved),
+            (Use::CarryOut, Wanted::Unlock(_) | Wanted::Write(_)) => false,
+            (Use::CarryOut, _) => true,
         };
         // What the phone showed has to be so still.
         let is_unchanged =
@@ -397,15 +395,18 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
             return Ok(Some(Answer::No(Refusal::NotApproved(why))));
         }
         let store = self.store.clone();
-        let done = match used {
-            Use::Read(targets) => {
+        let done = match (used, master) {
+            (Use::CarryOut, master) => return Ok(Some(self.carry_out(master).await)),
+            // The kind of the approval follows from the action.
+            (Use::Read(_) | Use::Write { .. }, None) => Err(StoreError::Refused),
+            (Use::Read(targets), Some(master)) => {
                 let secrets = apart(move || wanted::read(&store, &master, &targets)).await;
                 match secrets {
                     Ok(secrets) => return self.hand_over(&secrets).await,
                     Err(error) => Err(error),
                 }
             }
-            Use::Write { write, length } => {
+            (Use::Write { write, length }, Some(master)) => {
                 if length > MOST_SECRET_BYTES {
                     return Ok(Some(Answer::No(refusal(&StoreError::TooLarge))));
                 }

@@ -7,9 +7,12 @@
 //! | First | Then |
 //! | --- | --- |
 //! | [`Question::Collections`], [`Question::Find`], [`Question::Item`] | The answer at once. Nobody is asked |
-//! | [`Question::Ask`] | [`Answer::Keep`], perhaps again, until a phone has answered. Then [`Answer::Done`], or [`Answer::Approved`] |
-//! | After [`Answer::Approved`]: one [`Use`] within [`GRANT`] | [`Answer::Secrets`] or [`Answer::Written`] |
+//! | [`Question::Ask`] | [`Answer::Keep`], perhaps again, until a phone has answered. Then [`Answer::Approved`], or [`Answer::Done`] if there was nothing to ask |
+//! | After [`Answer::Approved`]: one [`Use`] within [`GRANT`] | [`Answer::Secrets`], [`Answer::Written`] or [`Answer::Done`] |
 //! | [`Question::Withdraw`] | Nothing |
+//!
+//! **An approval alone changes nothing.** Whoever asked may have been told in the meantime that it failed, so
+//! only the go-between knows whether it still counts.
 //!
 //! Instead of any answer there can be [`Answer::No`]. **If the connection ends without an answer, the
 //! core has ended and not the request.**
@@ -133,6 +136,8 @@ pub enum Use {
         write: Write,
         length: usize,
     },
+    /// Everything else, as it was asked.
+    CarryOut,
 }
 
 #[derive(Serialize, Deserialize)]
