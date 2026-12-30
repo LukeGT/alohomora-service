@@ -17,6 +17,7 @@ use alohomora_protocol::{
     approval_request::Action, host_message::Body, Answer, Outcome, Settled, Shown, Target,
 };
 use futures_util::StreamExt;
+use rustix::process::{kill_process, Pid, Signal};
 use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
@@ -63,6 +64,7 @@ with_each_relay!(
     a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
+    a_go_between_that_is_stopped_tells_who_waits,
     what_is_not_certain_is_never_nothing,
     before_the_setup_nothing_is_said_to_be_missing,
     python_does_everything,
@@ -105,7 +107,7 @@ fn act_as_the_go_between() {
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
     });
-    panic!("{end:?}");
+    end.unwrap();
 }
 
 struct Process(Child);
@@ -948,7 +950,7 @@ async fn a_new_go_between_starts_anew(kind: Kind) {
         Programs::start(&programs.world, &programs.address),
     );
     drop(old);
-    // Known and accepted: whoever waits has to ask again. libsecret does not even notice.
+    // Known and accepted: whoever waits has to ask again. If it was killed, libsecret does not even notice.
     assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
     drop(tool);
     // The other one was still there when this one began.
@@ -957,6 +959,27 @@ async fn a_new_go_between_starts_anew(kind: Kind) {
     let tool = programs.look_up_one();
     programs.approves(&mut session).await;
     assert_eq!(tool.ends().await, found("secret value one"));
+}
+
+/// As in every upgrade of the package.
+async fn a_go_between_that_is_stopped_tells_who_waits(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let tool = programs.look_up_one();
+    let mut session = connect(&programs.world).await;
+    asked(&mut session).await;
+    let bus = programs.connect().await;
+    let (item, _) = find(&bus, "two").await;
+    let idle = completed(&bus, &unlock(&bus, &[&item]).await).await;
+    let go_between = programs.go_between.program();
+    let pid = Pid::from_child(go_between);
+    kill_process(pid, Signal::TERM).unwrap();
+    let end = timeout(LIMIT, tool.ends()).await.unwrap();
+    assert!(!end.is_success && end.output.is_empty(), "{end:?}");
+    assert!(timeout(LIMIT, idle).await.unwrap(), "it was not dismissed");
+    assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
+    assert!(programs.go_between.program().wait().unwrap().success());
 }
 
 /// What a browser does first: if it was told that there is no key, it would make a new one.
@@ -1560,8 +1583,8 @@ impl Browser {
 
     /// As when its window is closed, so that it saves everything.
     async fn stop(&self, mut browser: Process) {
-        let pid = rustix::process::Pid::from_child(&browser.0);
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let pid = Pid::from_child(&browser.0);
+        kill_process(pid, Signal::TERM).unwrap();
         let end = Instant::now() + LIMIT;
         while browser.0.try_wait().unwrap().is_none() {
             assert!(Instant::now() < end, "it goes on");

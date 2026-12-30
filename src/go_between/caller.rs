@@ -201,6 +201,16 @@ impl Caller {
         Some(prompt.nothing)
     }
 
+    /// The same for all of them.
+    pub fn end_prompts(&self) -> Vec<(OwnedObjectPath, Value<'static>)> {
+        let ended = std::mem::take(&mut self.kept().prompts).into_iter();
+        let ended = ended.map(|(path, prompt)| {
+            prompt.dismissed.cancel();
+            (path, prompt.nothing)
+        });
+        ended.collect()
+    }
+
     // Grants
 
     pub fn add_grant(&self, grant: Grant) {

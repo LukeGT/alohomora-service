@@ -20,7 +20,7 @@ The package `alohomora` installs these (`packaging/build-deb.sh`). The older dae
 
 - systemd keeps the sockets open, so either process can restart without the other. The network process ends when the core does, and connects again.
 - **A sudo that waits for a phone survives a restart of the core.** Its helper asks again through the same socket. Because that starts the core, stopping only `alohomora-core.service` does not keep it stopped: stop its sockets too.
-- **So does a program that waits for a secret**, because the go-between stays on the bus and asks again. Restarting the go-between itself fails the requests that are waiting.
+- **So does a program that waits for a secret**, because the go-between stays on the bus and asks again. Restarting the go-between itself, as every upgrade does, ends the requests that are waiting, and it tells the programs so. If it is killed, a program that uses libsecret may wait forever.
 - Nothing else may own `org.freedesktop.secrets` on that user's bus, such as `gnome-keyring`. The session bus needs no policy for root any more.
 - `../../pam/protocol-v2/` has the files for PAM and sudo.
 - **The settings** are in `/etc/alohomora.conf`, which explains them. The defaults are in `alohomora-core.service`. The core tells the network process which relay to use.
