@@ -176,3 +176,45 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
         assert!(lines[0].starts_with("Failed: It ended. ") && lines[0].ends_with(next));
     }
 }
+
+#[test]
+fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
+    let phone = NewPhone {
+        name: "Pixel".into(),
+        model: "Example 12".into(),
+        attestation: Attestation::Failed { warnings: vec![] },
+    };
+    let id = DeviceId::from_bytes([1; 32]);
+    let paired = Step::Paired {
+        phone,
+        id,
+        approved_by: None,
+        note: None,
+    };
+    let password = Step::PasswordSet { note: None };
+    let says = |task, replaces: Option<&str>, if_stored: &Step| {
+        let step = Step::Unconfirmed {
+            id,
+            why: "store/devices: I/O error".into(),
+            replaces: replaces.map(str::to_owned),
+            if_stored: Box::new(if_stored.clone()),
+        };
+        let (lines, exit) = standing_lines(task, step);
+        assert_eq!((lines.len(), exit), (1, Exit::Failed));
+        println!("{}", lines[0]);
+        lines[0].clone()
+    };
+    let text = says(Task::BackupPassword, None, &password);
+    assert!(
+        text.starts_with("Unconfirmed: ") && text.contains("Keep both, the old one and the new")
+    );
+    let text = says(Task::Phone, Some("Old\u{1b}"), &paired);
+    assert!(
+        text.contains("The phone Old\\u{1b} may not work any more. Keep both phones."),
+        "{text}"
+    );
+    let text = says(Task::Phone, None, &paired);
+    assert!(text.contains("Pixel (Example 12) may be paired, or not. Keep your backup password."));
+    let text = says(Task::FirstPhone, None, &paired);
+    assert!(text.contains("Restart") && !text.contains("Nothing was"));
+}

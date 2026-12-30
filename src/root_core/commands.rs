@@ -162,11 +162,18 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             let password = password.map(|typed| Passphrase::new(typed.0));
             Reply::Code(tasks.code(digits, password).await)
         }
-        Ask::Status => Reply::Status(tasks.progress().await.map(|(task, progress)| Standing {
-            task,
-            step: progress.step,
-            minutes_left: progress.until.map(minutes_left),
-        })),
+        Ask::Status => {
+            Reply::Status(
+                tasks
+                    .progress(store)
+                    .await
+                    .map(|(task, progress)| Standing {
+                        task,
+                        step: progress.step,
+                        minutes_left: progress.until.map(minutes_left),
+                    }),
+            )
+        }
         Ask::NewPassword => {
             if matches!(store.emergency_device(), Err(StoreError::NotSetUp)) {
                 return Err(StoreError::NotSetUp.into());

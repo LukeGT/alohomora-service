@@ -552,10 +552,14 @@ def waiting_for_the_phone(*options, user=CLOUD):
 
 
 def cut_short(*options, user=CLOUD):
+    normal_trials()
     command = waiting_for_the_phone(*options, user=user)
     command.kill()
     command.wait()
     assert TRIAL.exists()
+    # From now on, however long that took.
+    short_trials()
+    run("systemctl", "restart", "alohomora-undo.timer")
 
 
 def gets_root(user=CLOUD):
@@ -850,8 +854,6 @@ def one_after_the_other(tests):
     keep_the_original()
     install_package()
     setting_up_quietly()
-    if tests is HARM:
-        short_trials()
     failed = []
     for test in tests:
         linux_password(PASSWORD, CLOUD)

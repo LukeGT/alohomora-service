@@ -26,8 +26,8 @@ use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
     answer, approval_request::Action, host_message::Body, load, phone_message, Answer,
-    ConfirmPairing, PairCommit, PairComplete, PairDevice, PairRequest, PairReveal, PairTrial,
-    PhoneMessage, Registration, Requester, SetBackupPassword,
+    ConfirmPairing, Outcome, PairCommit, PairComplete, PairDevice, PairRequest, PairReveal,
+    PairTrial, PhoneMessage, Registration, Requester, SetBackupPassword, Settled,
 };
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
@@ -283,7 +283,38 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         };
 
         // Nothing stops it from here on.
-        let (id, note) = self.store(&wanted, &guest, on_trial, confirmed).await?;
+        let id = on_trial.device().0;
+        let replaces = wanted.replaces.map(|old| self.name_of(&old));
+        let paired = |note| Step::Paired {
+            phone: guest.shown.clone(),
+            id,
+            approved_by,
+            note,
+        };
+        let stored = self.store(&wanted, &guest, on_trial, confirmed).await;
+        let step = match stored {
+            Ok(note) => paired(note),
+            // Nobody knows yet, so the phone is told nothing. It may find itself paired when it connects
+            // again.
+            Err(PairingError::Store(
+                error @ (StoreError::DeviceUnconfirmed { .. } | StoreError::Unconfirmed(_)),
+            )) => {
+                return Ok(Step::Unconfirmed {
+                    id,
+                    why: error.to_string(),
+                    replaces,
+                    if_stored: Box::new(paired(None)),
+                })
+            }
+            Err(error) => {
+                // Anything else is the phone's fault, and not a failure of this host.
+                if matches!(error, PairingError::Store(_)) {
+                    run.catch_up(&mut guest).await;
+                    guest.send_failed().await;
+                }
+                return Err(error);
+            }
+        };
         run.catch_up(&mut guest).await;
         // If the phone does not hear this, it finds out when it connects again (7.2).
         if let Some(Present { link, phone, .. }) = guest.connection {
@@ -296,12 +327,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
             self.requests.removed(old).await;
         }
         info!("Paired the phone {id}");
-        Ok(Step::Paired {
-            phone: guest.shown,
-            id,
-            approved_by,
-            note,
-        })
+        Ok(step)
     }
 
     /// Steps 1 to 5.
@@ -575,7 +601,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
         guest: &Guest,
         on_trial: OnTrial,
         Confirmed { blob, password }: Confirmed,
-    ) -> Result<(DeviceId, Option<String>), PairingError> {
+    ) -> Result<Option<String>, PairingError> {
         let id = on_trial.device().0;
         let store = self.store.clone();
         let replaces = wanted.replaces;
@@ -597,7 +623,7 @@ impl<D: Disk + Send + Sync + 'static> Pairing<D> {
                 warn!("Where the new phone gets its push messages is not noted: {error}");
             }
         }
-        Ok((id, note))
+        Ok(note)
     }
 }
 
@@ -729,6 +755,25 @@ impl Guest {
             push_id: trial.push_id.clone(),
         };
         send(&present.link, present.phone, Body::PairTrial(message)).await;
+    }
+
+    /// The phone did all that it had to, and this host could not store it.
+    async fn send_failed(&self) {
+        let (Some(trial), Some(present)) = (&self.trial, &self.connection) else {
+            return;
+        };
+        let Some(copy) = trial.prepared.copies.get(&trial.id) else {
+            return;
+        };
+        if !present.is_known {
+            return;
+        }
+        let settled = Settled {
+            request_hash: copy.hash.as_bytes().to_vec(),
+            outcome: Outcome::Failed.into(),
+            answered_by: self.registration.name.clone(),
+        };
+        send(&present.link, present.phone, Body::Settled(settled)).await;
     }
 }
 

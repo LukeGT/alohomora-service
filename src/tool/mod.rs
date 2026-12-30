@@ -578,6 +578,43 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
             let lines = [text.to_owned()].into_iter().chain(note.map(as_note));
             (lines.collect(), Exit::Done)
         }
+        Step::Unconfirmed {
+            why,
+            replaces,
+            if_stored,
+            ..
+        } => {
+            let what = match *if_stored {
+                Step::Paired { phone, .. } => {
+                    let old = replaces.map_or_else(String::new, |old| {
+                        let old = show::escape(old.as_bytes());
+                        format!(" The phone {old} may not work any more. Keep both phones.")
+                    });
+                    format!(
+                        "the phone {} may be paired, or not.{old} Keep your backup password.",
+                        named(&phone)
+                    )
+                }
+                _ => {
+                    "either backup password may be the one that works. Keep both, the old one and \
+                      the new one."
+                        .to_owned()
+                }
+            };
+            let next = match task {
+                // The store is closed until then.
+                Task::FirstPhone => "Restart the computer, and then",
+                Task::Phone | Task::BackupPassword => {
+                    "Once the disk works again, `sudo alohomora status` says which it is. Then"
+                }
+            };
+            let why = show::escape(why.as_bytes());
+            let text = format!(
+                "Unconfirmed: {what} The disk failed: {why}. {next} check the devices with: sudo \
+                 alohomora devices"
+            );
+            (vec![text], Exit::Failed)
+        }
         Step::Failed(why) => {
             let next = match task {
                 Task::FirstPhone => "Nothing was set up. To start again, run: sudo alohomora setup",
