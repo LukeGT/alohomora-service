@@ -60,10 +60,6 @@ pub enum Ask {
     Revoke { device: DeviceId },
     /// [`Reply::Requests`]
     Requests,
-    /// [`Reply::Blocked`]
-    Blocked,
-    /// Ends a user's block, and cancels what waits for this user. [`Reply::Unblocked`]
-    Unblock { uid: u32 },
     /// In which sudo this command runs, if a phone approved that one. [`Reply::Approved`]
     Approved,
     /// Which relay it uses. [`Reply::Relay`]
@@ -91,12 +87,6 @@ pub enum Reply {
     /// Of what was started last. `None` if that was before the core started.
     Status(Option<Standing>),
     Requests(Vec<Waiting>),
-    Blocked(Vec<Blocked>),
-    Unblocked {
-        was_blocked: bool,
-        /// How many requests were cancelled.
-        cancelled: usize,
-    },
     /// The process of the nearest one.
     Approved(Option<u32>),
     Relay(String),
@@ -143,15 +133,6 @@ pub struct PhoneInfo {
     pub name: String,
     pub model: String,
     pub attestation: Attestation,
-}
-
-/// By "Deny and block" on a phone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Blocked {
-    pub uid: u32,
-    /// In seconds since 1970.
-    pub until: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

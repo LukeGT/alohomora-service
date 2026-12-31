@@ -1305,7 +1305,7 @@ def power_cuts():
         wait_until(lambda: events("ready"), "the phone")
         the_phone("approve")
         alohomora("sudo", "off")
-        # Three denials in ten minutes would block the user. A new core knows of none.
+        # A user may ask five times in a minute. A new core knows of none of them.
         run("systemctl", "restart", "alohomora-core.service")
         remember(phase, step)
         if phase == "waiting":
@@ -1408,7 +1408,7 @@ def main():
         print(run("sudo", "--version").splitlines()[0], "|", run("systemd-creds", "--version").splitlines()[0])
         for test in ALL:
             start = time.monotonic()
-            # Three denials in ten minutes would block the user. A new core knows of none.
+            # A user may ask five times in a minute. A new core knows of none of them.
             run("systemctl", "restart", "alohomora-core.service") if STATE.exists() else None
             try:
                 test()

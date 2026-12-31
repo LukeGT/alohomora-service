@@ -225,20 +225,6 @@ fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
     assert!(text.contains("Restart") && !text.contains("Nothing was"));
 }
 
-#[test]
-fn unblock_says_what_it_did() {
-    let end =
-        [(true, 2), (true, 1), (false, 0)].map(|(was, count)| about_unblocked("ann", was, count));
-    assert_eq!(
-        end,
-        [
-            "Requests of ann can reach your phone again. 2 waiting requests were cancelled.",
-            "Requests of ann can reach your phone again. 1 waiting request was cancelled.",
-            "Requests of ann were not blocked. No request was waiting.",
-        ]
-    );
-}
-
 /// Every command, such as `sudo on`, with its help.
 fn commands() -> BTreeMap<String, String> {
     let help = |words: &[&str]| {
@@ -326,7 +312,7 @@ const NO_COMMANDS: [&str; 4] = ["--help", "sudo", "relay host", "request signatu
 #[test]
 fn the_commands_are_those_that_the_texts_name() {
     let commands = commands();
-    assert!(commands.contains_key("unblock") && commands.contains_key("sudo on"));
+    assert!(commands.contains_key("doctor") && commands.contains_key("sudo on"));
     let mut unnamed: BTreeSet<_> = commands.keys().collect();
     let mut wrong = Vec::new();
     for (path, text) in texts() {

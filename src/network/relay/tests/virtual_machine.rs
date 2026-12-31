@@ -85,8 +85,6 @@ fn make_a_store_with_a_phone() {
 enum Habit {
     Approve,
     Deny,
-    /// It denies the newer of two, and blocks the user. The other stays.
-    Block,
     /// It looks at them.
     Hold,
     /// It is not connected.
@@ -98,7 +96,6 @@ impl Habit {
         match fs::read_to_string(directory.join("phone")).unwrap().trim() {
             "approve" => Self::Approve,
             "deny" => Self::Deny,
-            "block" => Self::Block,
             "hold" => Self::Hold,
             "away" => Self::Away,
             other => panic!("{other:?}"),
@@ -249,11 +246,8 @@ async fn visit(mut session: Session<'static>, way: &Way, directory: &Path, log: 
         }
         let answers: Vec<_> = match habit {
             Habit::Approve => open.drain(..).map(|shows| shows.approve(&PHONE)).collect(),
-            Habit::Deny => open.drain(..).map(|shows| shows.deny(false)).collect(),
-            Habit::Block if open.len() > 1 => {
-                open.pop().iter().map(|shows| shows.deny(true)).collect()
-            }
-            Habit::Block | Habit::Hold | Habit::Away => Vec::new(),
+            Habit::Deny => open.drain(..).map(|shows| shows.deny()).collect(),
+            Habit::Hold | Habit::Away => Vec::new(),
         };
         for answer in answers {
             session.say(answer).await;

@@ -680,7 +680,7 @@ async fn an_old_answer_counts_for_nothing(kind: Kind) {
     // The last has the one-time number of before, sealed to the key of now.
     let old = [
         before.approve(&PHONE),
-        before.deny(true),
+        before.deny(),
         moved,
         after.seal(&before.open(&PHONE)),
     ];
@@ -711,7 +711,7 @@ async fn a_denial_and_the_hour_end_sudo(kind: Kind) {
     sudo.shows("asking your phone").await;
     let mut session = connect(&world).await;
     let shows = session.fetch().await;
-    assert_eq!(session.answer(shows.deny(false)).await, Outcome::Denied);
+    assert_eq!(session.answer(shows.deny()).await, Outcome::Denied);
     sudo.shows("Alohomora: denied. Use your password or backup password.")
         .await;
     assert!(!sudo.ends().await);

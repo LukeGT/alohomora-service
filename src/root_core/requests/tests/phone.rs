@@ -136,8 +136,8 @@ impl Shows {
         self.seal(&plaintext)
     }
 
-    pub fn deny(&self, block: bool) -> Answer {
-        self.answer(answer::Answer::Deny(Deny { block }))
+    pub fn deny(&self) -> Answer {
+        self.answer(answer::Answer::Deny(Deny {}))
     }
 
     fn answer(&self, answer: answer::Answer) -> Answer {

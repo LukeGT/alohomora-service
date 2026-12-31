@@ -117,10 +117,10 @@ async fn a_denial_ends_the_request(kind: Kind) {
     let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let shows = session.fetch().await;
-    assert_eq!(session.answer(shows.deny(true)).await, Outcome::Denied);
+    assert_eq!(session.answer(shows.deny()).await, Outcome::Denied);
     assert!(matches!(ticket.ended().await, Ended::Denied));
-    let blocked = world.requests.ask(sudo()).await;
-    assert!(blocked.is_err());
+    // Nothing but the limits on requests refuses the next one (6.7).
+    assert!(world.requests.ask(sudo()).await.is_ok());
 }
 
 async fn a_request_expires(kind: Kind) {
@@ -211,7 +211,7 @@ async fn an_answer_cannot_be_replayed_or_moved(kind: Kind) {
     let mut session = world.way.connect(&PHONE).await.unwrap();
     session.fetch().await;
     session.say(answer).await;
-    assert_eq!(session.answer(list[1].deny(false)).await, Outcome::Denied);
+    assert_eq!(session.answer(list[1].deny()).await, Outcome::Denied);
     let [first, second] = tickets;
     assert!(matches!(first.ended().await, Ended::Approved(_)));
     assert!(matches!(second.ended().await, Ended::Denied));

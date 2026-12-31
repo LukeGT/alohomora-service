@@ -8,7 +8,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     phone::{NoWay, Session},
-    reaches, settings, with_each_relay, Kind, World,
+    settings, with_each_relay, Kind, World,
 };
 use crate::{
     root_core::{
@@ -18,7 +18,7 @@ use crate::{
         },
         requests::{
             tests::questions::{read_one, sudo},
-            Approval, Ended, Settings, Status,
+            Approval, Ended, Settings,
         },
         store::Device,
         tests::support::*,
@@ -50,7 +50,6 @@ with_each_relay!(
     a_key_may_take_half_a_minute,
     it_ends_after_its_time,
     the_backup_password_approves_a_request,
-    root_ends_a_block,
     a_phone_replaces_the_backup_password,
     a_backup_password_that_cannot_be_read_is_never_lost,
     a_phone_can_be_removed,
@@ -205,7 +204,7 @@ pub(super) async fn approve_on(world: &World, code: &str) -> Outcome {
     let answer = if asked.code == code {
         shows.approve(&PHONE)
     } else {
-        shows.deny(false)
+        shows.deny()
     };
     session.answer(answer).await
 }
@@ -331,7 +330,7 @@ async fn a_setup_that_ends_halfway_leaves_nothing(kind: Kind) {
             0 => (shows.approve_with(&phone, "lamp river"), "too weak"),
             // A fingerprint, but no password.
             1 => (shows.approve(&phone), "did not confirm"),
-            2 => (shows.deny(false), "did not confirm"),
+            2 => (shows.deny(), "did not confirm"),
             _ => (
                 shows.approve_with(&phone, "lamp river cloud basket window lamp 1984"),
                 "too weak",
@@ -689,81 +688,6 @@ async fn the_backup_password_approves_a_request(kind: Kind) {
     assert_eq!(said.exit, Exit::Nothing);
 }
 
-async fn root_ends_a_block(kind: Kind) {
-    let world = World::new(kind).await;
-    let unblock = ["unblock", "--user", "1000"];
-    let said = world.says(&unblock).await;
-    assert_eq!(
-        said,
-        "Requests of 1000 were not blocked. No request was waiting."
-    );
-    world
-        .fails(&["unblock"], "alohomora unblock --user <name>")
-        .await;
-    world
-        .fails(&["unblock", "--user", "no such user"], "no user called")
-        .await;
-
-    let waits = world.ask(sudo()).await;
-    let mut session = world.way.connect(&PHONE).await.unwrap();
-    let first = session.fetch().await;
-    let denied = world.ask(sudo()).await;
-    let Some(Body::Pending(second)) = session.next().await else {
-        panic!("it was not told of the second");
-    };
-    let second = session.check(second);
-    assert_eq!(session.answer(second.deny(true)).await, Outcome::Denied);
-    assert!(matches!(denied.ended().await, Ended::Denied));
-    let why = world
-        .requests
-        .ask(sudo())
-        .await
-        .err()
-        .expect("it is blocked");
-    let why = why.to_string();
-    assert!(
-        why.starts_with("blocked until ") && why.ends_with("\"sudo alohomora unblock\""),
-        "{why}"
-    );
-    let status = runs(&["status"], &world.commands).await.unwrap().text;
-    print("sudo alohomora status", &status);
-    assert!(
-        status.contains(" are blocked until ") && status.contains("unblock --user "),
-        "{status}"
-    );
-
-    // The phone that shows the other one hears of it.
-    let said = world.says(&unblock).await;
-    print("sudo alohomora unblock", &said);
-    assert_eq!(
-        said,
-        "Requests of 1000 can reach your phone again. 1 waiting request was cancelled."
-    );
-    let settled = session.settled().await;
-    assert_eq!(
-        (settled.outcome(), &settled.request_hash[..]),
-        (Outcome::Cancelled, &first.hash.as_bytes()[..])
-    );
-    assert!(matches!(waits.ended().await, Ended::Cancelled));
-    let status = runs(&["status"], &world.commands).await.unwrap().text;
-    assert!(!status.contains("blocked"), "{status}");
-
-    // One that has gone since is woken without haste, and finds nothing.
-    session.leave().await;
-    let again = world.ask(sudo()).await;
-    let mut session = world.way.connect(&PHONE).await.unwrap();
-    session.fetch().await;
-    reaches(&mut again.status(), Status::Reached).await;
-    session.leave().await;
-    sleep(Duration::from_millis(300)).await;
-    let before = world.relay.pushes.lock().unwrap().len();
-    world.says(&unblock).await;
-    let pushes = world.relay.pushed(before + 1).await;
-    assert!(!pushes[before].is_urgent);
-    let mut session = world.way.connect(&PHONE).await.unwrap();
-    assert!(session.list().await.is_empty());
-}
-
 /// The old one is lost, and then even its file is damaged.
 async fn a_phone_replaces_the_backup_password(kind: Kind) {
     let Sample {
@@ -799,7 +723,7 @@ async fn a_phone_replaces_the_backup_password(kind: Kind) {
                     let answer = shows.approve_with(&PHONE, "lamp river");
                     (answer, Outcome::Refused, "too weak")
                 }
-                _ => (shows.deny(false), Outcome::Denied, "Failed: denied."),
+                _ => (shows.deny(), Outcome::Denied, "Failed: denied."),
             };
             assert_eq!(session.answer(answer).await, outcome);
             let text = world.stands(Exit::Failed, why).await;

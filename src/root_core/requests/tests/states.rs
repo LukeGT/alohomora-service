@@ -584,10 +584,10 @@ fn five_new_requests_a_minute_whatever_became_of_them() {
         let request = run.ask();
         run.end(request, Outcome::Cancelled);
     }
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany));
     assert!(run.ask_of(BOB, &[PHONE]).is_ok());
     run.until(59);
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany));
     run.until(60);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 
@@ -597,7 +597,7 @@ fn five_new_requests_a_minute_whatever_became_of_them() {
     };
     let mut run = Run::with(settings);
     run.ask();
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany));
 }
 
 #[test]
@@ -611,9 +611,9 @@ fn ten_requests_of_a_user_and_thirty_in_all_may_wait() {
         for _ in 0..10 {
             run.ask_of(uid, &[PHONE]).unwrap();
         }
-        assert_eq!(run.ask_of(uid, &[PHONE]), Err(TooMany::Requests));
+        assert_eq!(run.ask_of(uid, &[PHONE]), Err(TooMany));
     }
-    assert_eq!(run.ask_of(3, &[PHONE]), Err(TooMany::Requests));
+    assert_eq!(run.ask_of(3, &[PHONE]), Err(TooMany));
 }
 
 #[test]
@@ -631,38 +631,6 @@ fn denials_never_block_anybody_however_many_there_are() {
     assert_eq!(run.outcomes().len(), 100);
 }
 
-fn blocked_until(time: u64) -> TooMany {
-    let until = at(time);
-    TooMany::Blocked { uid: ALICE, until }
-}
-
-#[test]
-fn a_block_holds_at_once_until_root_ends_it() {
-    let mut run = Run::new();
-    let (other, denied) = (run.ask(), run.ask());
-    run.step(Event::DeniedAndBlocked(denied, PHONE));
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(blocked_until(10 * MINUTE)));
-    let blocked: Vec<_> = run.state.blocked(at(0)).collect();
-    assert_eq!(blocked, [(ALICE, at(10 * MINUTE))]);
-    assert!(run.ask_of(BOB, &[PHONE]).is_ok());
-    assert_eq!(run.outcomes(), [(0, Outcome::Denied)]);
-    assert_eq!(run.state.waiting_of(ALICE), 1);
-    run.step(Event::Unblock(ALICE));
-    assert_eq!(run.state.waiting_of(ALICE), 0);
-    assert_eq!(run.state.blocked(at(0)).count(), 0);
-    assert_eq!(run.outcomes()[1..], [(0, Outcome::Cancelled)]);
-    assert!(run.state.prepared(other).is_none());
-    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
-
-    // By itself after ten minutes.
-    let denied = run.ask();
-    run.step(Event::DeniedAndBlocked(denied, PHONE));
-    run.until(10 * MINUTE - 1);
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(blocked_until(10 * MINUTE)));
-    run.until(10 * MINUTE);
-    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
-}
-
 #[test]
 fn only_the_first_end_counts() {
     let mut run = Run::new();
@@ -673,9 +641,6 @@ fn only_the_first_end_counts() {
     }
     run.until(2 * HOUR);
     assert_eq!(run.outcomes(), [(0, Outcome::Approved)]);
-    // And a block that came too late blocks nobody.
-    run.step(Event::DeniedAndBlocked(request, PHONE));
-    assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 }
 
 #[test]
@@ -906,14 +871,14 @@ fn as_many_come_back_as_can_wait() {
     }
     // They fill the user's places for new ones.
     run.end(new, Outcome::Cancelled);
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Requests));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany));
     run.end(run.state.newest(), Outcome::Cancelled);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 
     // Whatever became of them, no more come back, however long this takes.
-    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany));
     run.until(50 + HOUR);
-    assert_eq!(run.state.may_return(ALICE), Err(TooMany::Requests));
+    assert_eq!(run.state.may_return(ALICE), Err(TooMany));
     for uid in [BOB, BOB + 1] {
         for _ in 0..10 {
             assert_eq!(run.state.may_return(uid), Ok(()));
@@ -929,7 +894,7 @@ fn as_many_come_back_as_can_wait() {
             });
         }
     }
-    assert_eq!(run.state.may_return(BOB + 2), Err(TooMany::Requests));
+    assert_eq!(run.state.may_return(BOB + 2), Err(TooMany));
 }
 
 #[test]
@@ -1096,8 +1061,7 @@ fn what_is_being_stored_ends_only_with_that() {
     // It waits for no answer any more, and nothing takes it back.
     assert_eq!(run.state.waiting(at(run.now)).count(), 0);
     run.end(request, Outcome::Cancelled);
-    run.step(Event::DeniedAndBlocked(request, TABLET));
-    run.step(Event::Unblock(ALICE));
+    run.step(Event::Ended(request, Outcome::Denied, Some(TABLET)));
     run.step(Event::Gone(tablet));
     run.until(2 * HOUR);
     // Not even that the core stops.

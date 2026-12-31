@@ -607,10 +607,7 @@ async fn two_programs_that_want_the_same(kind: Kind) {
         Outcome::Approved
     );
     assert_eq!(first.ends().await, found("secret value one"));
-    assert_eq!(
-        answer(&mut session, denied.deny(false)).await,
-        Outcome::Denied
-    );
+    assert_eq!(answer(&mut session, denied.deny()).await, Outcome::Denied);
     assert_eq!(second.ends().await, nothing());
 }
 
@@ -630,10 +627,7 @@ async fn a_denial_and_the_hour_end_it(kind: Kind) {
     let mut session = connect(&programs.world).await;
     let shown = [asked(&mut session).await, asked(&mut session).await];
     for shows in shown {
-        assert_eq!(
-            answer(&mut session, shows.deny(false)).await,
-            Outcome::Denied
-        );
+        assert_eq!(answer(&mut session, shows.deny()).await, Outcome::Denied);
     }
     for tool in tools {
         let end = tool.ends().await;
@@ -701,7 +695,7 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
             let shows = asked(session).await;
             let why = match is_denied {
                 true => {
-                    assert_eq!(answer(session, shows.deny(false)).await, Outcome::Denied);
+                    assert_eq!(answer(session, shows.deny()).await, Outcome::Denied);
                     "denied"
                 }
                 false => {
@@ -1374,7 +1368,7 @@ async fn labels_change_only_with_an_approval(kind: Kind) {
         };
         assert_eq!(shown_label(change.before.as_ref().unwrap()), "one");
         assert_eq!(shown_label(change.after.as_ref().unwrap()), "npm token");
-        assert_eq!(answer(&mut phone, shows.deny(false)).await, Outcome::Denied);
+        assert_eq!(answer(&mut phone, shows.deny()).await, Outcome::Denied);
         phone
     };
     let (changed, mut phone) = tokio::join!(label(item.clone(), ITEM, "npm token"), denies);
@@ -1708,7 +1702,7 @@ impl Programs {
                         session
                             .say(match is_approved {
                                 true => shows.approve(&PHONE),
-                                false => shows.deny(false),
+                                false => shows.deny(),
                             })
                             .await;
                         asked.push(shows.request.action.unwrap());

@@ -432,53 +432,6 @@ def too_many_guesses():
     equal(sudo.ends(), 0)
 
 
-def blocked_until_root_ends_it():
-    told = re.compile(r'Alohomora: blocked until \d\d:\d\d \S+ \("Deny and block" on your phone\), or until you run '
-                      r'"sudo alohomora unblock"(.*)')
-    status = lambda: subprocess.run(["alohomora", "status"], text=True, capture_output=True).stdout
-    for password in (PASSWORD, BACKUP):
-        # It may ask five times in a minute.
-        run("systemctl", "restart", "alohomora-core.service")
-        # The phone shows this one, and denies the next.
-        the_phone("hold")
-        waiting = Sudo("sudo -n id -u")
-        shown = waiting.request()
-        the_phone("away")
-        blocked = Sudo("sudo id -u")
-        time.sleep(1)
-        the_phone("hold")
-        wait_until(lambda: len(events("request", blocked.since)) == 2, "both requests")
-        the_phone("block")
-        blocked.shows("denied. Use your password")
-        interrupted(blocked)
-        # The other one is not to be denied too.
-        the_phone("hold")
-        refused = Sudo("sudo -n id -u")
-        assert refused.ends() != 0
-        equal(told.search(refused.shown)[1].strip(), "")
-        said = status()
-        assert re.search(r"requests of tester are blocked until .*unblock --user tester", said), said
-        print("    |", said.splitlines()[-1])
-
-        sudo = Sudo("sudo alohomora unblock")
-        sudo.shows("Alohomora: asking your phone.")
-        wait_until(lambda: sudo.read() and "backup password." in sudo.shown, "why it is not asked")
-        said = told.search(sudo.shown)
-        print("    |", said[0].strip())
-        equal(said[1].strip(), ". Use your password or backup password.")
-        sudo.asks()
-        sudo.types(password + "\n")
-        equal(sudo.ends(), 0)
-        print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()))
-        assert "Requests of tester can reach your phone again. 1 waiting request was cancelled." in sudo.shown
-        assert waiting.ends() != 0 and "Alohomora: cancelled" in waiting.shown, waiting.shown
-        equal(sudo.outcome(shown), "CANCELLED")
-        assert "blocked" not in status()
-        the_phone("approve")
-        equal(Sudo("sudo id -u").ends(), 0)
-    nothing_is_left()
-
-
 def the_command_beside_sudo():
     """A request for a new backup password ends with the core, and sudo's goes on, under the same id."""
     the_phone("away")
@@ -720,7 +673,7 @@ def stopped_for_good():
 
 TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
-    either_password, too_many_guesses, blocked_until_root_ends_it, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
+    either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
     the_command_as_typed, the_command_beside_sudo,
     without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
     ends_with_sudo, a_helper_that_hangs, a_daemon_that_hangs, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,

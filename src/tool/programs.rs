@@ -316,16 +316,15 @@ fn apply() -> Result<(), ToolError> {
 
 /// Somebody whose programs may ask. **What is in their home directory or on their bus is only touched as
 /// that user**, so that a link they made leads nowhere they could not go themselves.
-pub(super) struct Account {
-    pub(super) name: String,
-    pub(super) uid: u32,
+struct Account {
+    uid: u32,
     group: u32,
     home: String,
 }
 
 impl Account {
     /// By name or number.
-    pub(super) fn of(user: &str) -> Result<Self, ToolError> {
+    fn of(user: &str) -> Result<Self, ToolError> {
         let entry = output_of("getent", &["passwd", "--", user])?;
         let entry = String::from_utf8_lossy(&entry).into_owned();
         Self::from_entry(entry.trim_end()).ok_or(ToolError::OutOfPlace)
@@ -333,11 +332,10 @@ impl Account {
 
     fn from_entry(entry: &str) -> Option<Self> {
         let fields: Vec<_> = entry.split(':').collect();
-        let [name, _, uid, group, _, home, _] = fields[..] else {
+        let [_, _, uid, group, _, home, _] = fields[..] else {
             return None;
         };
         Some(Self {
-            name: name.to_owned(),
             uid: uid.parse().ok()?,
             group: group.parse().ok()?,
             home: home.to_owned(),

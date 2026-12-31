@@ -194,7 +194,7 @@ pub enum Refusal {
     NotFound,
     /// Alohomora has no device yet that could approve anything.
     NotSetUp,
-    /// By the user, or because the user has blocked requests, or because nobody answered. Why, for the user.
+    /// By the user, or because there were too many requests, or because nobody answered. Why, for the user.
     NotApproved(String),
     /// Anything else. **It never means that something is not there.**
     Failed(String),

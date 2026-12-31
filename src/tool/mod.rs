@@ -26,17 +26,15 @@ mod terminal;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{io, path::Path, process::Command as Program, time::Duration};
+use std::{io, path::Path, process::Command as Program};
 
 use argh::FromArgs;
 use tokio::net::UnixStream;
 
-use self::programs::Account;
 pub use self::terminal::Console;
 use crate::{
     control::{
-        self, Ask, Blocked, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Typed,
-        Waiting,
+        self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Typed, Waiting,
     },
     root_core::{
         ids::DeviceId,
@@ -63,7 +61,6 @@ enum Command {
     Devices(ListDevices),
     Revoke(Revoke),
     Approve(Approve),
-    Unblock(Unblock),
     Sudo(sudo_switch::SudoCommand),
     Programs(programs::ProgramsCommand),
     Doctor(Doctor),
@@ -142,16 +139,6 @@ struct Approve {
     /// the start of the request's id, as the list shows it
     #[argh(positional)]
     request: Option<String>,
-}
-
-/// End a "Deny and block" now, so that sudo and programs can ask your phone again. It also cancels all
-/// requests of that user that wait.
-#[derive(FromArgs)]
-#[argh(subcommand, name = "unblock")]
-struct Unblock {
-    /// whose requests (default: who ran this with sudo)
-    #[argh(option)]
-    user: Option<String>,
 }
 
 /// Why the command failed. The text is for the user.
@@ -323,7 +310,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
             .await
             .map(Into::into),
         Command::Code(Code { digits }) => code(&mut core, console, &digits).await.map(Into::into),
-        Command::Status(AskStatus {}) => status(&mut core, console).await,
+        Command::Status(AskStatus {}) => status(&mut core).await,
         Command::BackupPassword(NewPassword {}) => {
             core.ask(&Ask::NewPassword).await?;
             Ok(format!(
@@ -337,10 +324,6 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
         Command::Approve(Approve { request: None }) => requests(&mut core).await,
         Command::Approve(Approve { request: Some(id) }) => {
             approve(&mut core, console, &id).await.map(Into::into)
-        }
-        Command::Unblock(Unblock { user }) => {
-            let user = user.as_ref().or(console.caller.as_ref());
-            unblock(&mut core, user).await.map(Into::into)
         }
     }
 }
@@ -460,13 +443,12 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
 }
 
 /// The first line says it all. What follows is only there if something needs to be known.
-async fn status(core: &mut Core, console: &Console) -> Result<Said, ToolError> {
+async fn status(core: &mut Core) -> Result<Said, ToolError> {
     let asks = matches!(
         sudo_switch::state(),
         Ok(sudo_switch::State::On | sudo_switch::State::Trial)
     );
     let mut said = how_far(core, asks).await?;
-    said.text += &blocks(core, console).await?;
     said.text += &about_sudo();
     // Not a reason to say nothing of the rest.
     match programs::warning() {
@@ -701,73 +683,6 @@ fn short(id: &DeviceId) -> String {
 fn own_name() -> String {
     let name = rustix::system::uname().nodename().to_owned();
     name.to_string_lossy().into_owned()
-}
-
-// ---- Blocks ----
-
-/// Whose requests are refused after a "Deny and block".
-async fn blocks(core: &mut Core, console: &Console) -> Result<String, ToolError> {
-    let Reply::Blocked(blocked) = core.ask(&Ask::Blocked).await? else {
-        return Err(ToolError::OutOfPlace);
-    };
-    let lines = blocked.iter().map(|Blocked { uid, until }| {
-        // Without an account, its number does.
-        let user = Account::of(&uid.to_string()).map_or_else(|_| uid.to_string(), |user| user.name);
-        let command = match console.caller.as_ref() == Some(&user) {
-            true => "sudo alohomora unblock".to_owned(),
-            false => format!(
-                "sudo alohomora unblock --user {}",
-                show::escape(user.as_bytes())
-            ),
-        };
-        format!(
-            "\nWarning: requests of {} are {}.",
-            show::escape(user.as_bytes()),
-            wording::blocked(Duration::from_secs(*until), &command)
-        )
-    });
-    Ok(lines.collect())
-}
-
-async fn unblock(core: &mut Core, user: Option<&String>) -> Result<String, ToolError> {
-    let user = user.ok_or_else(|| {
-        failed("Say whose requests are blocked: sudo alohomora unblock --user <name>")
-    })?;
-    let name = show::escape(user.as_bytes());
-    let uid = match user.parse() {
-        // The account may be gone.
-        Ok(uid) => uid,
-        Err(_) => {
-            let account = Account::of(user);
-            let none = |_| {
-                failed(format!(
-                    "There is no user called \"{name}\". Nothing was done."
-                ))
-            };
-            account.map_err(none)?.uid
-        }
-    };
-    let Reply::Unblocked {
-        was_blocked,
-        cancelled,
-    } = core.ask(&Ask::Unblock { uid }).await?
-    else {
-        return Err(ToolError::OutOfPlace);
-    };
-    Ok(about_unblocked(&name, was_blocked, cancelled))
-}
-
-fn about_unblocked(name: &str, was_blocked: bool, cancelled: usize) -> String {
-    let block = match was_blocked {
-        true => format!("Requests of {name} can reach your phone again."),
-        false => format!("Requests of {name} were not blocked."),
-    };
-    let requests = match cancelled {
-        0 => "No request was waiting.".to_owned(),
-        1 => "1 waiting request was cancelled.".to_owned(),
-        _ => format!("{cancelled} waiting requests were cancelled."),
-    };
-    format!("{block} {requests}")
 }
 
 // ---- Phones ----
