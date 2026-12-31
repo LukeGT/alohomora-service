@@ -147,6 +147,13 @@ def setting_up():
     said = says("does not ask your phone", "doctor", status=1)
     equal(wrong_in(said), ["Relay"])
     sudo_is_as_before()
+    # Once it is on, that is not what to do next.
+    turned_on("--without-linux-password")
+    said = says("Done: the phone", "status")
+    assert "sudo on" not in said, said
+    equal(Sudo("sudo alohomora sudo off", user=CLOUD).ends(), 0)
+    assert "sudo alohomora sudo on" in says("Done: the phone", "status")
+    sudo_is_as_before()
 
 
 def what_is_in_the_way_is_said():
@@ -187,9 +194,6 @@ def the_phone_turns_it_on():
     print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()[1:]))
     equal(wrong_in(sudo.shown), ["Relay"])
     assert "sudo: asks your phone" in sudo.shown, sudo.shown
-    # There is nothing to do next.
-    said = says("Done: the phone", "status")
-    assert "sudo on" not in said, said
 
 
 def denied():
