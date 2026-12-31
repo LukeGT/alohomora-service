@@ -72,13 +72,19 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --check
       - name: shellcheck
-        run: shellcheck pam/*.sh pam/sudo-alohomora-auth systemd/protocol-v2/*.sh
+        run: >
+          shellcheck pam/*.sh pam/sudo-alohomora-auth packaging/*.sh
+          packaging/postinst packaging/prerm packaging/postrm tests/vm/*.sh
+
+  package:
+    name: package
+    uses: ./.github/workflows/package.yml
 
   # Single stable name for the branch ruleset to require.
   check:
     name: check
     if: always()
-    needs: [test, lint]
+    needs: [test, lint, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

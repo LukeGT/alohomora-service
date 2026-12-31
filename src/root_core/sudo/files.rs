@@ -29,8 +29,14 @@ use sha2::{Digest, Sha256};
 const MOST_READ: u64 = 16 * 1024 * 1024;
 /// As much of the first line of a script as Linux reads.
 const FIRST_LINE: u64 = 256;
+/// In Linux, for the name of a file and for a path with the zero at its end.
+const LONGEST_NAME: usize = 255;
+const LONGEST_PATH: usize = 4096;
 /// As many as Linux follows.
 const MOST_LINKS: usize = 40;
+/// How often a file is opened again because something was renamed or mounted at the same time. Anybody
+/// can cause that by renaming files of their own all the time.
+const MOST_TRIES: usize = 10_000;
 /// File systems that keep the owners and modes that this machine gave them: ext, XFS, Btrfs, tmpfs,
 /// overlayfs, SquashFS, ZFS, F2FS, EROFS and bcachefs. FUSE is not one: any user can make one that says
 /// that its files are root's.
@@ -57,6 +63,8 @@ pub struct Root {
     /// Whether only root can change what is in a directory, by its real path. This lives no longer
     /// than reading one process, and there can be thousands of files in the same directory.
     closed: RefCell<HashMap<PathBuf, bool>>,
+    /// [`MOST_TRIES`], but for tests.
+    tries: usize,
 }
 
 /// One version of a file. If anything about it differs, it is another one.
@@ -109,6 +117,7 @@ impl Root {
             directory,
             owner,
             closed: RefCell::default(),
+            tries: MOST_TRIES,
         })
     }
 
@@ -120,9 +129,9 @@ impl Root {
         // Without the last, `/dev/stdin` would be the core's own.
         let resolve = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
         let flags = OFlags::PATH | OFlags::CLOEXEC | more;
-        for _ in 0..8 {
+        for _ in 0..self.tries {
             match fs::openat2(&self.directory, path, flags, Mode::empty(), resolve) {
-                // Something was renamed at the same time.
+                // Something was renamed at the same time, anywhere on the machine.
                 Err(Errno::AGAIN) => {}
                 opened => return Ok(opened?),
             }
@@ -145,20 +154,27 @@ impl Root {
         Ok(Path::new("/").join(inside))
     }
 
-    pub fn is_executable(&self, path: &Path) -> bool {
-        let stat = self.stat(path);
-        stat.is_ok_and(|stat| is_file(&stat) && stat.st_mode & 0o111 != 0)
+    /// An error if that cannot be told.
+    fn is_executable(&self, path: &Path) -> io::Result<bool> {
+        match self.stat(path) {
+            Ok(stat) => Ok(is_file(&stat) && stat.st_mode & 0o111 != 0),
+            Err(error) if names_nothing(&error, path) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
-    /// `None` if there is no such regular file now. `path` is absolute.
+    /// `None` if there is no such regular file now. **If that cannot be told, it is an uncertain one**, or
+    /// whoever keeps this from looking at a file could hide it. `path` is absolute.
     pub fn find(&self, path: &Path) -> Option<Found> {
-        self.look(path)
-            .map(|(real, _, _)| self.found(path, Some(real)))
+        match self.look(path) {
+            Ok(seen) => seen.map(|(real, _, _)| self.found(path, Some(real))),
+            Err(_) => Some(self.found(path, None)),
+        }
     }
 
     /// The same for one that will run, also if it is not there. It can still be made.
     pub fn find_running(&self, path: &Path, budget: &mut Budget) -> Running {
-        let Some((real, file, stat)) = self.look(path) else {
+        let Ok(Some((real, file, stat))) = self.look(path) else {
             return Running {
                 file: self.found(path, None),
                 version: None,
@@ -200,11 +216,17 @@ impl Root {
         }
     }
 
-    fn look(&self, path: &Path) -> Option<(PathBuf, OwnedFd, Stat)> {
-        let file = self.open(path).ok()?;
-        let stat = fs::fstat(&file).ok()?;
-        let real = self.path_in(&file).ok()?;
-        is_file(&stat).then_some((real, file, stat))
+    /// `None` if it is certain that there is no regular file.
+    fn look(&self, path: &Path) -> io::Result<Option<(PathBuf, OwnedFd, Stat)>> {
+        let file = match self.open(path) {
+            Err(error) if names_nothing(&error, path) => return Ok(None),
+            file => file?,
+        };
+        let stat = fs::fstat(&file)?;
+        if !is_file(&stat) {
+            return Ok(None);
+        }
+        Ok(Some((self.path_in(&file)?, file, stat)))
     }
 
     /// Which directory this is, whatever its name.
@@ -298,6 +320,24 @@ impl Root {
     }
 }
 
+/// Whether an error says that nothing has this path.
+fn names_nothing(error: &io::Error, path: &Path) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => true,
+        // A name can be too long for any file, as a text among the arguments often is. A whole path can only be
+        // too long from here: the command may start in a directory further down.
+        _ if error.raw_os_error() == Some(Errno::NAMETOOLONG.raw_os_error()) => {
+            path.iter().any(|name| name.len() > LONGEST_NAME)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a program could open something by this argument. Linux takes no longer paths.
+pub fn can_be_a_path(argument: &[u8]) -> bool {
+    argument.len() < LONGEST_PATH
+}
+
 /// The parts of a path, the first of them last.
 fn steps(path: &Path) -> Vec<PathBuf> {
     let parts = path.components().rev().filter_map(|part| match part {
@@ -376,15 +416,17 @@ pub fn resolve(root: &Root, command: &[u8], working: &Path, path: Option<&str>) 
                 .split(':')
                 .map(|directory| Path::new(directory).join(name));
             candidates.find(|candidate| {
-                is_certain &= root.is_certain(candidate);
-                candidate.is_absolute() && root.is_executable(candidate)
+                let is_executable = root.is_executable(candidate);
+                // If this one may be there, a later one is not certain.
+                is_certain &= root.is_certain(candidate) && is_executable.is_ok();
+                candidate.is_absolute() && is_executable.unwrap_or(false)
             })
         })
     };
     let resolved = found.and_then(|found| {
         let directory = root.canonical(found.parent()?).ok()?;
         let resolved = directory.join(found.file_name()?);
-        root.look(&resolved).map(|_| resolved)
+        root.look(&resolved).ok()?.map(|_| resolved)
     });
     Program {
         is_certain: is_certain && resolved.is_some(),
@@ -451,9 +493,38 @@ mod tests {
         let directory = TempDir::new();
         assert!(find(directory.path()).is_none());
         assert!(find(Path::new("/dev/null")).is_none());
-        // This would be the core's own input.
-        assert!(find(Path::new("/dev/stdin")).is_none());
+        // The core's own input is not taken for it.
+        let input = find(Path::new("/dev/stdin")).unwrap();
+        assert_eq!((input.path, input.is_certain), ("/dev/stdin".into(), false));
         assert!(find(&directory.path().join("nothing")).is_none());
+    }
+
+    /// Whoever keeps this from looking at a file must not hide it by that.
+    #[test]
+    fn a_file_that_cannot_be_looked_at_is_uncertain() {
+        let directory = TempDir::new();
+        let place = directory.path().canonicalize().unwrap();
+        let own = own();
+        let is_shown = |root: &Root, path: &Path| {
+            let found = root.find(path);
+            found.is_some_and(|found| !found.is_certain && found.path == path)
+        };
+        // Files are renamed all the time, so that no path is ever followed to its end.
+        let mut busy = Root::of(std::process::id()).unwrap();
+        busy.tries = 0;
+        std::fs::write(place.join("file"), "").unwrap();
+        assert!(is_shown(&busy, &place.join("file")));
+        // Links in a circle can be put right after this.
+        symlink("b", place.join("a")).unwrap();
+        symlink("a", place.join("b")).unwrap();
+        assert!(is_shown(&own, &place.join("a")));
+        // A path that is too long from the root, but not from the directory of the command.
+        let deep = place.join(format!("{}file", "../".repeat(1500)));
+        assert!(is_shown(&own, &deep));
+        // Where nothing is, there is nothing to show.
+        assert_eq!(own.find(&place.join("nothing")), None);
+        assert_eq!(own.find(&place.join("file/below")), None);
+        assert_eq!(own.find(&place.join("a text ".repeat(100))), None);
     }
 
     #[test]

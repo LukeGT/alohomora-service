@@ -2,6 +2,8 @@
 # one besides root that can connect, and the core accepts nobody else.
 [Unit]
 Description=Alohomora: socket of the root core for the network process
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
 
 [Socket]
 ListenStream=/run/alohomora-network.sock

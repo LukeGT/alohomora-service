@@ -24,8 +24,8 @@ use crate::{
         tests::support::*,
     },
     tool::{
-        tests::{runs, runs_as, runs_with},
-        Exit, Said,
+        tests::{runs, runs_with},
+        Exit,
     },
 };
 
@@ -92,9 +92,17 @@ impl World {
         panic!("no {text:?}, but: {last}");
     }
 
-    /// The link that the command prints.
+    /// The link that the command prints. The network process may still be on its way to the core.
     pub(super) async fn link(&self, words: &[&str]) -> String {
-        link_in(&self.says(words).await)
+        for _ in 0..100 {
+            match runs(words, &self.commands).await {
+                Err(error) if error.to_string().contains("is not running. Try again") => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                said => return link_in(&said.unwrap_or_else(|error| panic!("{error}")).text),
+            }
+        }
+        panic!("the network process does not come");
     }
 
     /// The host may still be on its way to the relay, for which a phone waits.
@@ -299,14 +307,7 @@ async fn setting_up_pairs_the_first_phone(kind: Kind) {
     assert!(world.opens(NEW_PASSWORD) && world.opens("  LAMP river cloud basket window pencil"));
     can_approve(&world, &phone).await;
 
-    let rules = "User alice may run the following commands on host:\n    (ALL) NOPASSWD: ALL";
-    let said = runs_as(Some(rules), "", &["status"], &world.commands).await;
-    let Said { text, exit } = said.unwrap();
-    print("sudo alohomora status", &text);
-    assert!(text.contains("Warning: alice can run sudo without a password"));
-    assert!(text.contains("  (ALL) NOPASSWD: ALL\n") && exit == Exit::Done);
-    let said = runs_as(Some("nothing"), "", &["status"], &world.commands).await;
-    assert_eq!(said.unwrap().text.lines().count(), 2);
+    assert!(text.ends_with("\nNext, let sudo ask your phone: sudo alohomora sudo on"));
 
     world.fails(&["setup"], "set up already").await;
     let list = world.says(&["devices"]).await;
@@ -666,7 +667,7 @@ async fn the_backup_password_approves_a_request(kind: Kind) {
         .unwrap();
     assert!(matches!(
         command.ended().await,
-        Ended::Approved(Approval::Decision)
+        Ended::Approved(Approval::DecisionByPassword)
     ));
     // The phone hears who it was.
     let settled = session.settled().await;

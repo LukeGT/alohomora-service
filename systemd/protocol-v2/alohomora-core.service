@@ -1,6 +1,8 @@
 # The root core: it holds every key and has no network. The network process is a separate unit.
 [Unit]
 Description=Alohomora root core
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
 Requires=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
 After=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
 # Not Requires=: the core works without it.
@@ -10,11 +12,13 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 Sockets=alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket
-ExecStart=/usr/local/lib/alohomora/alohomora-core
+ExecStart=/usr/lib/alohomora/alohomora-core
 Restart=on-failure
 RestartSec=3
 WatchdogSec=60
-Environment=ALOHOMORA_RELAY=relay.invalid ALOHOMORA_LINK_HOST=link.invalid
+# The defaults. The file, if it is there, changes them.
+Environment=ALOHOMORA_RELAY=alohomora.lukegt.com ALOHOMORA_LINK_HOST=alohomora.lukegt.com
+EnvironmentFile=-/etc/alohomora.conf
 StateDirectory=alohomora
 StateDirectoryMode=0700
 # For the socket of the `alohomora` command. Only root can reach it.

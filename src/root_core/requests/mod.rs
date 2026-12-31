@@ -134,7 +134,10 @@ pub enum NotAsked {
 pub enum Approval {
     /// The master key. Dropping it wipes it.
     Release(MasterKey),
+    /// By a phone.
     Decision,
+    /// With the backup password, which says nothing of the phones.
+    DecisionByPassword,
     /// It is strong enough.
     NewPassword(MasterKey, Passphrase),
 }
@@ -596,7 +599,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let found = self.state.waiting(BootTime::now()).find(is_it);
         let approval = match found.map(|(_, waiting)| (waiting, waiting.prepared.kind)) {
             Some((waiting, Kind::Release)) => waiting.second_check(Approval::Release(master)),
-            Some((waiting, Kind::Decision)) => waiting.second_check(Approval::Decision),
+            Some((waiting, Kind::Decision)) => waiting.second_check(Approval::DecisionByPassword),
             // The last is not one of those that are listed.
             None | Some((_, Kind::NewPassword)) => {
                 let _ = reply.send(Settlement::NotWaiting);

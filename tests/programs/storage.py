@@ -2,8 +2,10 @@
 
     python3 -I storage.py dh|plain
     python3 -I storage.py store|store-locked
+    python3 -I storage.py read SERVICE
 
-The second only stores one secret, after an unlock as the library wants it, or without one.
+The second only stores one secret, after an unlock as the library wants it, or without one. The third unlocks an
+item, waits for a line, and then reads it.
 
 The session bus has to be the test's own. Each step that needs an approval waits for it.
 """
@@ -45,6 +47,13 @@ def unlocked(thing):
 
 connection = secretstorage.dbus_init()
 default = secretstorage.get_default_collection(connection)
+if sys.argv[1] == "read":
+    [found] = secretstorage.search_items(connection, {"service": sys.argv[2]})
+    assert not found.unlock()
+    print("unlocked", flush=True)
+    sys.stdin.readline()
+    print(found.get_secret())
+    sys.exit()
 if sys.argv[1].startswith("store"):
     if sys.argv[1] == "store":
         default.unlock()

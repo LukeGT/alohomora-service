@@ -37,7 +37,7 @@ use crate::{
         },
         tests::support::{Sample, PASSPHRASE, PHONE},
     },
-    sudo_helper::{check_password, run, Patience},
+    sudo_helper::{check_password, run, Life, Patience},
     sudo_socket::{End, ToHelper},
     test_support::TempDir,
 };
@@ -76,7 +76,12 @@ fn act_as_the_helper() {
     };
     let terminal = std::env::var_os("PAM_TTY").map(PathBuf::from);
     let socket = std::env::var_os(SOCKET).unwrap();
-    std::process::exit(i32::from(!run(socket.into(), terminal, patience)));
+    std::process::exit(i32::from(!run(
+        socket.into(),
+        terminal,
+        patience,
+        &Life::default(),
+    )));
 }
 
 #[test]
@@ -84,7 +89,7 @@ fn act_as_the_helper() {
 fn act_as_the_password_check() {
     let terminal = std::env::var_os("PAM_TTY").map(PathBuf::from);
     let socket = std::env::var_os(SOCKET).unwrap();
-    let is_approved = check_password(socket.as_ref(), terminal);
+    let is_approved = check_password(socket.as_ref(), terminal, &Life::default());
     std::process::exit(i32::from(!is_approved));
 }
 

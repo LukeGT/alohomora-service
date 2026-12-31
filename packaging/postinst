@@ -1,0 +1,41 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = triggered ]; then
+    # Another package has brought sudo's PAM files, maybe without our lines.
+    alohomora sudo repair || echo "alohomora: could not repair sudo's files. Run: sudo alohomora doctor" >&2
+    exit 0
+fi
+
+# $2 is the version before this one, or empty the first time.
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-remove ]; then
+    systemd-sysusers alohomora.conf
+    # As debhelper does it: enabled once, and then it is up to the administrator.
+    # shellcheck disable=SC2043
+    for unit in @UNITS@; do
+        deb-systemd-helper unmask "$unit" >/dev/null
+        if deb-systemd-helper --quiet was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null
+        else
+            deb-systemd-helper update-state "$unit" >/dev/null
+        fi
+    done
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl restart alohomora-check.path
+        # Before a setup there is no store, and these do nothing. A sudo that waits for a phone goes on
+        # after the restart. The core starts its sockets too.
+        if systemctl restart alohomora-core.service; then
+            # It can wait for the core for a while. Without it, passwords still work.
+            systemctl restart --no-block alohomora-network.service
+            # There are none if no program may ask.
+            systemctl try-restart --no-block 'alohomora-programs@*.service'
+            # Its lines in sudo's files may be another version's.
+            alohomora sudo repair --upgrade >&2 || true
+        else
+            echo "alohomora: the service does not start. See: journalctl -u alohomora-core -n 20" >&2
+            # Somebody without a Linux password would have no sudo at all now.
+            alohomora sudo off >&2
+        fi
+    fi
+fi

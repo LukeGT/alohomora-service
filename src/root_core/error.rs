@@ -14,6 +14,10 @@ pub enum StoreError {
     Io(#[from] io::Error),
     #[error("{path}: {cause}")]
     File { path: String, cause: io::Error },
+    /// The disk failed once something had been changed already. That counts now, but may not after a
+    /// power cut, so it is not certain either way.
+    #[error("the disk failed after the change had begun, so it may have been done: {0}")]
+    MayBeDone(Box<StoreError>),
     #[error("the operating system gave no random bytes")]
     Random,
     #[error("no locked memory for a key: {0}")]
@@ -131,6 +135,15 @@ pub enum StoreError {
     Unconfirmed(io::Error),
     #[error("the store is closed, and has to be opened again")]
     Closed,
+}
+
+impl StoreError {
+    pub(super) fn may_be_done(self) -> Self {
+        match self {
+            Self::MayBeDone(_) => self,
+            cause => Self::MayBeDone(Box::new(cause)),
+        }
+    }
 }
 
 fn list(problems: &[Problem]) -> String {

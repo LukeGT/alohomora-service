@@ -772,7 +772,9 @@ async fn only_the_user_that_the_core_runs_as_can_run_commands() {
         let stream = UnixStream::connect(&path).await;
         std::fs::remove_file(&path).unwrap();
         let pairing = host.pairing.clone();
-        let core = tokio::spawn(async move { commands::serve(&listener, user, pairing).await });
+        let core = tokio::spawn(async move {
+            commands::serve(&listener, user, pairing, Default::default()).await
+        });
         let (mut reader, mut writer) = stream.unwrap().into_split();
         let _ = control::write(&mut writer, &Ask::Devices).await;
         let reply = timeout(Duration::from_secs(10), control::read::<Reply>(&mut reader)).await;

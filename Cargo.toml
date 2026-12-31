@@ -90,10 +90,10 @@ sysinfo = { version = "0.38.0", default-features = false, features = ["system"] 
 thiserror = "2.0.12"
 tokio = { version = "1.38.1", features = ["fs", "io-util", "rt", "rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
 zeroize = { version = "1", features = ["serde"] }
-uuid = { version = "1.11.0", features = ["v4"] }
+uuid = { version = "1.11.0", features = ["serde", "v4"] }
 zbus = { version = "4.3.1", default-features = false, features = ["tokio"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
-rustix = { version = "1", default-features = false, features = ["event", "fs", "mm", "net", "process", "std", "system", "termios", "time"] }
+rustix = { version = "1", default-features = false, features = ["event", "fs", "mm", "net", "pipe", "process", "std", "system", "termios", "thread", "time"] }
 alohomora-protocol = { version = "0.0.0", path = "protocol/rust" }
 bytes = "1"
 prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }

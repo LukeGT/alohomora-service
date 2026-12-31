@@ -1,4 +1,4 @@
-# For Protocol v2. NOT INSTALLED BY ANYTHING YET. It goes into /etc/sudoers.d.
+# Written by `sudo alohomora sudo on`. `sudo alohomora sudo off` deletes this file.
 
 # Every sudo is approved by itself: nothing is remembered for the next one.
 Defaults timestamp_timeout=0

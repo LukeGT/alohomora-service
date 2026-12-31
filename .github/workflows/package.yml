@@ -1,0 +1,117 @@
+# Builds the .deb for both architectures, and tries it on every distribution that it is meant for. It needs no
+# secrets. CI and the release both use this.
+name: Package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    # The oldest distribution that it is meant for, because of glibc.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          cargo build --release --bins
+          packaging/build-deb.sh target/release dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alohomora_${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+      # This machine is thrown away too, and the only one with arm64.
+      - name: Install, set up and remove
+        run: tests/vm/smoke.sh dist/alohomora_${{ matrix.arch }}.deb
+      - name: The simulated phone
+        if: matrix.arch == 'amd64'
+        run: |
+          program="$(cargo test --lib --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .executable != null).executable' | tail -1)"
+          strip -o dist/phone "${program}"
+          cc -shared -fPIC -o dist/cut.so tests/vm/cut.c
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'amd64'
+        with:
+          name: vm-test-programs
+          path: |
+            dist/phone
+            dist/cut.so
+          retention-days: 3
+
+  install:
+    name: install (${{ matrix.name }}, ${{ matrix.test }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
+          - https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img
+          - https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+        test: [all, units, power-cuts, copied, by-hand, harm, endings, sudoers]
+        include:
+          - image: https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
+            name: Ubuntu 24.04
+          - image: https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img
+            name: Ubuntu 26.04
+          - image: https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+            name: Debian 13
+          - image: https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img
+            name: Ubuntu 26.04
+            test: classic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Virtual machine
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils
+          sudo chmod 0666 /dev/kvm
+          curl -sSfL --retry 3 -o image "${{ matrix.image }}"
+      # Without them these tests fail.
+      - name: secret-tool, gnome-keyring and a session bus
+        if: contains(fromJSON('["all", "classic", "units"]'), matrix.test)
+        run: tests/vm/programs.sh image dist/programs
+      - name: Test
+        run: |
+          case "${TEST}" in
+            all | classic) export MORE_FILES="dist/cut.so dist/programs"; test=(test_install.py "${TEST}") ;;
+            units) export MORE_FILES=dist/programs; test=(test-units.sh) ;;
+            *) test=(test_install.py "${TEST}") ;;
+          esac
+          tests/vm/run.py image dist/alohomora_amd64.deb dist/phone "${test[@]}"
+        env:
+          TEST: ${{ matrix.test }}
+          MORE_FILES: dist/cut.so

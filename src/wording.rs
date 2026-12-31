@@ -3,6 +3,8 @@
 
 use crate::root_core::requests::{Ended, Status};
 
+/// Without a terminal.
+pub const WAITING: &str = "waiting for approval on your phone, for up to an hour";
 pub const DENIED: &str = "denied";
 pub const EXPIRED: &str = "expired";
 pub const CANCELLED: &str = "cancelled";

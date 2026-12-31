@@ -8,15 +8,25 @@
 //! | --- | --- |
 //! | [`terminal`] | Reads the backup password, and keeps it off the screen |
 //! | [`show`] | Text for the terminal, and the QR code |
+//! | [`store`] | Makes the store at the first `setup` |
+//! | [`sudo_switch`] | Lets sudo ask the phones, or stops that |
+//! | [`sudo_trial`] | Has a phone approve that, through the real sudo |
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
+//! | [`programs`] | Chooses whose programs may ask for secrets |
+//! | [`doctor`] | Says what works |
 
+mod doctor;
+mod programs;
 mod show;
+mod store;
 mod sudo_rules;
+mod sudo_switch;
+mod sudo_trial;
 mod terminal;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{io, path::Path};
+use std::{io, path::Path, process::Command as Program};
 
 use argh::FromArgs;
 use tokio::net::UnixStream;
@@ -51,6 +61,9 @@ enum Command {
     Devices(ListDevices),
     Revoke(Revoke),
     Approve(Approve),
+    Sudo(sudo_switch::SudoCommand),
+    Programs(programs::ProgramsCommand),
+    Doctor(Doctor),
 }
 
 /// Pair your first phone. It also chooses the backup password. Prints a link for the phone.
@@ -112,6 +125,12 @@ struct Revoke {
     phone: String,
 }
 
+/// Say what works and what does not. Exit code 0: all of it, 1: something is wrong, 2: sudo is on trial,
+/// 3: not set up yet, or sudo does not ask.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "doctor")]
+struct Doctor {}
+
 /// List the requests that wait, or approve one with the backup password. That is asked for, or read
 /// from standard input.
 #[derive(FromArgs)]
@@ -131,13 +150,24 @@ pub enum ToolError {
         "The Alohomora service is not running, so nothing was done.\n\
          Start it: sudo systemctl start alohomora-core\n\
          If it does not start, this says why: sudo journalctl -u alohomora-core -n 20\n\
-         If there is no such service, Alohomora is not installed yet. Install it first."
+         If this machine is a copy of another, it cannot open that one's store: move \
+         /var/lib/alohomora away, and run: sudo alohomora setup"
     )]
     NoCore,
+    /// There is no store, so nothing runs.
+    #[error("{NOT_SET_UP}")]
+    NotSetUp,
     #[error("The Alohomora service stopped. Try again. See: systemctl status alohomora-core")]
     CoreGone,
     #[error("The Alohomora service said something unexpected. Restart it after an update.")]
     OutOfPlace,
+    /// The service could not run either.
+    #[error(
+        "Alohomora cannot lock its memory here, and without that your secrets could reach the disk. \
+         Nothing was done.\n\
+         A container needs the capability CAP_IPC_LOCK for it."
+    )]
+    NoLockedMemory,
     /// Ctrl+C, while the backup password was asked for.
     #[error("Stopped. Nothing was done.")]
     Interrupted,
@@ -145,6 +175,16 @@ pub enum ToolError {
     Failed(String),
     #[error("{0}")]
     Io(#[from] io::Error),
+}
+
+impl ToolError {
+    /// Without a store there is nothing wrong with the service: it waits for a setup.
+    pub fn or_not_set_up(self) -> Self {
+        match self {
+            Self::NoCore if !store::exists() => Self::NotSetUp,
+            other => other,
+        }
+    }
 }
 
 fn failed(text: impl Into<String>) -> ToolError {
@@ -209,10 +249,57 @@ impl Core {
     }
 }
 
+/// The output of a program that has to succeed.
+fn output_of(program: &str, arguments: &[&str]) -> Result<Vec<u8>, ToolError> {
+    let output = Program::new(program).args(arguments).output()?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let said = [output.stdout, output.stderr].concat();
+    let said = show::escape(said.trim_ascii());
+    Err(failed(format!("{program} {}: {said}", arguments.join(" "))))
+}
+
+fn systemctl(arguments: &[&str]) -> Result<(), ToolError> {
+    output_of("systemctl", arguments).map(drop)
+}
+
+impl Args {
+    /// What `setup` needs before there can be a core. Returns what the user should know.
+    pub fn prepare(&self, caller: Option<&str>) -> Result<String, ToolError> {
+        match self.command {
+            Command::SetUp(_) => store::prepare(caller),
+            _ => Ok(String::new()),
+        }
+    }
+}
+
 /// Runs one command.
 pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, ToolError> {
-    let mut core = Core::connect(socket).await?;
-    match args.command {
+    let command = match args.command {
+        // These also work without a core.
+        Command::Sudo(command) => {
+            let text = sudo_switch::run(command, socket, console).await?;
+            return Ok(text.into());
+        }
+        Command::Programs(command) => return programs::run(command, console).map(Into::into),
+        Command::Doctor(Doctor {}) => return doctor::run(socket, console).await,
+        command => command,
+    };
+    let mut core = match Core::connect(socket).await {
+        Err(error @ ToolError::NoCore) if matches!(command, Command::Status(_)) => {
+            let more = about_sudo();
+            return Err(match more.is_empty() {
+                true => error,
+                false => failed(format!("{}{more}", error.or_not_set_up())),
+            });
+        }
+        core => core?,
+    };
+    match command {
+        Command::Sudo(_) | Command::Programs(_) | Command::Doctor(_) => {
+            unreachable!("they are done")
+        }
         Command::SetUp(SetUp { name }) => {
             let host_name = name.unwrap_or_else(own_name);
             let ask = Ask::SetUp { host_name };
@@ -223,7 +310,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
             .await
             .map(Into::into),
         Command::Code(Code { digits }) => code(&mut core, console, &digits).await.map(Into::into),
-        Command::Status(AskStatus {}) => status(&mut core, console).await,
+        Command::Status(AskStatus {}) => status(&mut core).await,
         Command::BackupPassword(NewPassword {}) => {
             core.ask(&Ask::NewPassword).await?;
             Ok(format!(
@@ -243,6 +330,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
 
 // ---- Pairing ----
 
+const LET_SUDO_ASK: &str = "Next, let sudo ask your phone: sudo alohomora sudo on";
 const HOW_FAR: &str = "To see how far it is, run: sudo alohomora status";
 /// What to do with the code of the new phone.
 const CODE_HERE: &str = "The phone then shows a code of 6 digits. Within 15 minutes, run:\n  \
@@ -355,7 +443,43 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
 }
 
 /// The first line says it all. What follows is only there if something needs to be known.
-async fn status(core: &mut Core, console: &Console) -> Result<Said, ToolError> {
+async fn status(core: &mut Core) -> Result<Said, ToolError> {
+    let mut said = how_far(core).await?;
+    said.text += &about_sudo();
+    // Not a reason to say nothing of the rest.
+    match programs::warning() {
+        Ok(None) => {}
+        Ok(Some(text)) => said.text += &format!("\nWarning: {text}"),
+        Err(why) => {
+            said.text += &format!("\nWarning: cannot see which keyring programs use: {why}")
+        }
+    }
+    Ok(said)
+}
+
+/// Something to add if sudo stopped asking by itself, or does not always ask.
+fn about_sudo() -> String {
+    match sudo_switch::why_off() {
+        Ok(None) => match sudo_switch::state() {
+            Ok(sudo_switch::State::On | sudo_switch::State::Trial) => {
+                let unfinished = match sudo_switch::unfinished() {
+                    Ok(text) => text,
+                    Err(why) => Some(format!("cannot see how far the trial of sudo is: {why}")),
+                };
+                let warnings = unfinished
+                    .into_iter()
+                    .chain(sudo_rules::grace_periods(None));
+                warnings.map(|text| format!("\nWarning: {text}")).collect()
+            }
+            // Whoever may not read that asked for something else.
+            Ok(_) | Err(_) => String::new(),
+        },
+        Ok(Some(why)) => format!("\nWarning: {}", why.trim_end()),
+        Err(why) => format!("\nWarning: cannot see whether sudo asks your phone: {why}"),
+    }
+}
+
+async fn how_far(core: &mut Core) -> Result<Said, ToolError> {
     let Reply::Status(standing) = core.ask(&Ask::Status).await? else {
         return Err(ToolError::OutOfPlace);
     };
@@ -366,15 +490,13 @@ async fn status(core: &mut Core, console: &Console) -> Result<Said, ToolError> {
     }) = standing
     else {
         let devices = core.devices().await?;
-        let phones: Vec<_> = devices
-            .phones
-            .iter()
-            .map(|phone| phone.name.clone())
-            .collect();
         let text = match devices.password {
             PasswordState::NotSetUp => NOT_SET_UP.to_owned(),
-            _ if phones.is_empty() => format!("Nothing is in progress. {NO_PHONE}"),
-            _ => format!("Nothing is in progress. Paired phones: {}.", names(&phones)),
+            _ if devices.phones.is_empty() => format!("Nothing is in progress. {NO_PHONE}"),
+            _ => format!(
+                "Nothing is in progress. Paired phones: {}.",
+                named_phones(&devices)
+            ),
         };
         let exit = Exit::Nothing;
         return Ok(Said { text, exit });
@@ -384,7 +506,7 @@ async fn status(core: &mut Core, console: &Console) -> Result<Said, ToolError> {
         *first = format!("{first} ({minutes} minutes left)");
     }
     if (task, exit) == (Task::FirstPhone, Exit::Done) {
-        lines.extend(sudo_rules::warning(console));
+        lines.push(LET_SUDO_ASK.to_owned());
     }
     let text = lines.join("\n");
     Ok(Said { text, exit })
@@ -540,6 +662,12 @@ fn names(phones: &[String]) -> String {
         .map(|name| show::escape(name.as_bytes()))
         .collect();
     names.join(", ")
+}
+
+fn named_phones(devices: &Devices) -> String {
+    let phones = devices.phones.iter();
+    let phones: Vec<_> = phones.map(|phone| phone.name.clone()).collect();
+    names(&phones)
 }
 
 /// How a phone's id is shown. [`find`] takes it.

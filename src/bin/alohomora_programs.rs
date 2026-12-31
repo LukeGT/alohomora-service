@@ -2,7 +2,7 @@
 //! core. It runs as the user of those programs; see `pass_secret_service::go_between` and
 //! `systemd/protocol-v2/`.
 
-use std::{convert::Infallible, error::Error, path::PathBuf, process::ExitCode};
+use std::{error::Error, path::PathBuf, process::ExitCode};
 
 use argh::FromArgs;
 use pass_secret_service::{
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     match serve(argh::from_env()) {
-        Ok(never) => match never {},
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error!("{error}");
             ExitCode::FAILURE
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
 
 /// Everything in one thread, which keeps the memory small.
 #[tokio::main(flavor = "current_thread")]
-async fn serve(args: Args) -> Result<Infallible, Box<dyn Error>> {
+async fn serve(args: Args) -> Result<(), Box<dyn Error>> {
     let bus = zbus::Connection::session().await?;
     let ready = service_manager::ready_and_alive();
     Ok(run(bus, args.core_socket, Patience::default(), ready).await?)

@@ -17,6 +17,7 @@ use alohomora_protocol::{
     approval_request::Action, host_message::Body, Answer, Outcome, Settled, Shown, Target,
 };
 use futures_util::StreamExt;
+use rustix::process::{kill_process, Pid, Signal};
 use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
@@ -63,6 +64,7 @@ with_each_relay!(
     a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
+    a_go_between_that_is_stopped_tells_who_waits,
     what_is_not_certain_is_never_nothing,
     before_the_setup_nothing_is_said_to_be_missing,
     python_does_everything,
@@ -105,7 +107,7 @@ fn act_as_the_go_between() {
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
     });
-    panic!("{end:?}");
+    end.unwrap();
 }
 
 struct Process(Child);
@@ -287,6 +289,26 @@ impl Programs {
 
     fn look_up_one(&self) -> Process {
         self.secret_tool(&["lookup", "service", "one"])
+    }
+
+    /// It unlocks one item, waits for a line, and then prints its secret.
+    fn python_reads(&self, service: &str) -> Process {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
+        let mut command = self.program(&python());
+        let child = tied(command.args(["-I", script, "read", service])).spawn();
+        Process(child.unwrap())
+    }
+
+    /// As systemd does it.
+    async fn stop_go_between(&mut self) {
+        let go_between = self.go_between.program();
+        kill_process(Pid::from_child(go_between), Signal::TERM).unwrap();
+        let end = Instant::now() + LIMIT;
+        while go_between.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it goes on");
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(go_between.wait().unwrap().success());
     }
 
     fn value_of(&self, label: &str) -> Option<Vec<u8>> {
@@ -948,7 +970,7 @@ async fn a_new_go_between_starts_anew(kind: Kind) {
         Programs::start(&programs.world, &programs.address),
     );
     drop(old);
-    // Known and accepted: whoever waits has to ask again. libsecret does not even notice.
+    // Known and accepted: whoever waits has to ask again. If it was killed, libsecret does not even notice.
     assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
     drop(tool);
     // The other one was still there when this one began.
@@ -957,6 +979,68 @@ async fn a_new_go_between_starts_anew(kind: Kind) {
     let tool = programs.look_up_one();
     programs.approves(&mut session).await;
     assert_eq!(tool.ends().await, found("secret value one"));
+}
+
+/// As in every upgrade of the package.
+async fn a_go_between_that_is_stopped_tells_who_waits(kind: Kind) {
+    let Some(mut programs) = Programs::new(kind).await else {
+        return;
+    };
+    let lookup = programs.look_up_one();
+    let mut phone = connect(&programs.world).await;
+    asked(&mut phone).await;
+    let search = programs.secret_tool(&["search", "--unlock", "service", "two"]);
+    asked(&mut phone).await;
+    let mut python = programs.python_reads("one");
+    asked(&mut phone).await;
+    let bus = programs.connect().await;
+    let session = session_of(&bus).await;
+    let (item, _) = find(&bus, "two").await;
+    let unlocked = completed(&bus, &unlock(&bus, &[&item]).await).await;
+    let body = (
+        HashMap::<String, Value>::from([(format!("{COLLECTION}.Label"), "New".into())]),
+        "",
+    );
+    let made = call(&bus, BASE, SERVICE, "CreateCollection", &body).await;
+    let (_, made): (OwnedObjectPath, OwnedObjectPath) = made.unwrap().body().deserialize().unwrap();
+    let made = completed(&bus, &made).await;
+
+    programs.stop_go_between().await;
+    // An error, and never the answer that there is nothing.
+    let end = timeout(LIMIT, lookup.ends()).await.unwrap();
+    assert!(!end.is_success && end.output.is_empty(), "{end:?}");
+    assert!(!end.errors.is_empty(), "it looks as if there was nothing");
+    let end = timeout(LIMIT, search.ends()).await.unwrap();
+    assert!(!end.output.contains("secret value"), "{end:?}");
+    assert!(!timeout(LIMIT, unlocked).await.unwrap());
+    assert!(
+        timeout(LIMIT, made).await.unwrap(),
+        "no collection was made"
+    );
+    for _ in 0..3 {
+        assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    }
+
+    // Nothing was approved by that. The next go-between knows nothing of it.
+    programs.go_between = Programs::start(&programs.world, &programs.address);
+    programs.is_ready().await;
+    assert!(!find(&bus, "two").await.1, "it is unlocked");
+    let secrets = get(&bus, &item, &session).await;
+    assert_eq!(
+        secrets.unwrap_err(),
+        "org.freedesktop.Secret.Error.NoSession"
+    );
+    python
+        .program()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    let end = timeout(LIMIT, python.ends()).await.unwrap();
+    assert_eq!((end.is_success, end.output.as_str()), (false, "unlocked\n"));
+    assert!(end.errors.contains("Item is locked"), "{end:?}");
+    assert!(programs.world.requests.list().await.unwrap().is_empty());
 }
 
 /// What a browser does first: if it was told that there is no key, it would make a new one.
@@ -1560,8 +1644,8 @@ impl Browser {
 
     /// As when its window is closed, so that it saves everything.
     async fn stop(&self, mut browser: Process) {
-        let pid = rustix::process::Pid::from_child(&browser.0);
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let pid = Pid::from_child(&browser.0);
+        kill_process(pid, Signal::TERM).unwrap();
         let end = Instant::now() + LIMIT;
         while browser.0.try_wait().unwrap().is_none() {
             assert!(Instant::now() < end, "it goes on");
@@ -1685,6 +1769,24 @@ async fn a_real_browser_never_loses_its_key() {
         asked.iter().all(|action| matches!(action, Action::Read(_))),
         "{asked:?}"
     );
+    assert_eq!(programs.browser_key(), key);
+
+    // An upgrade replaces the go-between while the browser waits for the phone. It runs for long enough to write
+    // its cookies again.
+    let process = browser.start(&programs);
+    let mut phone = connect(&programs.world).await;
+    self::asked(&mut phone).await;
+    programs.stop_go_between().await;
+    programs.go_between = Programs::start(&programs.world, &programs.address);
+    programs.is_ready().await;
+    let opened = timeout(LIMIT, async { browser.cookies.lock().await.recv().await });
+    opened.await.expect("it did not open the page").unwrap();
+    sleep(Duration::from_secs(35)).await;
+    browser.stop(process).await;
+    phone.leave().await;
+    assert_eq!(programs.browser_key(), key);
+    let (cookies, asked) = programs.browse(&browser, true).await;
+    assert_eq!((cookies.as_str(), asked.len()), ("kept=yes", 1));
     assert_eq!(programs.browser_key(), key);
 
     // Its file is damaged, or missing. Then the collection is repaired with a new label, and not from a

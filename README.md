@@ -13,6 +13,47 @@ It can also ask your phone to approve `sudo`.
 > The security model is being reworked, and there has been no independent audit.
 > Read [Known limitations](#known-limitations) before using it.
 
+## Approve sudo with your phone
+
+For Ubuntu 24.04 or newer and Debian 13, on x86-64 and arm64. It works over SSH, and an AI agent can do it for you.
+
+> **Not ready yet.** There is no release of this version, and the app is not published.
+
+```sh
+curl -fLO https://github.com/LukeGT/alohomora-service/releases/latest/download/alohomora_$(dpkg --print-architecture).deb
+gh attestation verify alohomora_*.deb --repo LukeGT/alohomora-service    # who built it, if you have gh
+sudo apt install ./alohomora_*.deb
+sudo alohomora setup                 # prints a link. Open it on your phone, which then shows a code
+sudo alohomora code 123456           # that code. The phone then lets you choose a backup password
+sudo alohomora sudo on               # asks your phone: if you approve, sudo asks it from now on
+```
+
+- **Installing changes nothing about sudo.** Only `sudo on` does, and `sudo alohomora sudo off` takes it back. So does removing the package.
+- **You cannot lock yourself out by switching it on.** If you don't approve it on your phone within 10 minutes, or it is cut short in any way, sudo goes back to exactly how it was. Until then, `sudo alohomora status` says how long the trial still runs and how to end it now.
+- **Your Linux password still works**, and so does the backup password. If Alohomora itself breaks, only the Linux password does. `sudo on` tells you if you have none.
+- **On most hosted servers, the first user needs no password for sudo.** `sudo on` changes that: from then on sudo asks your phone.
+- **Every sudo is approved by itself.** `sudo on` stops if another setting would let sudo skip approval for a while after each command, and names the file and line. It also stops if it cannot be sure how your sudo reads one of its files.
+- **Check who built it before you install it**, because installing runs its scripts as root. If you have no `gh`, you trust the download from GitHub.
+- **If another package replaces sudo's files**, Alohomora puts its lines back. If it does not understand the new files, sudo goes back to how it was.
+- **If you take the lines out by hand**, that switches sudo approval off, and nothing puts them back. `alohomora status` says so.
+- **If Alohomora hangs while sudo waits**, Ctrl+C works, and after 20 seconds sudo asks for your password.
+- **To update**, download and install it again. A sudo that waits for your phone carries on.
+- Settings are in `/etc/alohomora.conf`. Removing the package leaves your secrets in `/var/lib/alohomora`.
+
+**For agents**
+
+- No command waits for the user or needs a terminal. The exception is any `sudo` once your user's sudo asks the phone: it waits for up to an hour.
+- Give the user the link from `setup`, and nobody else. Ask for the 6 digits that the phone shows.
+- `sudo alohomora status` says how far the pairing is. Exit code 0: done, 1: failed, 2: waiting, 3: nothing started.
+- `sudo alohomora doctor` says what works. Exit code 0: everything, 1: something is wrong, 2: sudo is on trial, 3: not finished.
+- Don't choose `--without-linux-password` for the user. Say what it means, and ask.
+
+**Copies of a machine.** Copy a server before `alohomora setup`, not after. A copy with another machine ID or TPM cannot open the store, and says so: move `/var/lib/alohomora` away there, and set it up again. A copy with the same machine ID has the same keys, and your phone cannot tell the two apart.
+
+**Containers are not supported.** In most, `setup` says that it cannot lock its memory, and does nothing. With `CAP_IPC_LOCK` it can run, but systemd may leave out parts of the daemon's sandbox there. Use the host or a virtual machine.
+
+**Without a TPM**, which most hosted servers lack, everything works. But whoever copies the disk can read the names of your secrets, though not the secrets, and can pose as this machine to your phone. `setup` says so.
+
 ## How it works
 
 There are three parts:
@@ -37,7 +78,7 @@ The repository builds these programs:
 | `alohomora-local-device` | Registers a password-protected local device for emergencies. |
 | `alohomora-unlock` | Approves a waiting request with that local device. |
 | `alohomora-sudo-approve` | Used by the `sudo` PAM helper. Not run by hand. |
-| `alohomora`, `alohomora-core`, `alohomora-network`, `alohomora-programs` | The next version. **Not in use yet**, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
+| `alohomora`, `alohomora-core`, `alohomora-network`, `alohomora-programs` | The next version, see [`systemd/protocol-v2`](systemd/protocol-v2/README.md). |
 
 ## Known limitations
 

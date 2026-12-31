@@ -2,6 +2,8 @@
 # restarted, so that a helper that waits finds the next one: never put it into the core's own directory.
 [Unit]
 Description=Alohomora: socket of the root core for sudo
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
 
 [Socket]
 ListenStream=/run/alohomora-sudo.sock

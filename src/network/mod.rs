@@ -22,7 +22,7 @@ use crate::boundary::{
     read_frame, Command, FrameError, RelayName, ToNetwork, HOST_PUBLIC_KEY_BYTES,
 };
 pub use core::{Core, CoreGone, NotConnected};
-pub use relay::RelayTransport;
+pub use relay::{check_relay, RelayTransport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {

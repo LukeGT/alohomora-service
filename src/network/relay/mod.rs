@@ -42,7 +42,7 @@ use self::{
 use dial::Pipes;
 
 use super::{Core, Host, Transport};
-use crate::boundary::{Command, WakeOutcome, WAKE_TIMEOUT};
+use crate::boundary::{Command, RelayName, WakeOutcome, HOST_PUBLIC_KEY_BYTES, WAKE_TIMEOUT};
 
 /// Within [`WAKE_TIMEOUT`], with time left to say so.
 const WAKE_ANSWER_TIMEOUT: Duration = WAKE_TIMEOUT.saturating_sub(Duration::from_secs(5));
@@ -56,6 +56,14 @@ struct Station {
     /// The last `Listen` or `Disconnect`.
     admitted: Admitted,
     phones: PhoneQueues,
+}
+
+/// For `alohomora doctor`: whether the relay answers. It needs no core.
+pub async fn check_relay(relay: RelayName) -> Result<(), String> {
+    // No host has this key, and nothing is signed with it.
+    let public_key = [0; HOST_PUBLIC_KEY_BYTES];
+    let dial = Dial::https(&Host { public_key, relay }).map_err(|error| error.to_string())?;
+    control::answers(&dial).await
 }
 
 enum Reach {

@@ -1,45 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the units of this directory as real system services with a dummy store, and checks what
-# only a real system can show. ONLY FOR A THROWAWAY VIRTUAL MACHINE: it writes to /etc, /usr/local
-# and /var/lib, and leaves everything there.
+# Checks what only a real system can show of the units, from the package and with a store that no phone
+# connects to. ONLY FOR A THROWAWAY VIRTUAL MACHINE, which `run.py` starts.
 #
-# Usage (as root): test-units.sh BIN_DIR
-#   BIN_DIR   holds alohomora-core, alohomora-network, alohomora-programs, alohomora, and the test program
-#             protocol_v2_processes
-# It also needs secret-tool (libsecret-tools) and a session bus for each user (dbus-user-session).
+# MORE_FILES of `run.py` has to be what `programs.sh` got.
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 
-bin="${1:?}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ "$(id -u)" -eq 0 && "$(hostname)" == alohomora-throwaway ]] || fail "not the throwaway machine"
 systemd-detect-virt --quiet --vm || fail "not a virtual machine"
 
-lib=/usr/local/lib/alohomora
-store=/var/lib/alohomora/current
+lib=/usr/lib/alohomora
 network_user=alohomora-network
-install -d -m 0755 "${lib}"
-install -m 0755 "${bin}"/alohomora-{core,network,programs} "${bin}/alohomora" "${lib}/"
-install -d -m 0700 /var/lib/alohomora "${store}"
-install -m 0644 "${here}"/alohomora-*.service "${here}"/alohomora-*.socket /etc/systemd/system/
-install -D -m 0644 "${here}/alohomora.sysusers" /etc/sysusers.d/alohomora.conf
-systemd-sysusers
+apt-get install -y --no-install-recommends "${here}/alohomora.deb" >/dev/null
+echo ALOHOMORA_RELAY=relay.invalid >/etc/alohomora.conf
+mkdir "${here}/keyring"
+tar -x -C "${here}/keyring" -f "${here}/keyring.tar"
+DEBIAN_FRONTEND=noninteractive dpkg --install "${here}"/keyring/*.deb >/dev/null
 
-DUMMY_STORE="${store}" "${bin}/protocol_v2_processes" --ignored --exact make_a_dummy_store >/dev/null
+# As `alohomora setup` makes it, but with a device that can approve.
+store=/var/lib/alohomora/current
+password="backup of the tests"
+install -d -m 0700 /var/lib/alohomora "${store}"
+chmod 0755 "${here}/phone"
+ALOHOMORA_TEST_DIRECTORY="${store}" "${here}/phone" --ignored --exact \
+    network::relay::tests::virtual_machine::make_a_store_with_a_phone >/dev/null
 systemd-creds encrypt --with-key=host --name=local_key "${store}/dummy_local_key" "${store}/local_key.cred"
 rm "${store}/dummy_local_key"
-
 program_user=alohomora-program
 useradd --create-home --shell /bin/bash "${program_user}"
 uid="$(id -u "${program_user}")"
-mkdir -p /etc/systemd/system/alohomora-programs.socket.d
-printf '[Socket]\nSocketUser=%s\n' "${uid}" >/etc/systemd/system/alohomora-programs.socket.d/user.conf
-
-systemctl daemon-reload
-systemctl start alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket alohomora-core.service
+systemctl start alohomora-core.service
 pid() { systemctl show -P MainPID "alohomora-$1.service"; }
 wait_active() {
     for _ in {1..40}; do
@@ -72,7 +66,7 @@ ok "the core has no capability and no network"
 
 # What the network process's user may not do, without the sandbox and with it. Each `refused` has to
 # fail, and `works` shows that it does not fail for want of the tool.
-cat >/usr/local/lib/alohomora/probe <<'PROBE'
+cat >/usr/lib/alohomora/probe <<'PROBE'
 #!/usr/bin/bash
 core="$1" status=0
 refused() { if "${@:2}" >/dev/null 2>&1; then echo "NOT REFUSED: $1"; status=1; fi; }
@@ -119,8 +113,8 @@ ok "the network process's user cannot read the store, the keys or the core"
 
 # The same sandbox with another program in it, which needs a shell and its tools.
 sed -e "s|^ExecStart=.*|ExecStart=${lib}/probe ${core} sandboxed|" -e '/^Type=/s/.*/Type=oneshot/' \
-    -e '/^Restart/d' -e '/^WatchdogSec=/d' -e "s|^ExecPaths=/usr/local.*|ExecPaths=${lib}/probe /usr/bin -/usr/lib/cargo|" \
-    "${here}/alohomora-network.service" >/etc/systemd/system/alohomora-probe.service
+    -e '/^Restart/d' -e '/^WatchdogSec=/d' -e "s|^ExecPaths=/usr/lib/alohomora/.*|ExecPaths=${lib}/probe /usr/bin -/usr/lib/cargo|" \
+    "${here}/units/alohomora-network.service" >/etc/systemd/system/alohomora-probe.service
 systemctl daemon-reload
 systemctl start alohomora-probe.service || {
     journalctl -b -u alohomora-probe --no-pager | tail -20 >&2
@@ -130,7 +124,8 @@ ok "nor can it in the sandbox, nor reach localhost or a metadata service"
 
 # ---- Programs ----
 
-systemctl enable --quiet "alohomora-programs@${uid}"
+# gnome-keyring is installed, but this user has no desktop.
+alohomora programs on --user "${program_user}" --without-desktop
 loginctl enable-linger "${program_user}"
 wait_active "programs@${uid}"
 go_between="$(pid "programs@${uid}")"
@@ -154,11 +149,11 @@ ok "its memory is locked, and its user's other programs cannot read it"
 approve() {
     local id
     for _ in {1..100}; do
-        id="$("${lib}/alohomora" approve | grep -oE '[0-9a-f]{8,}' | head -1)" || true
+        id="$(alohomora approve | grep -oE '[0-9a-f]{8,}' | head -1)" || true
         [[ -z "${id}" ]] || break
         sleep 0.1
     done
-    echo dummy | "${lib}/alohomora" approve "${id}"
+    echo "${password}" | alohomora approve "${id}"
 }
 secret="a-secret-value-$RANDOM$RANDOM"
 printf %s "${secret}" | as_user secret-tool store --label=Test service test &
@@ -246,8 +241,7 @@ wait_active network
 [[ "$(pid core)" != "${core}" ]] || fail "the core is still the old one"
 ok "both come back when the core is killed"
 
-systemctl stop alohomora-core.service alohomora-core.socket alohomora-sudo.socket alohomora-programs.socket \
-    alohomora-network.service
+systemctl stop alohomora-core.service alohomora-{core,sudo,programs}.socket alohomora-network.service
 [[ "$(systemctl show -P Result alohomora-core.service)" == success ]] || fail "the core did not stop cleanly"
 ok "both stop cleanly"
 
@@ -256,6 +250,6 @@ mkdir -p /etc/systemd/system/alohomora-core.service.d
 printf '[Service]\nLimitMEMLOCK=0\nRestart=no\n' >/etc/systemd/system/alohomora-core.service.d/limit.conf
 systemctl daemon-reload
 ! systemctl start alohomora-core.service 2>/dev/null || fail "the core runs without locked memory"
-journalctl -b -u alohomora-core --no-pager | grep -q 'Cannot keep memory off the disk' || fail "it failed for another reason"
+grep -q 'Cannot keep memory off the disk' < <(journalctl -b -u alohomora-core --no-pager) || fail "it failed for another reason"
 ok "the core does not start if it cannot lock its memory"
 echo "ALL PASSED"

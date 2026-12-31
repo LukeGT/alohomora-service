@@ -297,7 +297,7 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
         };
         let master = match approval {
             Approval::Release(master) => Some(master),
-            Approval::Decision => None,
+            Approval::Decision | Approval::DecisionByPassword => None,
             Approval::NewPassword(..) => return Ok(None),
         };
         let answer = self.once(master, &mut unstored, process, &action).await;
@@ -488,6 +488,10 @@ impl<D: Disk + Send + Sync + 'static> Asking<'_, D> {
 
 /// The phones hear how the storing went. **This is right after it**, whatever becomes of who asked.
 fn then_say<T>(stored: Result<T, StoreError>, unstored: Option<Unstored>) -> Result<T, StoreError> {
+    if let Err(error) = &stored {
+        // The phones and the program hear it as well, but the phones not why.
+        warn!("A change for a program failed: {error}");
+    }
     match (&stored, unstored) {
         (Ok(_), Some(unstored)) => unstored.stored(),
         // Dropping it says that it failed. Without one, the phones have heard of an unlock already.

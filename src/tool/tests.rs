@@ -1,11 +1,6 @@
 //! Running the whole command, for tests: as an agent does, and as somebody at a terminal does.
 
-use std::{
-    io::Write,
-    os::{fd::OwnedFd, unix::fs::PermissionsExt},
-    path::Path,
-    time::Duration,
-};
+use std::{io::Write, os::fd::OwnedFd, path::Path, time::Duration};
 
 use argh::FromArgs;
 use rustix::{
@@ -24,20 +19,6 @@ pub fn args(words: &[&str]) -> Args {
 
 /// With no terminal anywhere, and this on standard input.
 pub async fn runs_with(input: &str, words: &[&str], socket: &Path) -> Result<Said, ToolError> {
-    runs_as(None, input, words, socket).await
-}
-
-pub async fn runs(words: &[&str], socket: &Path) -> Result<Said, ToolError> {
-    runs_with("", words, socket).await
-}
-
-/// `sudo -l` says this of the user who ran sudo.
-pub async fn runs_as(
-    rules: Option<&str>,
-    input: &str,
-    words: &[&str],
-    socket: &Path,
-) -> Result<Said, ToolError> {
     let (reader, writer) = rustix::pipe::pipe().unwrap();
     std::fs::File::from(writer)
         .write_all(input.as_bytes())
@@ -46,18 +27,13 @@ pub async fn runs_as(
         .write(true)
         .open("/dev/null")
         .unwrap();
-    let script = std::env::temp_dir().join(format!("alohomora-sudo-{}", uuid::Uuid::new_v4()));
-    if let Some(rules) = rules {
-        let text =
-            format!("#!/bin/sh\n[ \"$*\" = '-n -l -U alice' ] && cat <<'END'\n{rules}\nEND\n");
-        std::fs::write(&script, text).unwrap();
-        std::fs::set_permissions(&script, PermissionsExt::from_mode(0o700)).unwrap();
-    }
-    let caller = rules.map(|_| "alice".to_owned());
-    let console = Console::new(&reader, &nowhere, &nowhere, caller, script.clone()).unwrap();
+    let console = Console::new(&reader, &nowhere, &nowhere, None, "".into()).unwrap();
     let end = timeout(Duration::from_secs(60), run(args(words), socket, &console)).await;
-    let _ = std::fs::remove_file(script);
     end.expect("it waits")
+}
+
+pub async fn runs(words: &[&str], socket: &Path) -> Result<Said, ToolError> {
+    runs_with("", words, socket).await
 }
 
 /// Where somebody types.
@@ -136,7 +112,7 @@ async fn it_says_what_to_do_without_a_core_or_a_password() {
     let nowhere = Path::new("/nonexistent/socket");
     for command in ["setup", "devices"] {
         let text = runs(&[command], nowhere).await.unwrap_err().to_string();
-        for part in ["is not running", "systemctl start", "Install it first"] {
+        for part in ["is not running", "systemctl start", "is a copy of another"] {
             assert!(text.contains(part), "{text}");
         }
     }

@@ -70,6 +70,16 @@ impl Work {
             Self::CreateCollection { .. } => Value::from(no_path()),
         }
     }
+
+    /// What a program is told if the go-between ends. If an unlock is dismissed, libsecret's lookup finds
+    /// nothing and has no error, as if nothing was stored. So it is told that this is unlocked. **That approves
+    /// nothing**: there is no grant, and whoever goes on gets an error, or has to ask the phone. A collection that was not made cannot be named.
+    fn farewell(&self) -> Result<Value<'static>, Value<'static>> {
+        match self {
+            Self::Unlock { paths, .. } => Ok(Value::from(paths.clone())),
+            Self::CreateCollection { .. } => Err(self.nothing()),
+        }
+    }
 }
 
 /// It is gone once it has ended, and whoever takes it away says so to the program.
@@ -77,6 +87,7 @@ struct Prompt {
     /// `None` once the program has started it.
     work: Option<Work>,
     nothing: Value<'static>,
+    farewell: Result<Value<'static>, Value<'static>>,
     dismissed: CancellationToken,
 }
 
@@ -168,6 +179,7 @@ impl Caller {
         if has_room {
             let prompt = Prompt {
                 nothing: work.nothing(),
+                farewell: work.farewell(),
                 work: Some(work),
                 dismissed: CancellationToken::new(),
             };
@@ -199,6 +211,17 @@ impl Caller {
         let prompt = self.kept().prompts.remove(path)?;
         prompt.dismissed.cancel();
         Some(prompt.nothing)
+    }
+
+    /// Ends all of them, with what to say if the go-between ends.
+    #[allow(clippy::type_complexity)]
+    pub fn end_prompts(&self) -> Vec<(OwnedObjectPath, Result<Value<'static>, Value<'static>>)> {
+        let ended = std::mem::take(&mut self.kept().prompts).into_iter();
+        let ended = ended.map(|(path, prompt)| {
+            prompt.dismissed.cancel();
+            (path, prompt.farewell)
+        });
+        ended.collect()
     }
 
     // Grants

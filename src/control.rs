@@ -60,6 +60,10 @@ pub enum Ask {
     Revoke { device: DeviceId },
     /// [`Reply::Requests`]
     Requests,
+    /// In which sudo this command runs, if a phone approved that one. [`Reply::Approved`]
+    Approved,
+    /// Which relay it uses. [`Reply::Relay`]
+    Relay,
     /// [`Reply::Settled`] or [`Reply::WrongPassword`]. The number is one of [`Reply::Requests`] on
     /// this same connection.
     Approve {
@@ -83,6 +87,9 @@ pub enum Reply {
     /// Of what was started last. `None` if that was before the core started.
     Status(Option<Standing>),
     Requests(Vec<Waiting>),
+    /// The process of the nearest one.
+    Approved(Option<u32>),
+    Relay(String),
     Settled(Settled),
 }
 

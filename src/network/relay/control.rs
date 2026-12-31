@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    dial::End,
+    dial::{Dial, End},
     phone,
     socket::{Ended, Socket},
     tls::admission_is,
@@ -123,6 +123,21 @@ pub async fn keep_registered(
             _ = asked.changed() => pause = FIRST_PAUSE,
         }
     }
+}
+
+/// Whether a relay answers there, as far as it goes without a key.
+pub async fn answers(dial: &Dial) -> Result<(), String> {
+    let hello = async {
+        let mut socket = dial.connect(End::Control).await?;
+        match wire::load(&socket.receive().await?) {
+            Some(Said::Challenge(_)) => Ok(()),
+            _ => Err(Lost::OutOfPlace),
+        }
+    };
+    let answer = timeout(REGISTER_TIMEOUT, hello).await;
+    answer
+        .unwrap_or(Err(Lost::TooSlow))
+        .map_err(|lost| lost.to_string())
 }
 
 async fn register(station: &Station) -> Result<Socket, Lost> {

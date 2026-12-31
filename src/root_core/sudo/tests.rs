@@ -1,5 +1,5 @@
 //! Reading a real process that calls itself sudo. What the real sudo makes of the same arguments is
-//! compared in a virtual machine (`pam/protocol-v2/test_sudo.py`).
+//! compared in a virtual machine (`tests/vm/test_sudo.py`).
 
 use std::{
     fs::{self, File},
@@ -14,7 +14,7 @@ use prost::Message;
 
 use std::{io::Read, os::fd::AsFd, os::unix::net::UnixStream, sync::Arc};
 
-use rustix::process::{geteuid, Uid};
+use rustix::process::{geteuid, Pid, Uid};
 use tokio::net::UnixListener;
 
 use super::{
@@ -22,11 +22,12 @@ use super::{
     report::Report,
     serve,
     sudoers::{SecurePath, Sudoers},
+    ApprovedSudos,
 };
 use crate::{
     root_core::{
         processes::*,
-        requests::{text, Requests, Settings},
+        requests::{text, RequesterProcess, Requests, Settings},
         tests::support::Sample,
     },
     sudo_socket::{send, End, FromHelper, ToHelper},
@@ -60,10 +61,11 @@ impl Waiting {
         self.0.id()
     }
 
-    /// Once it is the shell, and not still this program.
+    /// Once it is the shell, and not still this program. Linux sets the name first and the environment
+    /// last, and shows neither arguments nor environment in between.
     fn read(&self) -> Reading {
-        let name = || fs::read(format!("/proc/{}/comm", self.pid())).unwrap();
-        while name() != b"bash\n" {
+        let shown = |file| fs::read(format!("/proc/{}/{file}", self.pid())).unwrap();
+        while shown("comm") != b"bash\n" || shown("environ").is_empty() {
             std::thread::yield_now();
         }
         // As it is on most machines. Only root can read what it is here.
@@ -444,7 +446,9 @@ async fn first_answer(user: Uid, sudo: u32) -> String {
     let store = Arc::new(Sample::new().store);
     let (requests, worker) = Requests::new(store.clone(), Settings::default());
     tokio::spawn(worker);
-    tokio::spawn(async move { match serve(&listener, &requests, store, user).await {} });
+    tokio::spawn(async move {
+        match serve(&listener, &requests, store, user, &ApprovedSudos::default()).await {}
+    });
     let asking = tokio::task::spawn_blocking(move || {
         let mut stream = UnixStream::connect(socket).unwrap();
         let report = Report::of(sudo).unwrap().to_file().unwrap();
@@ -482,4 +486,26 @@ async fn a_helper_asks_only_for_its_own_sudo_and_as_root() {
 
     let somebody_else = Uid::from_raw(own.as_raw() + 1);
     assert_eq!(first_answer(somebody_else, parent).await, "");
+}
+
+#[test]
+fn a_command_belongs_to_the_sudo_that_started_it() {
+    let approved = ApprovedSudos::default();
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let command = Pid::from_child(&child);
+    assert_eq!(approved.above(command), None);
+    let own = RequesterProcess::open(rustix::process::getpid()).unwrap();
+    approved.running().push(own);
+    assert_eq!(approved.above(command), Some(std::process::id()));
+    // Not of what is beside it.
+    assert_eq!(approved.above(Pid::INIT), None);
+
+    // It is forgotten when it ends.
+    let mut other = Command::new("true").spawn().unwrap();
+    let ended = RequesterProcess::open(Pid::from_child(&other)).unwrap();
+    approved.running().push(ended);
+    other.wait().unwrap();
+    assert_eq!(approved.running().len(), 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

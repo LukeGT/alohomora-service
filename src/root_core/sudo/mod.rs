@@ -19,9 +19,16 @@ mod password;
 mod reading;
 pub mod report;
 mod runs;
-mod sudoers;
+pub mod sudoers;
 
-use std::{convert::Infallible, future::pending, io, os::fd::OwnedFd, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::pending,
+    io,
+    os::fd::OwnedFd,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use log::{info, warn};
 use rustix::process::{Pid, Uid};
@@ -39,8 +46,8 @@ use zeroize::Zeroizing;
 
 use self::{password::Passwords, report::Report};
 use super::requests::{
-    claim::Claim, Action, Ended, NotAsked, Question, RequesterProcess, Requests, Status, Ticket,
-    TooMany,
+    claim::Claim, Action, Approval, Ended, NotAsked, Question, RequesterProcess, Requests, Status,
+    Ticket, TooMany,
 };
 use super::{disk::Disk, processes, store::Store};
 use crate::{
@@ -56,12 +63,36 @@ const MOST_BYTES: usize = 64 * 1024;
 /// How long a helper may take to say what it wants.
 const SAY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The sudo processes that still run after a phone approved their request. Nothing else knows that, and
+/// `alohomora sudo on` has to: only that proves that sudo asks the phones. A password does not. Each entry
+/// ends with its process, and all of them with the core.
+#[derive(Clone, Default)]
+pub struct ApprovedSudos(Arc<Mutex<Vec<RequesterProcess>>>);
+
+impl ApprovedSudos {
+    fn running(&self) -> std::sync::MutexGuard<'_, Vec<RequesterProcess>> {
+        let mut sudos = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sudos.retain(RequesterProcess::is_running);
+        sudos
+    }
+
+    /// The nearest of them that is an ancestor of this process.
+    pub fn above(&self, process: Pid) -> Option<u32> {
+        let sudos = self.running();
+        let tree = ProcTree::system();
+        let ancestors = tree.ancestors(process.as_raw_nonzero().get().unsigned_abs());
+        let is_sudo = |pid: &u32| sudos.iter().any(|sudo| sudo.number() == *pid);
+        ancestors.map(|ancestor| ancestor.pid).find(is_sudo)
+    }
+}
+
 /// Serves every helper that connects, forever. They have to run as `user`, who is root but for tests.
 pub async fn serve<D: Disk + Send + Sync + 'static>(
     listener: &UnixListener,
     requests: &Requests,
     store: Arc<Store<D>>,
     user: Uid,
+    approved: &ApprovedSudos,
 ) -> Infallible {
     let passwords = Arc::new(Passwords::new(store));
     let mut helpers = JoinSet::new();
@@ -73,8 +104,9 @@ pub async fn serve<D: Disk + Send + Sync + 'static>(
         match listener.accept().await {
             Ok((stream, _)) => {
                 let (requests, passwords) = (requests.clone(), passwords.clone());
+                let approved = approved.clone();
                 helpers.spawn(async move {
-                    match converse(stream, &requests, &passwords, user).await {
+                    match converse(stream, &requests, &passwords, user, &approved).await {
                         // It has gone, which is how most requests are cancelled.
                         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
                         Err(error) => warn!("sudo's helper: {error}"),
@@ -95,6 +127,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     requests: &Requests,
     passwords: &Passwords<D>,
     user: Uid,
+    approved: &ApprovedSudos,
 ) -> io::Result<()> {
     let peer = stream.peer_cred()?;
     // The socket is closed to everybody else already.
@@ -136,8 +169,13 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     }
 
     let ended = match ask(helper, descriptors, requests, claim.clone()).await {
-        Ok(ticket) => match wait(ticket, &mut reader, &mut writer).await? {
-            Some(ended) => ended,
+        Ok((ticket, sudo)) => match wait(ticket, &mut reader, &mut writer).await? {
+            Some(ended) => {
+                if matches!(ended, Ended::Approved(Approval::Decision)) {
+                    approved.running().push(sudo);
+                }
+                ended
+            }
             None => return Ok(()),
         },
         Err(NotAsked::Stopping(_)) => Ended::Interrupted,
@@ -179,12 +217,14 @@ async fn ask(
     descriptors: Vec<OwnedFd>,
     requests: &Requests,
     claim: Option<Claim>,
-) -> Result<Ticket, NotAsked> {
+) -> Result<(Ticket, RequesterProcess), NotAsked> {
     let question = question(&helper?, descriptors)?;
-    match claim {
+    let sudo = question.process.try_clone()?;
+    let ticket = match claim {
         None => requests.ask(question).await,
         Some(claim) => requests.ask_again(question, claim).await,
-    }
+    };
+    Ok((ticket?, sudo))
 }
 
 fn question(helper: &RequesterProcess, descriptors: Vec<OwnedFd>) -> io::Result<Question> {

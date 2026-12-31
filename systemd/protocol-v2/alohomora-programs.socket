@@ -3,6 +3,8 @@
 # as it is root, no program can ask. systemd keeps it open while the core is restarted, as for sudo.
 [Unit]
 Description=Alohomora: socket of the root core for programs
+# `alohomora setup` makes it.
+ConditionPathExists=/var/lib/alohomora/current/store
 
 [Socket]
 ListenStream=/run/alohomora-programs.sock

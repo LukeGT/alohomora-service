@@ -85,6 +85,8 @@ pub struct Relay {
     pub refused_wakes: Arc<AtomicUsize>,
     /// The connections that the host called good. Only the stand-in counts them.
     pub established: Arc<AtomicUsize>,
+    /// The host's public key, once it has registered. Only the stand-in keeps it.
+    pub host_key: Arc<Mutex<Option<Vec<u8>>>>,
     behind: Arc<Mutex<Option<SocketAddr>>>,
     running: Option<Running>,
     connections: Arc<Mutex<JoinSet<()>>>,
@@ -120,6 +122,7 @@ impl Relay {
             pushes: Pushes::default(),
             refused_wakes: Arc::default(),
             established: Arc::default(),
+            host_key: Arc::default(),
             behind,
             running: None,
             connections,
@@ -137,6 +140,7 @@ impl Relay {
                     wakes: self.wakes_today,
                     refused: self.refused_wakes.clone(),
                     established: self.established.clone(),
+                    host_key: self.host_key.clone(),
                 };
                 stand_in(day).await
             }
@@ -281,6 +285,7 @@ struct Day {
     wakes: Option<usize>,
     refused: Arc<AtomicUsize>,
     established: Arc<AtomicUsize>,
+    host_key: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 /// As much of the relay as one host needs. It checks what the host sends.
@@ -384,6 +389,7 @@ async fn control(mut socket: Socket, pin: &str, shared: Shared, day: Day) {
         panic!("no proof");
     };
     assert!(holds(&proof, pin, &nonce));
+    *day.host_key.lock().unwrap() = Some(proof.public_key);
     let _ = socket
         .send(frame(FromRelayBody::Registered(Empty {})))
         .await;

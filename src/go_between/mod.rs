@@ -29,12 +29,16 @@ use std::{
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use futures_util::StreamExt;
 use log::{info, warn};
 use serde::Serialize;
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::{
+    signal::unix::{signal, SignalKind},
+    time::{sleep, timeout, timeout_at, Instant},
+};
 use zbus::{
     fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
     message::{Flags, Type as MessageType},
@@ -67,6 +71,9 @@ use crate::{
 pub use self::core::Patience;
 
 pub(crate) const NAME: &str = "org.freedesktop.secrets";
+/// For telling the programs that this ends.
+const FAREWELL: Duration = Duration::from_secs(2);
+
 /// What a program is told when something fails.
 #[derive(Debug)]
 struct Fault {
@@ -159,13 +166,14 @@ impl From<crate::error::Error> for Fault {
 
 type Answered = Result<Message, Fault>;
 
-/// Serves the programs on `bus` until the connection to it ends. `ready` starts once programs can ask.
+/// Serves the programs on `bus` until the connection to it ends, or the process gets `SIGTERM`. `ready`
+/// starts once programs can ask.
 pub async fn run(
     bus: Connection,
     socket: PathBuf,
     patience: Patience,
     ready: impl Future<Output = io::Result<Infallible>>,
-) -> zbus::Result<Infallible> {
+) -> zbus::Result<()> {
     let proxy = DBusProxy::new(&bus).await?;
     // Both before the name is there, so that nothing is missed.
     let mut left = proxy
@@ -178,6 +186,8 @@ pub async fn run(
     if !matches!(reply, RequestNameReply::PrimaryOwner) {
         return Err(zbus::Error::NameTaken);
     }
+    // Not before, so that a bus that does not answer cannot hold up the end.
+    let mut told = signal(SignalKind::terminate())?;
     info!("Programs can ask now");
     let own = Arc::new(GoBetween {
         core: Core { socket, patience },
@@ -188,7 +198,13 @@ pub async fn run(
     tokio::pin!(ready);
     loop {
         tokio::select! {
-            end = &mut ready => return Ok(end?),
+            end = &mut ready => match end? {},
+            _ = told.recv() => {
+                if timeout(FAREWELL, own.end_prompts()).await.is_err() {
+                    warn!("The bus does not answer, so programs may still wait for their prompts");
+                }
+                return Ok(());
+            }
             message = messages.next() => {
                 let message = message.ok_or(zbus::Error::InputOutput(Arc::new(
                     io::ErrorKind::ConnectionAborted.into(),
@@ -275,6 +291,17 @@ impl GoBetween {
     fn forget(&self, name: &str) {
         if let Some(caller) = self.callers().remove(name) {
             caller.gone.cancel();
+        }
+    }
+
+    /// Whoever waits for a prompt hears that it is over. **libsecret would wait forever** if this just left
+    /// the bus. For a call that waits, the bus says so itself.
+    async fn end_prompts(&self) {
+        let callers: Vec<_> = self.callers().values().cloned().collect();
+        for caller in callers {
+            for (path, result) in caller.end_prompts() {
+                self.completed(&caller, &path, result).await;
+            }
         }
     }
 

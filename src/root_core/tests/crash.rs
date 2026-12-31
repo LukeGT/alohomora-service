@@ -291,7 +291,7 @@ fn a_removal_is_confirmed_by_the_next_attempt_or_start() {
         disk.fail_syncs_of(Some("store/devices"));
         assert!(matches!(
             sample.store.revoke_device(&PHONE.id()),
-            Err(StoreError::File { .. })
+            Err(StoreError::MayBeDone(_))
         ));
         assert!(open(&disk.after(Crash::PowerCut))
             .unwrap()
