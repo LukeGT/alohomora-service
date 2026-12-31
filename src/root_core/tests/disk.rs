@@ -5,6 +5,8 @@ use std::{
     io,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 use super::support::*;
@@ -28,7 +30,21 @@ impl TempDir {
         Self(path)
     }
 
+    /// Once nobody has it open any more. A child that another test starts holds a copy of every lock until it
+    /// runs its program, so for a moment this can be in use although it was closed.
     fn open(&self) -> Result<PrivateDirectory, StoreError> {
+        let start = Instant::now();
+        loop {
+            match self.open_at_once() {
+                Err(StoreError::InUse) if start.elapsed() < Duration::from_secs(5) => {
+                    sleep(Duration::from_millis(5));
+                }
+                opened => return opened,
+            }
+        }
+    }
+
+    fn open_at_once(&self) -> Result<PrivateDirectory, StoreError> {
         PrivateDirectory::open(&self.0)
     }
 }
@@ -239,7 +255,7 @@ fn a_store_on_a_real_disk() {
     let item = store
         .create_item(&master, &place, &metadata("one"), b"value")
         .unwrap();
-    assert!(matches!(dir.open(), Err(StoreError::InUse)));
+    assert!(matches!(dir.open_at_once(), Err(StoreError::InUse)));
     store.rotate(&master, &keep(id, PASSPHRASE)).unwrap();
     drop(store);
 
