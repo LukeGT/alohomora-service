@@ -155,7 +155,7 @@ impl Host {
         let answer = if asked.code == code {
             shows.approve(&PHONE)
         } else {
-            shows.deny(false)
+            shows.deny()
         };
         self.network.say(APPROVER, answer).await;
     }
@@ -344,7 +344,7 @@ async fn an_answer_that_does_not_open_the_right_thing_pairs_nothing() {
             }
             // What another phone would return.
             1 => shows.seal(&[&[1], &PHONE.raw_blob(&host.pairing.store)[..]].concat()),
-            2 => shows.deny(false),
+            2 => shows.deny(),
             // It was not asked for a password.
             3 => shows.approve_with(&other, NEW_PASSWORD),
             _ => {
@@ -370,7 +370,7 @@ async fn an_answer_before_the_approval_ends_it() {
     running.found().await;
     let answer = Answer {
         request_hash: vec![0; 32],
-        answer: Some(answer::Answer::Deny(Deny { block: false })),
+        answer: Some(answer::Answer::Deny(Deny {})),
     };
     host.network.say(NEW, answer).await;
     assert!(matches!(running.end().await, Err(PairingError::OutOfPlace)));

@@ -444,7 +444,11 @@ async fn code(core: &mut Core, console: &Console, digits: &[String]) -> Result<S
 
 /// The first line says it all. What follows is only there if something needs to be known.
 async fn status(core: &mut Core) -> Result<Said, ToolError> {
-    let mut said = how_far(core).await?;
+    let asks = matches!(
+        sudo_switch::state(),
+        Ok(sudo_switch::State::On | sudo_switch::State::Trial)
+    );
+    let mut said = how_far(core, asks).await?;
     said.text += &about_sudo();
     // Not a reason to say nothing of the rest.
     match programs::warning() {
@@ -479,7 +483,8 @@ fn about_sudo() -> String {
     }
 }
 
-async fn how_far(core: &mut Core) -> Result<Said, ToolError> {
+/// `sudo_asks`: the phone already.
+async fn how_far(core: &mut Core, sudo_asks: bool) -> Result<Said, ToolError> {
     let Reply::Status(standing) = core.ask(&Ask::Status).await? else {
         return Err(ToolError::OutOfPlace);
     };
@@ -505,7 +510,7 @@ async fn how_far(core: &mut Core) -> Result<Said, ToolError> {
     if let (Exit::Waiting, Some(minutes), Some(first)) = (exit, minutes_left, lines.first_mut()) {
         *first = format!("{first} ({minutes} minutes left)");
     }
-    if (task, exit) == (Task::FirstPhone, Exit::Done) {
+    if (task, exit) == (Task::FirstPhone, Exit::Done) && !sudo_asks {
         lines.push(LET_SUDO_ASK.to_owned());
     }
     let text = lines.join("\n");

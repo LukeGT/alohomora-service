@@ -563,9 +563,8 @@ async fn a_new_password_is_approved_only_once_it_is_stored() {
         assert_eq!(by, Some(PHONE.id()));
         // It counts once, and it is too late to take it back.
         drop(ticket);
-        hostile.requests.unblock(1000).await;
         hostile.say(PHONES_CONNECTION, answer).await;
-        hostile.say(PHONES_CONNECTION, shows.deny(true)).await;
+        hostile.say(PHONES_CONNECTION, shows.deny()).await;
 
         let _other = hostile.requests.ask(sudo()).await.unwrap();
         let Body::Pending(pending) = after_the_list(&mut hostile).await else {

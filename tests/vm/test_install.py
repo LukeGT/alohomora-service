@@ -147,6 +147,13 @@ def setting_up():
     said = says("does not ask your phone", "doctor", status=1)
     equal(wrong_in(said), ["Relay"])
     sudo_is_as_before()
+    # Once it is on, that is not what to do next.
+    turned_on("--without-linux-password")
+    said = says("Done: the phone", "status")
+    assert "sudo on" not in said, said
+    equal(Sudo("sudo alohomora sudo off", user=CLOUD).ends(), 0)
+    assert "sudo alohomora sudo on" in says("Done: the phone", "status")
+    sudo_is_as_before()
 
 
 def what_is_in_the_way_is_said():
@@ -1298,7 +1305,7 @@ def power_cuts():
         wait_until(lambda: events("ready"), "the phone")
         the_phone("approve")
         alohomora("sudo", "off")
-        # Three denials in ten minutes would block the user. A new core knows of none.
+        # A user may ask five times in a minute. A new core knows of none of them.
         run("systemctl", "restart", "alohomora-core.service")
         remember(phase, step)
         if phase == "waiting":
@@ -1401,7 +1408,7 @@ def main():
         print(run("sudo", "--version").splitlines()[0], "|", run("systemd-creds", "--version").splitlines()[0])
         for test in ALL:
             start = time.monotonic()
-            # Three denials in ten minutes would block the user. A new core knows of none.
+            # A user may ask five times in a minute. A new core knows of none of them.
             run("systemctl", "restart", "alohomora-core.service") if STATE.exists() else None
             try:
                 test()

@@ -12,7 +12,6 @@ pub const CANCELLED: &str = "cancelled";
 pub const CHANGED: &str = "refused, something changed after you were asked";
 pub const TOO_WEAK: &str = "refused, the new password is too weak";
 pub const TOO_MANY: &str = "too many requests";
-pub const BLOCKED: &str = "blocked for a few minutes after a denial";
 pub const NOT_ASKED: &str = "could not ask your phone";
 pub const PASSWORD_NOT_CHECKED: &str = "the backup password could not be checked";
 
@@ -22,7 +21,7 @@ pub fn status(status: Status) -> &'static str {
         Status::Asking => "asking your phone",
         Status::Sent => "sent to your phone",
         Status::Reached => "reached your phone",
-        Status::NotificationsOff => "on your phone, but notifications are off",
+        Status::NotificationsOff => "waits in the app, without a notification",
         Status::NotReached => "phone not reached yet, open the app",
         Status::PushLimit => "push limit reached, open the app",
         Status::OutdatedKey => "this phone has to be paired again",

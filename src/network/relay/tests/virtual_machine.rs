@@ -246,7 +246,7 @@ async fn visit(mut session: Session<'static>, way: &Way, directory: &Path, log: 
         }
         let answers: Vec<_> = match habit {
             Habit::Approve => open.drain(..).map(|shows| shows.approve(&PHONE)).collect(),
-            Habit::Deny => open.drain(..).map(|shows| shows.deny(false)).collect(),
+            Habit::Deny => open.drain(..).map(|shows| shows.deny()).collect(),
             Habit::Hold | Habit::Away => Vec::new(),
         };
         for answer in answers {

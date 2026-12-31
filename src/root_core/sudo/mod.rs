@@ -186,8 +186,7 @@ async fn converse<D: Disk + Send + Sync + 'static>(
                 requests.withdraw(claim).await;
             }
             let end = match error {
-                NotAsked::TooMany(TooMany::Requests) => End::TooMany,
-                NotAsked::TooMany(TooMany::Blocked) => End::Blocked,
+                NotAsked::TooMany(TooMany) => End::TooMany,
                 NotAsked::NotTheSame => End::Changed,
                 NotAsked::Expired => End::Expired,
                 NotAsked::Message(_)

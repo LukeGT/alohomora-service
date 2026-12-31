@@ -33,8 +33,8 @@ use std::{
 };
 
 use alohomora_protocol::{
-    answer, host_message::Body, load, phone_message, AllPendingSent, Answer, Outcome, PhoneMessage,
-    Received, Requester, Settled,
+    answer, host_message::Body, load, phone_message, AllPendingSent, Answer, Deny, Outcome,
+    PhoneMessage, Received, Requester, Settled,
 };
 use log::{error, info, warn};
 use rustix::process::getpid;
@@ -263,7 +263,6 @@ enum Call {
         oneshot::Sender<Result<Ticket, NotAsked>>,
     ),
     Withdraw(KnownBy),
-    Unblock(u32),
     Stop,
     Network(Link, network_link::Event),
     OpenWindow(RelayToken, oneshot::Sender<Result<Window, NoWindow>>),
@@ -328,11 +327,6 @@ impl Requests {
         let (reply, answer) = oneshot::channel();
         let call = Call::Ask(Box::new(question), claim, reply);
         self.hears(call, answer).await?
-    }
-
-    /// Ends a user's block, and cancels the user's requests (6.7). For root only.
-    pub async fn unblock(&self, uid: u32) {
-        let _ = self.0.send(Call::Unblock(uid)).await;
     }
 
     /// Lets phones that are not paired connect if they show this token, until the window is dropped.
@@ -455,7 +449,6 @@ struct Worker<D: Disk> {
 struct Verdict {
     request: RequestNumber,
     outcome: Outcome,
-    blocks: bool,
     approval: Option<Approval>,
 }
 
@@ -488,7 +481,6 @@ impl<D: Disk + Send + Sync> Worker<D> {
                         let devices = fetched.map(|(device, _)| device).collect();
                         self.step(Event::Withdrawn(devices)).await;
                     }
-                    Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
                     Call::OpenWindow(token, reply) => {
                         // If nobody takes it any more, that closes it.
                         let _ = reply.send(self.open_window(token).await);
@@ -1033,15 +1025,10 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let Verdict {
             request,
             outcome,
-            blocks,
             approval,
         } = verdict;
-        if blocks {
-            self.step(Event::DeniedAndBlocked(request, device)).await;
-        } else {
-            self.settle(request, device, outcome, approval, |_| {})
-                .await;
-        }
+        self.settle(request, device, outcome, approval, |_| {})
+            .await;
     }
 
     /// The requester does the storing, in its own time, and this task goes on meanwhile.
@@ -1086,14 +1073,13 @@ impl<D: Disk + Send + Sync> Worker<D> {
         let found = self.find(device, &answer.request_hash);
         let (request, waiting) = found.ok_or_else(refused)?;
         let copy = waiting.prepared.copies.get(device).ok_or_else(refused)?;
-        let verdict = |outcome, blocks, approval| Verdict {
+        let verdict = |outcome, approval| Verdict {
             request,
             outcome,
-            blocks,
             approval,
         };
         let sealed = match answer.answer.as_ref().ok_or_else(refused)? {
-            answer::Answer::Deny(deny) => return Ok(verdict(Outcome::Denied, deny.block, None)),
+            answer::Answer::Deny(Deny {}) => return Ok(verdict(Outcome::Denied, None)),
             answer::Answer::SealedApproval(sealed) => sealed,
         };
         // 3. It opens with this request's key, and is of the kind that was asked for.
@@ -1113,13 +1099,13 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 let master = self.store.open_inner_blob(device, &blob)?;
                 match Passphrase::chosen(password) {
                     Some(password) => Approval::NewPassword(master, password),
-                    None => return Ok(verdict(Outcome::Refused, false, None)),
+                    None => return Ok(verdict(Outcome::Refused, None)),
                 }
             }
             _ => return Err(refused()),
         };
         let (outcome, approval) = waiting.second_check(approval);
-        Ok(verdict(outcome, false, approval))
+        Ok(verdict(outcome, approval))
     }
 }
 

@@ -597,7 +597,6 @@ impl Stop {
             Self::Ended(End::Changed) => wording::CHANGED,
             Self::Ended(End::TooMany) => wording::TOO_MANY,
             Self::Ended(End::NoPhone) => "no phone is paired",
-            Self::Ended(End::Blocked) => wording::BLOCKED,
             Self::Ended(End::Failed) => wording::NOT_ASKED,
         })
     }

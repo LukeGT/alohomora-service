@@ -25,6 +25,7 @@ with_each_relay!(
     a_secret_is_released_after_a_wake,
     sudo_is_approved_on_a_later_connection,
     a_denial_ends_the_request,
+    a_denial_ends_only_its_own_request,
     a_request_expires,
     a_cancelled_request_leaves_the_phone,
     a_request_that_the_phone_says_nothing_about_gets_its_push,
@@ -117,10 +118,25 @@ async fn a_denial_ends_the_request(kind: Kind) {
     let ticket = world.ask(sudo()).await;
     let mut session = world.way.connect(&PHONE).await.unwrap();
     let shows = session.fetch().await;
-    assert_eq!(session.answer(shows.deny(true)).await, Outcome::Denied);
+    assert_eq!(session.answer(shows.deny()).await, Outcome::Denied);
     assert!(matches!(ticket.ended().await, Ended::Denied));
-    let blocked = world.requests.ask(sudo()).await;
-    assert!(blocked.is_err());
+    // Nothing but the limits on requests refuses the next one (6.7).
+    assert!(world.requests.ask(sudo()).await.is_ok());
+}
+
+/// Both are of the same user.
+async fn a_denial_ends_only_its_own_request(kind: Kind) {
+    let world = World::new(kind).await;
+    let (denied, other) = (world.ask(sudo()).await, world.ask(sudo()).await);
+    let mut session = world.way.connect(&PHONE).await.unwrap();
+    let list = session.list().await;
+    assert_eq!(session.answer(list[0].deny()).await, Outcome::Denied);
+    assert!(matches!(denied.ended().await, Ended::Denied));
+    assert_eq!(world.requests.list().await.unwrap().len(), 1);
+    let answer = list[1].approve(&PHONE);
+    assert_eq!(session.answer(answer).await, Outcome::Approved);
+    let ended = other.ended().await;
+    assert!(matches!(ended, Ended::Approved(Approval::Decision)));
 }
 
 async fn a_request_expires(kind: Kind) {
@@ -211,7 +227,7 @@ async fn an_answer_cannot_be_replayed_or_moved(kind: Kind) {
     let mut session = world.way.connect(&PHONE).await.unwrap();
     session.fetch().await;
     session.say(answer).await;
-    assert_eq!(session.answer(list[1].deny(false)).await, Outcome::Denied);
+    assert_eq!(session.answer(list[1].deny()).await, Outcome::Denied);
     let [first, second] = tickets;
     assert!(matches!(first.ended().await, Ended::Approved(_)));
     assert!(matches!(second.ended().await, Ended::Denied));

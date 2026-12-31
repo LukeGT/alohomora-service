@@ -39,8 +39,6 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 /// Pending requests (6.7).
 const MAX_PENDING: usize = 30;
 const MAX_PENDING_PER_USER: usize = 10;
-/// After "Deny and block" on a phone. **Nothing else blocks a user**, however often they deny.
-const BLOCK: Duration = Duration::from_secs(10 * 60);
 /// Push messages to one phone for one user's requests, in a minute (9.3). The limit on new requests
 /// is not enough: up to ten of them may have waited for the relay, and would go out together. The
 /// relay sends a phone ten in a minute, and two of those may be farewells.
@@ -126,12 +124,8 @@ pub enum Status {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum TooMany {
-    #[error("{}", wording::TOO_MANY)]
-    Requests,
-    #[error("{}", wording::BLOCKED)]
-    Blocked,
-}
+#[error("{}", wording::TOO_MANY)]
+pub struct TooMany;
 
 /// Where a request comes from.
 pub enum Origin {
@@ -157,11 +151,8 @@ pub enum Event<P> {
     Storing(RequestNumber),
     /// The end of [`Event::Storing`].
     Stored(RequestNumber, Outcome, DeviceId),
-    /// A denial that also blocks the user.
-    DeniedAndBlocked(RequestNumber, DeviceId),
     /// The requester went away while there was no core. These phones may still show its request.
     Withdrawn(BTreeSet<DeviceId>),
-    Unblock(u32),
     /// The pairing window opened or closed (7.1), as [`RequestsState::step`] is told.
     WindowChanged,
     /// This device is not paired any more.
@@ -257,7 +248,6 @@ struct UserState {
     asked: VecDeque<BootTime>,
     /// The push messages of the last minute, to all phones. Not those that were never sent.
     pushed: VecDeque<(BootTime, DeviceId, WakeId)>,
-    blocked_until: Option<BootTime>,
     /// How many requests this core has taken back, whatever became of them.
     returned: usize,
 }
@@ -322,9 +312,6 @@ impl<P> RequestsState<P> {
     /// Whether this user may ask now (6.7).
     pub fn may_ask(&self, uid: u32, now: BootTime) -> Result<(), TooMany> {
         let user = self.users.get(&uid);
-        if user.is_some_and(|user| user.blocked_until.is_some_and(|until| until > now)) {
-            return Err(TooMany::Blocked);
-        }
         let lately = user.map_or(0, |user| {
             let asked = user.asked.iter();
             asked.filter(|asked| **asked + MINUTE > now).count()
@@ -333,7 +320,7 @@ impl<P> RequestsState<P> {
         let too_many = lately >= self.settings.requests_per_minute
             || own.count() >= MAX_PENDING_PER_USER
             || self.requests.len() >= MAX_PENDING;
-        (!too_many).then_some(()).ok_or(TooMany::Requests)
+        (!too_many).then_some(()).ok_or(TooMany)
     }
 
     /// Whether a request of this user can still come back (6.7). It passed the limits on new requests
@@ -344,7 +331,7 @@ impl<P> RequestsState<P> {
         let own = self.users.get(&uid).map_or(0, |user| user.returned);
         let all: usize = self.users.values().map(|user| user.returned).sum();
         let has_room = own < MAX_PENDING_PER_USER && all < MAX_PENDING;
-        has_room.then_some(()).ok_or(TooMany::Requests)
+        has_room.then_some(()).ok_or(TooMany)
     }
 
     /// The number of the last request that was asked.
@@ -396,13 +383,9 @@ impl<P> RequestsState<P> {
         for user in self.users.values_mut() {
             forget_before(&mut user.asked, |at| *at, now, MINUTE);
             forget_before(&mut user.pushed, |(at, _, _)| *at, now, MINUTE);
-            user.blocked_until = user.blocked_until.filter(|until| *until > now);
         }
         self.users.retain(|_, user| {
-            !user.asked.is_empty()
-                || !user.pushed.is_empty()
-                || user.blocked_until.is_some()
-                || user.returned > 0
+            !user.asked.is_empty() || !user.pushed.is_empty() || user.returned > 0
         });
         self.no_wakes_until = self.no_wakes_until.filter(|until| *until > now);
     }
@@ -438,12 +421,6 @@ impl<P> RequestsState<P> {
                     self.conclude(number, request, outcome, Some(by), now, effects);
                 }
             }
-            Event::DeniedAndBlocked(request, by) => {
-                if let Some(uid) = self.uid_of(request) {
-                    self.users.entry(uid).or_default().blocked_until = Some(now + BLOCK);
-                }
-                self.end(request, Outcome::Denied, Some(by), now, effects);
-            }
             Event::Withdrawn(devices) => {
                 for device in devices {
                     self.owe_farewell(device, now);
@@ -452,17 +429,6 @@ impl<P> RequestsState<P> {
                     self.reach = Reach::Until(now + self.settings.times.linger);
                 }
                 effects.push(Effect::Listen);
-            }
-            Event::Unblock(uid) => {
-                if let Some(user) = self.users.get_mut(&uid) {
-                    user.blocked_until = None;
-                }
-                self.end_all(
-                    |request| request.uid == uid,
-                    Outcome::Cancelled,
-                    now,
-                    effects,
-                );
             }
             Event::WindowChanged => {
                 if is_pairing {
@@ -595,10 +561,6 @@ impl<P> RequestsState<P> {
         for (connection, state) in &self.connections {
             effects.extend(self.pending(*connection, state.device, number, now));
         }
-    }
-
-    fn uid_of(&self, request: RequestNumber) -> Option<u32> {
-        Some(self.requests.get(&request)?.uid)
     }
 
     fn copy_of(

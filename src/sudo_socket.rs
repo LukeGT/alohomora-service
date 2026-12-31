@@ -59,8 +59,6 @@ pub enum End {
     Changed,
     /// Requests or passwords.
     TooMany,
-    /// By "Deny and block" on a phone.
-    Blocked,
     /// There is none that could approve.
     NoPhone,
     /// Nobody was asked. The log says why.

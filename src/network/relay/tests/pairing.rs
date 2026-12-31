@@ -204,7 +204,7 @@ pub(super) async fn approve_on(world: &World, code: &str) -> Outcome {
     let answer = if asked.code == code {
         shows.approve(&PHONE)
     } else {
-        shows.deny(false)
+        shows.deny()
     };
     session.answer(answer).await
 }
@@ -330,7 +330,7 @@ async fn a_setup_that_ends_halfway_leaves_nothing(kind: Kind) {
             0 => (shows.approve_with(&phone, "lamp river"), "too weak"),
             // A fingerprint, but no password.
             1 => (shows.approve(&phone), "did not confirm"),
-            2 => (shows.deny(false), "did not confirm"),
+            2 => (shows.deny(), "did not confirm"),
             _ => (
                 shows.approve_with(&phone, "lamp river cloud basket window lamp 1984"),
                 "too weak",
@@ -723,7 +723,7 @@ async fn a_phone_replaces_the_backup_password(kind: Kind) {
                     let answer = shows.approve_with(&PHONE, "lamp river");
                     (answer, Outcome::Refused, "too weak")
                 }
-                _ => (shows.deny(false), Outcome::Denied, "Failed: denied."),
+                _ => (shows.deny(), Outcome::Denied, "Failed: denied."),
             };
             assert_eq!(session.answer(answer).await, outcome);
             let text = world.stands(Exit::Failed, why).await;
