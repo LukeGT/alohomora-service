@@ -59,8 +59,11 @@ pub enum End {
     Changed,
     /// Requests or passwords.
     TooMany,
-    /// By "Deny and block" on a phone.
-    Blocked,
+    /// By "Deny and block" on a phone: this user, until this second since 1970.
+    Blocked {
+        uid: u32,
+        until: u64,
+    },
     /// There is none that could approve.
     NoPhone,
     /// Nobody was asked. The log says why.

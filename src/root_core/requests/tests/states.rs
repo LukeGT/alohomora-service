@@ -631,15 +631,25 @@ fn denials_never_block_anybody_however_many_there_are() {
     assert_eq!(run.outcomes().len(), 100);
 }
 
+fn blocked_until(time: u64) -> TooMany {
+    let until = at(time);
+    TooMany::Blocked { uid: ALICE, until }
+}
+
 #[test]
 fn a_block_holds_at_once_until_root_ends_it() {
     let mut run = Run::new();
     let (other, denied) = (run.ask(), run.ask());
     run.step(Event::DeniedAndBlocked(denied, PHONE));
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(blocked_until(10 * MINUTE)));
+    let blocked: Vec<_> = run.state.blocked(at(0)).collect();
+    assert_eq!(blocked, [(ALICE, at(10 * MINUTE))]);
     assert!(run.ask_of(BOB, &[PHONE]).is_ok());
     assert_eq!(run.outcomes(), [(0, Outcome::Denied)]);
+    assert_eq!(run.state.waiting_of(ALICE), 1);
     run.step(Event::Unblock(ALICE));
+    assert_eq!(run.state.waiting_of(ALICE), 0);
+    assert_eq!(run.state.blocked(at(0)).count(), 0);
     assert_eq!(run.outcomes()[1..], [(0, Outcome::Cancelled)]);
     assert!(run.state.prepared(other).is_none());
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
@@ -648,7 +658,7 @@ fn a_block_holds_at_once_until_root_ends_it() {
     let denied = run.ask();
     run.step(Event::DeniedAndBlocked(denied, PHONE));
     run.until(10 * MINUTE - 1);
-    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(TooMany::Blocked));
+    assert_eq!(run.ask_of(ALICE, &[PHONE]), Err(blocked_until(10 * MINUTE)));
     run.until(10 * MINUTE);
     assert!(run.ask_of(ALICE, &[PHONE]).is_ok());
 }

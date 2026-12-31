@@ -30,6 +30,7 @@ sudo alohomora sudo on               # asks your phone: if you approve, sudo ask
 
 - **Installing changes nothing about sudo.** Only `sudo on` does, and `sudo alohomora sudo off` takes it back. So does removing the package.
 - **You cannot lock yourself out by switching it on.** If you don't approve it on your phone within 10 minutes, or it is cut short in any way, sudo goes back to exactly how it was. Until then, `sudo alohomora status` says how long the trial still runs and how to end it now.
+- **"Deny and block" on your phone** refuses all requests of that user for 10 minutes. To end that at once, run `sudo alohomora unblock`, with your Linux password or the backup password. It also cancels what still waits.
 - **Your Linux password still works**, and so does the backup password. If Alohomora itself breaks, only the Linux password does. `sudo on` tells you if you have none.
 - **On most hosted servers, the first user needs no password for sudo.** `sudo on` changes that: from then on sudo asks your phone.
 - **Every sudo is approved by itself.** `sudo on` stops if another setting would let sudo skip approval for a while after each command, and names the file and line. It also stops if it cannot be sure how your sudo reads one of its files.
@@ -45,6 +46,7 @@ sudo alohomora sudo on               # asks your phone: if you approve, sudo ask
 - No command waits for the user or needs a terminal. The exception is any `sudo` once your user's sudo asks the phone: it waits for up to an hour.
 - Give the user the link from `setup`, and nobody else. Ask for the 6 digits that the phone shows.
 - `sudo alohomora status` says how far the pairing is. Exit code 0: done, 1: failed, 2: waiting, 3: nothing started.
+- After "Deny and block" on the phone, requests of that user are refused for 10 minutes. `sudo alohomora unblock` ends that at once. `sudo` asks for a password for it, so the user has to run it.
 - `sudo alohomora doctor` says what works. Exit code 0: everything, 1: something is wrong, 2: sudo is on trial, 3: not finished.
 - Don't choose `--without-linux-password` for the user. Say what it means, and ask.
 

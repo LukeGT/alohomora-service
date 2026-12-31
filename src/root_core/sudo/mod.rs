@@ -187,7 +187,10 @@ async fn converse<D: Disk + Send + Sync + 'static>(
             }
             let end = match error {
                 NotAsked::TooMany(TooMany::Requests) => End::TooMany,
-                NotAsked::TooMany(TooMany::Blocked) => End::Blocked,
+                NotAsked::TooMany(TooMany::Blocked { uid, until }) => End::Blocked {
+                    uid,
+                    until: until.unix_time().as_secs(),
+                },
                 NotAsked::NotTheSame => End::Changed,
                 NotAsked::Expired => End::Expired,
                 NotAsked::Message(_)

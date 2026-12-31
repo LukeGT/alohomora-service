@@ -263,7 +263,8 @@ enum Call {
         oneshot::Sender<Result<Ticket, NotAsked>>,
     ),
     Withdraw(KnownBy),
-    Unblock(u32),
+    Unblock(u32, oneshot::Sender<Unblocked>),
+    Blocked(oneshot::Sender<Vec<(u32, BootTime)>>),
     Stop,
     Network(Link, network_link::Event),
     OpenWindow(RelayToken, oneshot::Sender<Result<Window, NoWindow>>),
@@ -276,6 +277,14 @@ enum Call {
         master: MasterKey,
         reply: oneshot::Sender<Settlement>,
     },
+}
+
+/// What [`Requests::unblock`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unblocked {
+    pub was_blocked: bool,
+    /// How many requests waited.
+    pub cancelled: usize,
 }
 
 /// Asks the task that has the requests. Clones ask the same one.
@@ -331,8 +340,15 @@ impl Requests {
     }
 
     /// Ends a user's block, and cancels the user's requests (6.7). For root only.
-    pub async fn unblock(&self, uid: u32) {
-        let _ = self.0.send(Call::Unblock(uid)).await;
+    pub async fn unblock(&self, uid: u32) -> Result<Unblocked, Stopping> {
+        let (reply, answer) = oneshot::channel();
+        self.hears(Call::Unblock(uid, reply), answer).await
+    }
+
+    /// The users who are blocked, and until when.
+    pub async fn blocked(&self) -> Result<Vec<(u32, BootTime)>, Stopping> {
+        let (reply, answer) = oneshot::channel();
+        self.hears(Call::Blocked(reply), answer).await
     }
 
     /// Lets phones that are not paired connect if they show this token, until the window is dropped.
@@ -488,7 +504,19 @@ impl<D: Disk + Send + Sync> Worker<D> {
                         let devices = fetched.map(|(device, _)| device).collect();
                         self.step(Event::Withdrawn(devices)).await;
                     }
-                    Call::Unblock(uid) => self.step(Event::Unblock(uid)).await,
+                    Call::Unblock(uid, reply) => {
+                        let mut blocked = self.state.blocked(BootTime::now());
+                        let unblocked = Unblocked {
+                            was_blocked: blocked.any(|(blocked, _)| blocked == uid),
+                            cancelled: self.state.waiting_of(uid),
+                        };
+                        drop(blocked);
+                        self.step(Event::Unblock(uid)).await;
+                        let _ = reply.send(unblocked);
+                    }
+                    Call::Blocked(reply) => {
+                        drop(reply.send(self.state.blocked(BootTime::now()).collect()));
+                    }
                     Call::OpenWindow(token, reply) => {
                         // If nobody takes it any more, that closes it.
                         let _ = reply.send(self.open_window(token).await);

@@ -129,8 +129,8 @@ pub enum Status {
 pub enum TooMany {
     #[error("{}", wording::TOO_MANY)]
     Requests,
-    #[error("{}", wording::BLOCKED)]
-    Blocked,
+    #[error("{}", wording::blocked(until.unix_time(), wording::unblock(*uid)))]
+    Blocked { uid: u32, until: BootTime },
 }
 
 /// Where a request comes from.
@@ -322,8 +322,9 @@ impl<P> RequestsState<P> {
     /// Whether this user may ask now (6.7).
     pub fn may_ask(&self, uid: u32, now: BootTime) -> Result<(), TooMany> {
         let user = self.users.get(&uid);
-        if user.is_some_and(|user| user.blocked_until.is_some_and(|until| until > now)) {
-            return Err(TooMany::Blocked);
+        let blocked_until = user.and_then(|user| user.blocked_until);
+        if let Some(until) = blocked_until.filter(|until| *until > now) {
+            return Err(TooMany::Blocked { uid, until });
         }
         let lately = user.map_or(0, |user| {
             let asked = user.asked.iter();
@@ -334,6 +335,19 @@ impl<P> RequestsState<P> {
             || own.count() >= MAX_PENDING_PER_USER
             || self.requests.len() >= MAX_PENDING;
         (!too_many).then_some(()).ok_or(TooMany::Requests)
+    }
+
+    /// The users whose requests are refused now, and until when.
+    pub fn blocked(&self, now: BootTime) -> impl Iterator<Item = (u32, BootTime)> + '_ {
+        let users = self.users.iter();
+        let until = users.filter_map(|(uid, user)| Some((*uid, user.blocked_until?)));
+        until.filter(move |(_, until)| *until > now)
+    }
+
+    /// How many requests of this user wait.
+    pub fn waiting_of(&self, uid: u32) -> usize {
+        let requests = self.requests.values();
+        requests.filter(|request| request.uid == uid).count()
     }
 
     /// Whether a request of this user can still come back (6.7). It passed the limits on new requests

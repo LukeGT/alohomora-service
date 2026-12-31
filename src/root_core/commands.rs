@@ -17,14 +17,14 @@ use super::{
     disk::Disk,
     keys::Passphrase,
     pairing::{is_name, open_emergency, Approver, Pairing, PairingError, Wanted},
-    requests::{text, RequestNumber, Settlement},
+    requests::{text, RequestNumber, Settlement, Unblocked},
     store::{Device, Store},
     sudo::ApprovedSudos,
     tasks::{minutes_left, phones, NotStarted, Tasks},
     StoreError,
 };
 use crate::control::{
-    self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Waiting,
+    self, Ask, Blocked, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Waiting,
 };
 
 const MAX_CONNECTIONS: usize = 16;
@@ -197,6 +197,24 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
                 request: listed.request,
             });
             Reply::Requests(waiting.collect())
+        }
+        Ask::Blocked => {
+            let blocked = requests.blocked().await?.into_iter();
+            let blocked = blocked.map(|(uid, until)| Blocked {
+                uid,
+                until: until.unix_time().as_secs(),
+            });
+            Reply::Blocked(blocked.collect())
+        }
+        Ask::Unblock { uid } => {
+            let Unblocked {
+                was_blocked,
+                cancelled,
+            } = requests.unblock(uid).await?;
+            Reply::Unblocked {
+                was_blocked,
+                cancelled,
+            }
         }
         Ask::Approve { request, password } => {
             approve(pairing, request, Passphrase::new(password.0)).await?

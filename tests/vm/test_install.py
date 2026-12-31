@@ -187,6 +187,9 @@ def the_phone_turns_it_on():
     print("\n".join(f"    | {line}" for line in sudo.shown.splitlines()[1:]))
     equal(wrong_in(sudo.shown), ["Relay"])
     assert "sudo: asks your phone" in sudo.shown, sudo.shown
+    # There is nothing to do next.
+    said = says("Done: the phone", "status")
+    assert "sudo on" not in said, said
 
 
 def denied():

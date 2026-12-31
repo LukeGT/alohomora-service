@@ -13,6 +13,7 @@
 //! nothing had happened.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
@@ -583,8 +584,8 @@ impl Stop {
     }
 
     /// `None` if there is nothing to say.
-    fn text(&self) -> Option<&'static str> {
-        Some(match self {
+    fn text(&self) -> Option<Cow<'static, str>> {
+        let text = match self {
             Self::SudoIsOver | Self::Password | Self::Ended(End::Approved) => return None,
             Self::NotRunning => "not running",
             Self::NotAnswering => "not answering",
@@ -597,9 +598,13 @@ impl Stop {
             Self::Ended(End::Changed) => wording::CHANGED,
             Self::Ended(End::TooMany) => wording::TOO_MANY,
             Self::Ended(End::NoPhone) => "no phone is paired",
-            Self::Ended(End::Blocked) => wording::BLOCKED,
+            Self::Ended(End::Blocked { uid, until }) => {
+                let until = Duration::from_secs(*until);
+                return Some(wording::blocked(until, wording::unblock(*uid)).into());
+            }
             Self::Ended(End::Failed) => wording::NOT_ASKED,
-        })
+        };
+        Some(text.into())
     }
 }
 

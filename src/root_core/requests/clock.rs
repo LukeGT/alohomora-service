@@ -34,6 +34,11 @@ impl BootTime {
         self.0.as_nanos()
     }
 
+    /// The same moment by the wall clock, for the user to read. Now, if it has passed.
+    pub fn unix_time(self) -> Duration {
+        unix_time() + self.since(Self::now())
+    }
+
     #[cfg(test)]
     pub fn at(since_start: Duration) -> Self {
         Self(since_start)

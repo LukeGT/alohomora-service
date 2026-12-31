@@ -1,6 +1,12 @@
 //! Running the whole command, for tests: as an agent does, and as somebody at a terminal does.
 
-use std::{io::Write, os::fd::OwnedFd, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    os::fd::OwnedFd,
+    path::Path,
+    time::Duration,
+};
 
 use argh::FromArgs;
 use rustix::{
@@ -217,4 +223,145 @@ fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
     assert!(text.contains("Pixel (Example 12) may be paired, or not. Keep your backup password."));
     let text = says(Task::FirstPhone, None, &paired);
     assert!(text.contains("Restart") && !text.contains("Nothing was"));
+}
+
+#[test]
+fn unblock_says_what_it_did() {
+    let end =
+        [(true, 2), (true, 1), (false, 0)].map(|(was, count)| about_unblocked("ann", was, count));
+    assert_eq!(
+        end,
+        [
+            "Requests of ann can reach your phone again. 2 waiting requests were cancelled.",
+            "Requests of ann can reach your phone again. 1 waiting request was cancelled.",
+            "Requests of ann were not blocked. No request was waiting.",
+        ]
+    );
+}
+
+/// Every command, such as `sudo on`, with its help.
+fn commands() -> BTreeMap<String, String> {
+    let help = |words: &[&str]| {
+        let words = [words, &["--help"]].concat();
+        let exit = Args::from_args(&["alohomora"], &words)
+            .err()
+            .expect("this is help");
+        exit.output
+    };
+    let below = |help: &str| -> Vec<String> {
+        let list = help
+            .split_once("\nCommands:\n")
+            .map_or("", |(_, list)| list);
+        // What a description continues with is further in.
+        let names = list.lines().filter_map(|line| line.strip_prefix("  "));
+        let names = names.filter(|line| !line.starts_with(' '));
+        names
+            .filter_map(|line| Some(line.split_whitespace().next()?.to_owned()))
+            .collect()
+    };
+    let mut commands = BTreeMap::new();
+    for first in below(&help(&[])) {
+        let text = help(&[&first]);
+        let more = below(&text);
+        if more.is_empty() {
+            commands.insert(first, text);
+        } else {
+            for second in more {
+                let text = help(&[&first, &second]);
+                commands.insert(format!("{first} {second}"), text);
+            }
+        }
+    }
+    commands
+}
+
+/// The files that tell a user or an agent what to run, each as one long line.
+fn texts() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut waiting = [
+        "README.md",
+        "src",
+        "packaging",
+        "systemd/protocol-v2",
+        "pam/protocol-v2",
+    ]
+    .map(|path| root.join(path))
+    .to_vec();
+    let mut texts = Vec::new();
+    while let Some(path) = waiting.pop() {
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path).unwrap();
+            waiting.extend(entries.map(|entry| entry.unwrap().path()));
+        } else if !path.ends_with("src/tool/tests.rs") {
+            let text = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&text).replace("\\\n", " ");
+            let words = text.lines().map(|line| {
+                let line = line.trim_start();
+                line.trim_start_matches(['/', '!', '#']).trim()
+            });
+            let text = words.collect::<Vec<_>>().join(" ");
+            let words: Vec<_> = text.split_whitespace().collect();
+            texts.push((path.display().to_string(), words.join(" ")));
+        }
+    }
+    texts
+}
+
+/// Each command that a text tells somebody to run, with what follows it.
+fn named_in(text: &str) -> impl Iterator<Item = &str> {
+    [
+        "sudo alohomora ",
+        "`alohomora ",
+        ": alohomora ",
+        "ExecStart=/usr/bin/alohomora ",
+    ]
+    .into_iter()
+    .flat_map(|start| text.split(start).skip(1))
+}
+
+/// `sudo` stands for all of its commands. The last two name what a key signs.
+const NO_COMMANDS: [&str; 4] = ["--help", "sudo", "relay host", "request signature"];
+
+/// Something may tell the user to run what does not exist, and what exists may be told to nobody.
+#[test]
+fn the_commands_are_those_that_the_texts_name() {
+    let commands = commands();
+    assert!(commands.contains_key("unblock") && commands.contains_key("sudo on"));
+    let mut unnamed: BTreeSet<_> = commands.keys().collect();
+    let mut wrong = Vec::new();
+    for (path, text) in texts() {
+        for named in named_in(&text) {
+            let end = named
+                .find(['`', '"', '{', '[', '.', ',', ')', '|', ';', '\\'])
+                .unwrap_or(named.len());
+            let words = named[..end].trim_end();
+            if NO_COMMANDS.contains(&words) || words.starts_with(char::is_uppercase) {
+                continue;
+            }
+            let is_it = |name: &str| {
+                let rest = words.strip_prefix(name);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            };
+            let Some((name, help)) = commands.iter().find(|(name, _)| is_it(name)) else {
+                wrong.push(format!("{path}: {words}"));
+                continue;
+            };
+            unnamed.remove(name);
+            let options = words[name.len()..]
+                .split(' ')
+                .filter(|word| word.starts_with("--"));
+            for option in options {
+                if !help.contains(option) {
+                    wrong.push(format!("{path}: {name} {option}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "these do not exist: {wrong:#?}");
+    // `sudo on` and the package run these. Nobody else has to.
+    let by_itself = ["sudo confirm", "sudo repair"];
+    assert!(
+        unnamed.iter().eq(by_itself.iter()),
+        "no text names these: {unnamed:?}"
+    );
 }
