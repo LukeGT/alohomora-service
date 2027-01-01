@@ -35,6 +35,8 @@ pub struct Options {
     /// `NAME=value` before the command.
     pub assignments: Vec<(String, Vec<u8>)>,
     pub non_interactive: bool,
+    /// A bare `-E`. sudo-rs ignores it, and the older one then keeps every variable.
+    pub keeps_environment: bool,
     pub command: Vec<Vec<u8>>,
     shell: bool,
     login: bool,
@@ -121,8 +123,7 @@ impl Options {
         if let Some((name, value)) = option.split_once('=') {
             self.value(&format!("--{name}"), value)
         } else if LONG_WITH_VALUE.contains(&option) {
-            let value = rest.next().ok_or(UnknownOptions::NoValue)?;
-            self.value(&format!("--{option}"), text(value)?)
+            self.value(&format!("--{option}"), next(rest)?)
         } else {
             self.flag(&format!("--{option}"))
         }
@@ -142,7 +143,7 @@ impl Options {
                 continue;
             }
             return match options.as_str() {
-                "" => self.value(&name, text(rest.next().ok_or(UnknownOptions::NoValue)?)?),
+                "" => self.value(&name, next(rest)?),
                 value => self.value(&name, value),
             };
         }
@@ -157,9 +158,9 @@ impl Options {
             "-n" | "--non-interactive" => self.non_interactive = true,
             "-s" | "--shell" => self.shell = true,
             "-v" | "--validate" => self.validate = true,
-            "-A" | "--askpass" | "-B" | "--bell" | "-b" | "--background" | "-E"
-            | "--preserve-env" | "-H" | "--set-home" | "-k" | "--reset-timestamp" | "-K"
-            | "--remove-timestamp" | "-S" | "--stdin" => {}
+            "-E" | "--preserve-env" => self.keeps_environment = true,
+            "-A" | "--askpass" | "-B" | "--bell" | "-b" | "--background" | "-H" | "--set-home"
+            | "-k" | "--reset-timestamp" | "-K" | "--remove-timestamp" | "-S" | "--stdin" => {}
             unknown => return Err(UnknownOptions::Unknown(unknown.to_owned())),
         }
         Ok(())
@@ -182,11 +183,20 @@ fn text(argument: &[u8]) -> Result<&str> {
     std::str::from_utf8(argument).map_err(|_| UnknownOptions::NotText)
 }
 
+/// The value of an option, in an argument of its own. **The older sudo takes the value `--` for the end of the
+/// options too**, and then no variable comes before the command.
+fn next<'a>(rest: &mut impl Iterator<Item = &'a Vec<u8>>) -> Result<&'a str> {
+    match rest.next().ok_or(UnknownOptions::NoValue)? {
+        value if value == b"--" => Err(ambiguous(value)),
+        value => text(value),
+    }
+}
+
 fn ambiguous(argument: &[u8]) -> UnknownOptions {
     UnknownOptions::Ambiguous(String::from_utf8_lossy(argument).into_owned())
 }
 
-fn file_name(path: &[u8]) -> &[u8] {
+pub fn file_name(path: &[u8]) -> &[u8] {
     path.rsplit(|&byte| byte == b'/').next().unwrap_or(path)
 }
 
@@ -249,6 +259,10 @@ mod tests {
         assert_eq!(options.directory.as_deref(), Some("/srv"));
         assert_eq!(options.preserved, ["A", "B"]);
         assert!(!read("sudo true -n").unwrap().non_interactive);
+        assert!(!options.keeps_environment);
+        for line in ["sudo -E true", "sudo -nE true", "sudo --preserve-env true"] {
+            assert!(read(line).unwrap().keeps_environment, "{line}");
+        }
     }
 
     #[test]
@@ -291,6 +305,12 @@ mod tests {
             "sudo ./a=b bash",
             "sudo =a bash",
             "sudo sudoedit-rs x",
+            "sudo -p -- A=b/evil apt update",
+            "sudo -kp -- A=b/evil apt update",
+            "sudo --prompt -- A=b/evil apt update",
+            "sudo -g -- A=b/evil apt update",
+            "sudo -u -- A=b/evil apt update",
+            "sudo -D -- A=b/evil apt update",
         ] {
             let read = read(line);
             let is_ambiguous = matches!(read, Err(UnknownOptions::Ambiguous(_)));

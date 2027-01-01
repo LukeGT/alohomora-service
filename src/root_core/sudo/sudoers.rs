@@ -1,4 +1,5 @@
-//! The two settings of the sudoers file that a request shows. sudo itself does not tell them.
+//! What matters of the sudoers file: two settings that a request shows, and whether others change what a command
+//! means. sudo itself does not tell them.
 //!
 //! **A grace period counts unless it is certain that sudo ignores it.** Among the lines for everybody the last
 //! one counts. The two kinds of sudo do not agree on when a line for some users, hosts, targets or commands comes
@@ -14,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::kind::Kind;
+
 /// Where sudo-rs looks, in this order. Only the first that is there counts. The older sudo knows only the last.
 const FILES: [&str; 2] = ["/etc/sudoers-rs", "/etc/sudoers"];
 /// Where the older sudo finds out whether rules also come from a server.
@@ -25,6 +28,10 @@ const DEEPEST: usize = 128;
 const GRACE: &str = "timestamp_timeout";
 const PATH: &str = "secure_path";
 const DEFAULTS: &str = "Defaults";
+/// What makes sudo run another program, in another directory or as another user than its arguments say: settings,
+/// and in a rule what has capitals.
+const DIRECTORIES: [&str; 2] = ["runcwd", "CWD"];
+const OTHERS: [&str; 4] = ["runchroot", "CHROOT", "runas_default", "exempt_group"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurePath {
@@ -40,11 +47,24 @@ pub struct Sudoers {
     pub secure_path: SecurePath,
     /// The longest that may count, whomever it is for.
     pub grace_seconds: u32,
+    pub meaning: Meaning,
+}
+
+/// Whether a command means what sudo's arguments say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meaning {
+    Plain,
+    /// It may mean something else, for somebody. These are the directories that it may start in.
+    Changed(Vec<String>),
 }
 
 impl Sudoers {
-    pub fn read() -> Self {
-        let found = FILES.iter().find(|file| Path::new(file).exists());
+    pub fn read(kind: Kind) -> Self {
+        let files = match kind {
+            Kind::Rs => &FILES[..],
+            Kind::Other => &FILES[1..],
+        };
+        let found = files.iter().find(|file| Path::new(file).exists());
         let lines = found.map(|file| whole(Path::new(file), None, 0));
         let (Some(Ok(lines)), Ok(graces)) = (lines, graces(None)) else {
             return Self::UNKNOWN;
@@ -52,12 +72,14 @@ impl Sudoers {
         Self {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces),
+            meaning: meaning_in(&lines),
         }
     }
 
     const UNKNOWN: Self = Self {
         secure_path: SecurePath::Unknown,
         grace_seconds: DEFAULT_GRACE,
+        meaning: Meaning::Changed(Vec::new()),
     };
 }
 
@@ -249,6 +271,37 @@ fn seconds(value: &str) -> Option<u32> {
 fn is_number(text: &str) -> bool {
     let mut parts = text.splitn(2, '.');
     parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// **Any of the words counts, wherever it is in a line**, but for a comment. The value `*` only allows the user to
+/// choose, which then is among the arguments.
+fn meaning_in(lines: &[Line]) -> Meaning {
+    let mut is_changed = false;
+    let mut directories = Vec::new();
+    for line in lines.iter().filter(|line| !line.text.starts_with('#')) {
+        for word in DIRECTORIES.iter().chain(&OTHERS) {
+            for (at, _) in line.text.match_indices(word) {
+                let rest = line.text[at + word.len()..].trim_start();
+                let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+                let value = match value.strip_prefix('"') {
+                    Some(quoted) => quoted.split('"').next(),
+                    None => value.split([' ', '\t', ',', ':']).next(),
+                };
+                let value = value.unwrap_or_default();
+                if value == "*" {
+                    continue;
+                }
+                is_changed = true;
+                if DIRECTORIES.contains(word) {
+                    directories.push(value.to_owned());
+                }
+            }
+        }
+    }
+    match is_changed {
+        true => Meaning::Changed(directories),
+        false => Meaning::Plain,
+    }
 }
 
 fn secure_path_in(lines: &[Line]) -> SecurePath {
@@ -495,7 +548,10 @@ mod tests {
     #[ignore = "reads the files of the machine"]
     fn what_this_machine_says() {
         let certainty = graces(None).map_or("unclear", |_| "certain");
-        println!("GRACE {} {certainty}", Sudoers::read().grace_seconds);
+        println!(
+            "GRACE {} {certainty}",
+            Sudoers::read(Kind::Rs).grace_seconds
+        );
     }
 
     fn read(text: &str) -> Sudoers {
@@ -508,11 +564,35 @@ mod tests {
         Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
+            meaning: meaning_in(&lines),
         }
     }
 
     fn grace(text: &str) -> u32 {
         read(text).grace_seconds
+    }
+
+    #[test]
+    fn settings_that_change_what_a_command_means() {
+        for text in [
+            "",
+            "# Defaults runcwd=/srv\n",
+            "alice ALL=(ALL) CWD=* ALL\n",
+            "Defaults runcwd = \"*\", runchroot=*\n",
+        ] {
+            assert_eq!(read(text).meaning, Meaning::Plain, "{text}");
+        }
+        for (text, directories) in [
+            ("Defaults runcwd=/srv\n", &["/srv"][..]),
+            ("Defaults:alice env_reset, runcwd = \"/a b\"\n", &["/a b"]),
+            ("alice ALL=(ALL) CWD=~ ALL, CWD=/b /bin/c\n", &["~", "/b"]),
+            ("alice ALL=(ALL) CHROOT=/jail ALL\n", &[]),
+            ("Defaults runas_default=bob\n", &[]),
+            ("Defaults exempt_group=admin\n", &[]),
+        ] {
+            let directories = directories.iter().map(|&name| name.into()).collect();
+            assert_eq!(read(text).meaning, Meaning::Changed(directories), "{text}");
+        }
     }
 
     fn secure_path(text: &str) -> SecurePath {
@@ -786,10 +866,12 @@ mod tests {
         let read = Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
+            meaning: meaning_in(&lines),
         };
         let expected = Sudoers {
             secure_path: SecurePath::Set("/20".into()),
             grace_seconds: 0,
+            meaning: Meaning::Plain,
         };
         assert_eq!(read, expected);
         // One that includes itself, and one that is not there.

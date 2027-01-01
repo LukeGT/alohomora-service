@@ -105,8 +105,13 @@ impl Report {
 pub fn answer_check(channel: &mut UnixStream, sudo: u32) -> io::Result<()> {
     channel.read_exact(&mut [0; 1])?;
     // Without an answer, the core refuses.
-    let seen = Reading::of(sudo)?.seen();
-    channel.write_all(&seen)
+    let reading = Reading::of(sudo)?;
+    if !reading.can_be_checked {
+        return Err(io::Error::other(
+            "there are too many ways to read the arguments",
+        ));
+    }
+    channel.write_all(&reading.seen())
 }
 
 /// The core's end. What does not come in time counts as changed: the user can stop the helper.

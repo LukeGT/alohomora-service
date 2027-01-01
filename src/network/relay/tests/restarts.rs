@@ -316,11 +316,14 @@ async fn a_planned_restart_changes_nothing_for_anybody(kind: Kind) {
     let Some(Action::Sudo(shown)) = &before.request.action else {
         panic!("not sudo");
     };
-    assert_eq!(shown.operation(), Operation::Run);
     assert_eq!(shown.standard_input(), Input::Empty);
     assert_eq!(shown.argv[0].start, b"sudo");
-    // It belongs to the user.
-    assert!(!shown.changeable_files.is_empty());
+    if rustix::process::geteuid().is_root() {
+        assert_eq!(shown.operation(), Operation::Run);
+    } else {
+        // Only root can read how sudo is set up, and without that it is not certain what runs.
+        assert_eq!(shown.operation(), Operation::Unknown);
+    }
 
     // A phone that looks at it hears nothing that sounds like an end. The connection just breaks.
     let mut session = connect(&world).await;

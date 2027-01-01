@@ -6,20 +6,26 @@
 //! | [`report`] | What the helper passes to the core |
 //! | [`reading`] | Reads the sudo process, for the phone and for the second check |
 //! | [`arguments`] | A list of arguments that is too long for a request |
+//! | [`typed`] | The arguments before the older sudo wrote over them |
+//! | [`kind`] | Which sudo it is |
 //! | [`options`] | sudo's own options |
+//! | [`guesses`] | What could run if they are not understood |
 //! | [`runs`] | Which files decide what the command does |
 //! | [`files`] | Files as that process sees them |
 //! | [`password`] | The backup password in the place of the Linux password |
-//! | [`sudoers`] | Two settings of the sudoers file |
+//! | [`sudoers`] | What matters of the sudoers file |
 
 mod arguments;
 mod files;
+mod guesses;
+mod kind;
 pub mod options;
 mod password;
 mod reading;
 pub mod report;
 mod runs;
 pub mod sudoers;
+pub mod typed;
 
 use std::{
     convert::Infallible,

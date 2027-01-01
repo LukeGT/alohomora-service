@@ -11,6 +11,7 @@ Usage, as root:
   test_install.py harm         what other users, packages and full disks can do to it
   test_install.py by-hand      somebody takes the lines out of sudo's files, and starts the machine again
   test_install.py sudoers      whether the sudoers files are read as the real sudo reads them
+  test_install.py calls        whether what the phone gets is what the real sudo runs
   test_install.py copied       what becomes of a copy of the machine
 """
 
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import time
 
+import calls
 import sudoers
 from common import (
     FILES, HOME, PACKAGE, PASSWORD, PHONE, SOCKETS, STAND_IN, STATE, USER, Sudo, alohomora, as_user, equal, events,
@@ -1438,6 +1440,8 @@ def main():
         by_hand()
     elif sys.argv[1] == "sudoers":
         sudoers.compare()
+    elif sys.argv[1] == "calls":
+        calls.compare()
     elif sys.argv[1:] == ["copied"]:
         copied()
     elif sys.argv[1:] in (["all"], ["classic"]):

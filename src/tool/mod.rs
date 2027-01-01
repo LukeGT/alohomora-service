@@ -125,8 +125,8 @@ struct Revoke {
     phone: String,
 }
 
-/// Say what works and what does not. Exit code 0: all of it, 1: something is wrong, 2: a pairing waits, or
-/// sudo is on trial, 3: not set up yet, or sudo does not ask.
+/// Say what works and what does not. Exit code 1: something is wrong. Otherwise 2: sudo is on trial, or no phone
+/// can approve yet and a pairing waits. Otherwise 3: not set up yet, or sudo does not ask. 0: all of it works.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "doctor")]
 struct Doctor {}

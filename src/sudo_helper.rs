@@ -43,6 +43,7 @@ use crate::{
         sudo::{
             options::Options,
             report::{answer_check, Report},
+            typed::typed_or_shown,
         },
     },
     sudo_socket::{send, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
@@ -330,12 +331,7 @@ impl SudoProcess {
 
     /// `sudo -n`. What sudo does not understand either makes no difference.
     fn is_non_interactive(&self) -> bool {
-        let arguments = self.read("cmdline");
-        let arguments = arguments.strip_suffix(b"\0").unwrap_or(&arguments);
-        let arguments: Vec<_> = arguments
-            .split(|&byte| byte == 0)
-            .map(<[u8]>::to_vec)
-            .collect();
+        let arguments = typed_or_shown(self.number(), &self.read("cmdline"));
         Options::read(&arguments).is_ok_and(|options| options.non_interactive)
     }
 }
