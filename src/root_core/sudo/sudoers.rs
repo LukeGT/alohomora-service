@@ -15,7 +15,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::kind::Kind;
+use super::{
+    kind::Kind,
+    scope::{self, Caller, Scope},
+};
 
 /// Where sudo-rs looks, in this order. Only the first that is there counts. The older sudo knows only the last.
 const FILES: [&str; 2] = ["/etc/sudoers-rs", "/etc/sudoers"];
@@ -28,21 +31,29 @@ const DEEPEST: usize = 128;
 const GRACE: &str = "timestamp_timeout";
 const PATH: &str = "secure_path";
 const DEFAULTS: &str = "Defaults";
-/// What makes sudo run another program, in another directory or as another user than its arguments say: settings,
-/// and in a rule what has capitals.
-const DIRECTORIES: [&str; 2] = ["runcwd", "CWD"];
-const ROOTS: [&str; 2] = ["runchroot", "CHROOT"];
-/// The last ones are about variables, and no list of names says what they come to.
-const OTHERS: [&str; 5] = [
+/// What makes sudo run another program in another directory than its arguments say: a setting, and what a rule has.
+const DIRECTORY: [&str; 2] = ["runcwd", "CWD"];
+const ROOT: [&str; 2] = ["runchroot", "CHROOT"];
+/// Other settings that change what a command means. The last ones are about variables, and no list of names says
+/// what they come to.
+const OTHERS: [&str; 6] = [
     "runas_default",
     "exempt_group",
     "env_check",
     "env_delete",
     "env_file",
+    "restricted_env_file",
+];
+const ALIASES: [&str; 5] = [
+    "User_Alias",
+    "Runas_Alias",
+    "Host_Alias",
+    "Cmnd_Alias",
+    "Cmd_Alias",
 ];
 const KEEP: &str = "env_keep";
 const RESET: &str = "env_reset";
-/// From here the older sudo takes variables first, and the user's do not replace them.
+/// From here PAM gives variables to the older sudo. They replace those that `--preserve-env=` names.
 const ENVIRONMENT: &str = "/etc/environment";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,22 +70,23 @@ pub struct Sudoers {
     pub secure_path: SecurePath,
     /// The longest that may count, whomever it is for.
     pub grace_seconds: u32,
-    pub meaning: Meaning,
+    /// What the lines add that have anything to add, and whom each is for.
+    pub meanings: Vec<(Scope, Meaning)>,
+    /// Variables with the values that the older sudo may prefer to those that `--preserve-env=` names.
+    pub preferred: Vec<(String, String)>,
 }
 
-/// What the settings add to a command. Nothing, if it means what sudo's arguments say.
+/// What lines add to a command. Nothing, if it means what sudo's arguments say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meaning {
-    /// It may mean something else, for somebody.
+    /// It may mean something else.
     pub is_changed: bool,
     /// The directories that it may start in.
     pub directories: Vec<String>,
     /// It may run in another root directory.
     pub has_root: bool,
-    /// The user's variables that are kept for somebody. **Not those that sudo keeps anyway.**
+    /// The user's variables that are kept. **Not those that sudo keeps anyway.**
     pub kept: Vec<String>,
-    /// Variables with the values that the older sudo prefers to those of the user.
-    pub preferred: Vec<(String, String)>,
 }
 
 impl Sudoers {
@@ -86,32 +98,45 @@ impl Sudoers {
         let found = files.iter().find(|file| Path::new(file).exists());
         let lines = found.map(|file| whole(Path::new(file), None, 0));
         let (Some(Ok(lines)), Ok(graces)) = (lines, graces(None)) else {
-            return Self::UNKNOWN;
+            return Self::unknown();
         };
         Self {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces),
-            meaning: Meaning {
-                preferred: match kind {
-                    Kind::Rs => Vec::new(),
-                    Kind::Other => preferred(),
-                },
-                ..meaning_in(&lines, kind)
+            meanings: meanings_in(&lines, kind),
+            preferred: match kind {
+                Kind::Rs => Vec::new(),
+                Kind::Other => preferred(),
             },
         }
     }
 
-    const UNKNOWN: Self = Self {
-        secure_path: SecurePath::Unknown,
-        grace_seconds: DEFAULT_GRACE,
-        meaning: Meaning {
+    fn unknown() -> Self {
+        let meaning = Meaning {
             is_changed: true,
-            directories: Vec::new(),
-            has_root: false,
-            kept: Vec::new(),
+            ..Meaning::default()
+        };
+        Self {
+            secure_path: SecurePath::Unknown,
+            grace_seconds: DEFAULT_GRACE,
+            meanings: vec![(Scope::default(), meaning)],
             preferred: Vec::new(),
-        },
-    };
+        }
+    }
+
+    /// Of every line that may be for this call. `program` is as in [`Scope::may_include`].
+    pub fn meaning(&self, caller: &Caller, program: Option<&[u8]>) -> Meaning {
+        let mut all = Meaning::default();
+        for (scope, meaning) in &self.meanings {
+            if scope.may_include(caller, program) {
+                all.is_changed |= meaning.is_changed;
+                all.has_root |= meaning.has_root;
+                all.directories.extend_from_slice(&meaning.directories);
+                all.kept.extend_from_slice(&meaning.kept);
+            }
+        }
+        all
+    }
 }
 
 fn longest(graces: &[Grace]) -> u32 {
@@ -304,48 +329,150 @@ fn is_number(text: &str) -> bool {
     parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// **Any of the words counts, wherever it is in a line**, but for a comment. The value `*` only allows the user to
-/// choose, which then is among the arguments.
-fn meaning_in(lines: &[Line], kind: Kind) -> Meaning {
-    let mut meaning = Meaning::default();
-    for line in lines.iter().filter(|line| !is_comment(&line.text)) {
-        for word in DIRECTORIES.iter().chain(&ROOTS).chain(&OTHERS) {
-            for (at, _) in line.text.match_indices(word) {
-                let rest = line.text[at + word.len()..].trim_start();
-                let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
-                let value = match value.strip_prefix('"') {
-                    Some(quoted) => quoted.split('"').next(),
-                    None => value.split([' ', '\t', ',', ':']).next(),
-                };
-                let value = value.unwrap_or_default();
-                if value == "*" && !OTHERS.contains(word) {
-                    continue;
-                }
-                meaning.is_changed = true;
-                meaning.has_root |= ROOTS.contains(word);
-                if DIRECTORIES.contains(word) {
-                    meaning.directories.push(value.to_owned());
-                }
+fn meanings_in(lines: &[Line], kind: Kind) -> Vec<(Scope, Meaning)> {
+    let lines = lines.iter().filter(|line| !is_comment(&line.text));
+    let meanings = lines.flat_map(|line| {
+        let text = line.text.as_str();
+        let rest = text.strip_prefix(DEFAULTS);
+        match rest {
+            // `Defaults_1` is a name.
+            Some(rest) if !rest.starts_with(is_of_a_word) => vec![of_settings(text, kind)],
+            _ if ALIASES.contains(&text.split([' ', '\t']).next().unwrap_or_default()) => {
+                Vec::new()
             }
+            _ => of_a_rule(text),
         }
-        let Some(defaults) = settings(&line.text) else {
-            continue;
-        };
-        for setting in &defaults.settings {
-            if setting.contains(RESET) && kind == Kind::Other {
-                // `Some("")` is the setting alone.
-                let value = value_of(RESET, setting, defaults.is_for_all);
-                meaning.is_changed |= value != Some(Some(""));
-            }
-            if setting.contains(KEEP) {
-                match kept_by(setting, defaults.is_for_all) {
-                    Some(names) => meaning.kept.extend(names),
-                    None => meaning.is_changed = true,
-                }
+    });
+    let is_something = |(_, meaning): &(_, Meaning)| *meaning != Meaning::default();
+    meanings.filter(is_something).collect()
+}
+
+impl Meaning {
+    /// The value `*` only allows the user to choose, which then is among the arguments.
+    fn add_directory(&mut self, value: &str) {
+        if value != "*" {
+            self.is_changed = true;
+            self.directories.push(value.to_owned());
+        }
+    }
+
+    fn add_root(&mut self, value: &str) {
+        if value != "*" {
+            self.is_changed = true;
+            self.has_root = true;
+        }
+    }
+}
+
+/// A line that begins with `Defaults`.
+fn of_settings(line: &str, kind: Kind) -> (Scope, Meaning) {
+    let mut meaning = Meaning::default();
+    let rest = &line[DEFAULTS.len()..];
+    let listed = match rest.chars().next() {
+        Some(':') => scope::users(&rest[1..]),
+        Some('!') => scope::commands(&rest[1..]),
+        _ => None,
+    };
+    let (scope, line) = match listed {
+        Some((list, rest)) => {
+            let is_for_users = line[DEFAULTS.len()..].starts_with(':');
+            let scope = match is_for_users {
+                true => Scope {
+                    users: Some(list),
+                    commands: None,
+                },
+                false => Scope {
+                    users: None,
+                    commands: Some(list),
+                },
+            };
+            (scope, Cow::Owned(format!("{DEFAULTS} {rest}")))
+        }
+        None => (Scope::default(), Cow::Borrowed(line)),
+    };
+    let Some(defaults) = settings(&line) else {
+        // Nobody knows what this is.
+        meaning.is_changed = true;
+        meaning.has_root = line.contains(ROOT[0]);
+        return (scope, meaning);
+    };
+    // For sudo 1.9 `#1` can be a user, and no comment.
+    let goes_on = defaults
+        .comment
+        .filter(|comment| comment.starts_with(|c: char| c.is_ascii_digit() || c == '-'));
+    if let Some(more) = goes_on {
+        let names = [DIRECTORY[0], KEEP, RESET].into_iter().chain(OTHERS);
+        meaning.has_root = more.contains(ROOT[0]);
+        meaning.is_changed = meaning.has_root || names.into_iter().any(|name| more.contains(name));
+    }
+    let is_for_all = defaults.is_for_all;
+    for setting in &defaults.settings {
+        let value = |name| value_of(name, setting, is_for_all);
+        if let Some(Some(directory)) = value(DIRECTORY[0]) {
+            meaning.add_directory(&unquoted(directory));
+        }
+        if let Some(Some(root)) = value(ROOT[0]) {
+            meaning.add_root(&unquoted(root));
+        }
+        meaning.is_changed |= OTHERS.iter().any(|name| value(name).is_some());
+        // `Some("")` is the setting alone.
+        let is_reset = value(RESET).is_none_or(|value| value == Some(""));
+        meaning.is_changed |= kind == Kind::Other && !is_reset;
+        if value(KEEP).is_some() {
+            match kept_by(setting, is_for_all) {
+                Some(names) => meaning.kept.extend(names),
+                None => meaning.is_changed = true,
             }
         }
     }
-    meaning
+    (scope, meaning)
+}
+
+/// A rule with `CWD=` or `CHROOT=`, each of which also holds for the commands after it.
+fn of_a_rule(line: &str) -> Vec<(Scope, Meaning)> {
+    let users = scope::users(line).map(|(users, _)| users);
+    // `#1` is a user.
+    let end = line.match_indices('#').find(|&(at, _)| {
+        line[..at].ends_with([' ', '\t']) && !line[..at].contains('"') && is_comment(&line[at..])
+    });
+    let line = &line[..end.map_or(line.len(), |(at, _)| at)];
+    let mut meanings = Vec::new();
+    for word in [DIRECTORY[1], ROOT[1]] {
+        for at in words(word, line) {
+            let Some(rest) = line[at + word.len()..].trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let (value, rest) = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                None => rest.split_at(rest.find([' ', '\t', ',', ':']).unwrap_or(rest.len())),
+            };
+            let mut meaning = Meaning::default();
+            match word == ROOT[1] {
+                true => meaning.add_root(value),
+                false => meaning.add_directory(value),
+            }
+            let scope = Scope {
+                users: users.clone(),
+                commands: scope::commands_of_a_rule(rest),
+            };
+            meanings.push((scope, meaning));
+        }
+    }
+    meanings
+}
+
+fn is_of_a_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Where this is a word of its own.
+fn words<'a>(word: &'a str, text: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let found = text.match_indices(word).map(|(at, _)| at);
+    found.filter(move |&at| {
+        let (before, after) = (&text[..at], &text[at + word.len()..]);
+        !before.ends_with(is_of_a_word) && !after.starts_with(is_of_a_word)
+    })
 }
 
 /// `#1000` at the start of a rule is a user.
@@ -415,8 +542,8 @@ fn secure_path_in(lines: &[Line]) -> SecurePath {
 /// What a setting gives this name: `Some(None)` if it turns it off, and `None` if it is another setting. **If it
 /// is not for everybody, whom it is for stands before the first one**, in lists that may have blanks. So the name
 /// may then be anywhere.
-fn value_of<'a>(name: &str, setting: &'a str, is_for_all: bool) -> Option<Option<&'a str>> {
-    let at = setting.find(name)?;
+fn value_of<'a>(name: &'a str, setting: &'a str, is_for_all: bool) -> Option<Option<&'a str>> {
+    let at = words(name, setting).next()?;
     let (before, after) = (&setting[..at], setting[at + name.len()..].trim_start());
     let before = before.trim_end();
     if is_for_all && !before.trim_start_matches(['!', ' ', '\t']).is_empty() {
@@ -649,7 +776,103 @@ mod tests {
         Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
-            meaning: meaning_in(&lines, Kind::Other),
+            meanings: meanings_in(&lines, Kind::Other),
+            preferred: Vec::new(),
+        }
+    }
+
+    /// Of every line, whomever it is for.
+    fn meaning(text: &str) -> Meaning {
+        let mut sudoers = read(text);
+        for (scope, _) in &mut sudoers.meanings {
+            *scope = Scope::default();
+        }
+        sudoers.meaning(&Caller::new(0, vec![]), None)
+    }
+
+    /// As `alice` or whoever else, each line says whom it is for.
+    #[test]
+    fn a_word_counts_only_where_it_is_a_setting() {
+        for text in [
+            "Cmnd_Alias CHROOTS = /usr/bin/id, /usr/sbin/chroot\nbob ALL=(ALL) CHROOTS\n",
+            "%CHROOT_USERS ALL=(ALL) ALL\n",
+            "%CWD ALL=(ALL) ALL\n",
+            "User_Alias CWD_USERS = alice\nCWD_USERS ALL=(ALL) ALL\n",
+            "Cmnd_Alias A = /bin/env CHROOT\\=/a\n",
+            "alice ALL=(ALL) /bin/runchroot, /etc/env_file/x # CHROOT=/a\n",
+            "Defaults badpass_message=\"runchroot=/a env_file, CWD=/b\"\n",
+            "Defaults:runchroot env_reset\n",
+            "Defaults:my_env_file !lecture\n",
+            "Defaults env_reset # runcwd=/a\n",
+            "Defaults !runcwd, !runchroot\n",
+        ] {
+            assert_eq!(read(text).meanings, [], "{text}");
+        }
+        for (text, has_root) in [
+            ("alice ALL=(ALL)CHROOT = /a ALL\n", true),
+            ("alice ALL=NOPASSWD:CHROOT=/a ALL\n", true),
+            ("alice ALL=CHROOT=\"/a # b\" ALL\n", true),
+            ("Defaults_x ALL=(ALL) CHROOT=/a ALL\n", true),
+            ("User_Alias_x ALL=(ALL) CHROOT=/a ALL\n", true),
+            ("Defaults env_reset #1, runchroot=/a\n", true),
+            ("Defaults\"runchroot\"=/a\n", true),
+            ("Defaults@host runchroot=/a\n", true),
+            ("Defaults:runchroot runchroot=/a\n", true),
+            ("Defaults:!bob runcwd=/a\n", false),
+            ("Defaults !env_check\n", false),
+        ] {
+            let meaning = meaning(text);
+            assert_eq!(
+                (meaning.is_changed, meaning.has_root),
+                (true, has_root),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_line_says_whom_it_is_for() {
+        let of = |users: &[&str], commands: &[&str]| {
+            let owned = |list: &[&str]| {
+                (!list.is_empty()).then(|| list.iter().map(|&item| item.to_owned()).collect())
+            };
+            Scope {
+                users: owned(users),
+                commands: owned(commands),
+            }
+        };
+        for (text, expected) in [
+            (
+                "bob ALL=(ALL) CHROOT=/a /bin/id\n",
+                of(&["bob"], &["/bin/id"]),
+            ),
+            (
+                "bob, %adm ALL=(ALL) CWD=/a NOPASSWD: /bin/id -u, /bin/ls\n",
+                of(&["bob", "%adm"], &["/bin/id", "/bin/ls"]),
+            ),
+            (
+                "#1000 ALL=(ALL) /bin/ls, CWD=/a /bin/id, ALL\n",
+                of(&["#1000"], &[]),
+            ),
+            (
+                "bob, ADMINS ALL=(ALL) CWD=\"/a b\" /bin/id\n",
+                of(&[], &["/bin/id"]),
+            ),
+            (
+                "Defaults!/bin/id, /bin/ls runchroot=/a\n",
+                of(&[], &["/bin/id", "/bin/ls"]),
+            ),
+            (
+                "Defaults:bob,%adm env_keep += A\n",
+                of(&["bob", "%adm"], &[]),
+            ),
+            ("Defaults: bob env_check += A\n", of(&["bob"], &[])),
+            ("Defaults!LIST runcwd=/a\n", of(&[], &[])),
+            ("Defaults>bob runcwd=/a\n", of(&[], &[])),
+        ] {
+            let found = read(text).meanings;
+            assert_eq!(found.len(), 1, "{text}");
+            assert_eq!(found[0].0, expected, "{text}");
         }
     }
 
@@ -665,7 +888,7 @@ mod tests {
             "alice ALL=(ALL) CWD=* ALL\n",
             "Defaults runcwd = \"*\", runchroot=*\n",
         ] {
-            assert!(!read(text).meaning.is_changed, "{text}");
+            assert!(!meaning(text).is_changed, "{text}");
         }
         for (text, directories) in [
             ("Defaults runcwd=/srv\n", &["/srv"][..]),
@@ -685,7 +908,7 @@ mod tests {
             ("Defaults:alice env_keep = *\n", &[]),
             ("Defaults exempt_group=admin\n", &[]),
         ] {
-            let meaning = read(text).meaning;
+            let meaning = meaning(text);
             assert!(meaning.is_changed, "{text}");
             assert_eq!(meaning.directories, directories, "{text}");
             assert_eq!(meaning.has_root, text.contains("CHROOT"), "{text}");
@@ -707,14 +930,13 @@ mod tests {
                 &["A", "B"],
             ),
         ] {
-            let meaning = read(text).meaning;
+            let meaning = meaning(text);
             assert!(!meaning.is_changed, "{text}");
             assert_eq!(meaning.kept, kept, "{text}");
         }
         // sudo-rs always clears the environment.
         let lines = |text| whole(Path::new("/s"), Some((Path::new("/s"), text)), 0).unwrap();
-        let meaning = meaning_in(&lines("Defaults !env_reset\n"), Kind::Rs);
-        assert!(!meaning.is_changed);
+        assert!(meanings_in(&lines("Defaults !env_reset\n"), Kind::Rs).is_empty());
 
         let text = "A=b\n# c\nexport B = c\nC=\"d e\"\nD='f'\n";
         let expected = [("A", "b"), ("B ", " c"), ("C", "d e"), ("D", "f")];
@@ -995,12 +1217,14 @@ mod tests {
         let read = Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
-            meaning: meaning_in(&lines, Kind::Other),
+            meanings: meanings_in(&lines, Kind::Other),
+            preferred: Vec::new(),
         };
         let expected = Sudoers {
             secure_path: SecurePath::Set("/20".into()),
             grace_seconds: 0,
-            meaning: Meaning::default(),
+            meanings: Vec::new(),
+            preferred: Vec::new(),
         };
         assert_eq!(read, expected);
         // One that includes itself, and one that is not there.

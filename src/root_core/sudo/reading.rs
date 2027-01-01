@@ -20,7 +20,8 @@ use super::{
     kind::Kind,
     options::{file_name, Options, UnknownOptions},
     runs::{Runs, LOADED},
-    sudoers::{SecurePath, Sudoers},
+    scope::Caller,
+    sudoers::{Meaning, SecurePath, Sudoers},
     typed::{typed, Typed},
 };
 use crate::{
@@ -161,11 +162,43 @@ impl Reading {
             working,
             working_identity,
         };
-        reading.find_files(&Root::of(pid)?, sudoers);
+        reading.find_files(&Root::of(pid)?, sudoers, processes::groups(pid)?);
         Ok(reading)
     }
 
-    fn find_files(&mut self, root: &Root, sudoers: &Sudoers) {
+    /// What sudo does, and with which shell.
+    fn operation(&self, options: &Options) -> (Operation, Option<Vec<u8>>) {
+        // Without a command, the older sudo can be set to start a shell.
+        let has_command = options.operation() != Operation::Run || !options.command.is_empty();
+        let operation = match has_command {
+            true => options.operation(),
+            false => Operation::Shell,
+        };
+        let shell = match operation {
+            Operation::Login => target(options, self.uid).map(|account| account.shell),
+            Operation::Shell => self.own_shell(),
+            _ => None,
+        };
+        (operation, shell)
+    }
+
+    /// What the sudoers file adds to this call. A line counts unless it is certain that it is for another.
+    fn meaning(&self, sudoers: &Sudoers, groups: Vec<u32>) -> Meaning {
+        let command = self.options.as_ref().ok().and_then(|options| {
+            let (operation, shell) = self.operation(options);
+            match operation {
+                Operation::Run => options.command.first().cloned(),
+                // That is how a sudoers file calls it.
+                Operation::Edit => Some(b"sudoedit".to_vec()),
+                _ => shell,
+            }
+        });
+        let name = command.as_deref().map(file_name);
+        let name = name.filter(|name| ![&b""[..], b".", b".."].contains(name));
+        sudoers.meaning(&Caller::new(self.uid, groups), name)
+    }
+
+    fn find_files(&mut self, root: &Root, sudoers: &Sudoers, groups: Vec<u32>) {
         let own_path = own_path(&self.environment).map(str::to_owned);
         let path = match &sudoers.secure_path {
             SecurePath::Set(path) => Some(path.as_str()),
@@ -180,13 +213,14 @@ impl Reading {
             files: Vec::new(),
             reads_input: false,
         };
+        let meaning = self.meaning(sudoers, groups);
         // Nothing is looked for in another root directory.
-        if self.kind == Kind::Other && sudoers.meaning.has_root {
+        if self.kind == Kind::Other && meaning.has_root {
             self.can_be_checked = false;
             return;
         }
         let Ok(options) = &self.options else {
-            match self.guess(&mut runs, sudoers) {
+            match self.guess(&mut runs, &meaning) {
                 Some(directories) if !runs.budget.is_spent() => {
                     self.chosen_directories = directories;
                 }
@@ -196,25 +230,16 @@ impl Reading {
             self.running = runs.files;
             return;
         };
-        // Without a command, the older sudo can be set to start a shell.
         let has_command = options.operation() != Operation::Run || !options.command.is_empty();
-        let operation = match has_command {
-            true => options.operation(),
-            false => Operation::Shell,
-        };
-        let shell = match operation {
-            Operation::Login => target(options, self.uid).map(|account| account.shell),
-            Operation::Shell => self.own_shell(),
-            _ => None,
-        };
+        let (operation, shell) = self.operation(options);
         // The older sudo then edits files after all.
         let is_editor = shell
             .as_deref()
             .is_some_and(|shell| file_name(shell) == b"sudoedit");
         let is_odd = options.keeps_environment || is_editor;
-        let kept = self.kept(options, operation, sudoers);
+        let kept = self.kept(options, operation, sudoers, &meaning);
         self.is_understood = has_command
-            && !sudoers.meaning.is_changed
+            && !meaning.is_changed
             && (self.kind == Kind::Rs || !is_odd)
             && kept.is_some();
         let kept = kept.unwrap_or_default();
@@ -261,7 +286,7 @@ impl Reading {
                 runs.program(name, old.as_deref(), arguments, 0);
             }
         }
-        let others = self.directories_of(sudoers, target(options, self.uid));
+        let others = self.directories_of(&meaning, target(options, self.uid));
         for (at, directory) in [&working].into_iter().chain(&others).enumerate() {
             if let Some((name, arguments)) = call.as_ref().filter(|_| at > 0) {
                 runs.working = directory.clone();
@@ -326,18 +351,18 @@ impl Reading {
         options: &Options,
         operation: Operation,
         sudoers: &Sudoers,
+        meaning: &Meaning,
     ) -> Option<Vec<String>> {
-        let Sudoers {
-            meaning,
-            secure_path,
-            ..
-        } = sudoers;
+        let has = |name| variable(&self.environment, name).is_some();
         let mut by_setting = Vec::new();
         let runs = matches!(
             operation,
             Operation::Run | Operation::Shell | Operation::Login
         );
         if runs {
+            // Root's `PS1` gets the value of the first one. A shell runs what is in any of them.
+            // `PATH` decides which programs a script gets.
+            by_setting.extend(["SUDO_PS1", "PS1", "PS2", "PATH"]);
             by_setting.extend(meaning.kept.iter().map(String::as_str));
             // The older sudo keeps both of them or none.
             let account = ["USER", "LOGNAME"];
@@ -347,22 +372,25 @@ impl Reading {
         }
         by_setting.retain(|name| match *name {
             // sudo sets these itself then.
-            "PATH" => *secure_path == SecurePath::Unset,
+            "PATH" => !matches!(sudoers.secure_path, SecurePath::Set(_)),
             "HOME" | "SHELL" | "USER" | "LOGNAME" => operation != Operation::Login,
             _ => true,
         });
         let is_another = |(name, value): &(String, String)| {
-            by_setting.contains(&name.as_str())
+            // What a setting keeps, PAM does not replace.
+            options.preserved.contains(name)
+                && !by_setting.contains(&name.as_str())
                 && variable(&self.environment, name).is_some_and(|own| own != value.as_bytes())
         };
-        if meaning.preferred.iter().any(is_another) {
+        if sudoers.preferred.iter().any(is_another) {
             return None;
         }
         let mut kept: Vec<String> = Vec::new();
         let by_option = options.preserved.iter().map(String::as_str);
-        // Root's `PS1` gets the value of this one, and a shell runs what is in it.
-        let prompt = runs.then_some("SUDO_PS1");
-        for name in by_option.chain(by_setting).chain(prompt) {
+        for name in by_option.chain(by_setting) {
+            if name == "PS1" && has("SUDO_PS1") {
+                continue;
+            }
             let values = variables(&self.environment, name).count();
             // One sudo takes the first, and another the last.
             if values > 1 || name.len() > LONGEST_NAME && values > 0 {
@@ -403,8 +431,8 @@ impl Reading {
     }
 
     /// Where the sudoers file may let a command start.
-    fn directories_of(&self, sudoers: &Sudoers, target: Option<Account>) -> Vec<PathBuf> {
-        let directories = sudoers.meaning.directories.iter();
+    fn directories_of(&self, meaning: &Meaning, target: Option<Account>) -> Vec<PathBuf> {
+        let directories = meaning.directories.iter();
         directories
             .map(|directory| self.expand(directory.as_bytes(), target.clone()))
             .collect()
@@ -412,7 +440,7 @@ impl Reading {
 
     /// Adds all that could run if the options are not understood. Which directories these are in, or `None` if
     /// there is too much.
-    fn guess(&self, runs: &mut Runs, sudoers: &Sudoers) -> Option<Vec<Option<[i128; 2]>>> {
+    fn guess(&self, runs: &mut Runs, meaning: &Meaning) -> Option<Vec<Option<[i128; 2]>>> {
         let arguments = self.arguments.get(1..).unwrap_or_default();
         let may_be_cut = matches!(self.options, Err(UnknownOptions::Cut));
         let guesses = Guesses::of(arguments, may_be_cut)?;
@@ -429,7 +457,7 @@ impl Reading {
             if guesses.may_log_in {
                 directories.push(PathBuf::from(OsStr::from_bytes(&target.home)));
             }
-            directories.extend(self.directories_of(sudoers, Some(target.clone())));
+            directories.extend(self.directories_of(meaning, Some(target.clone())));
             let named = guesses.directories.iter();
             directories.extend(named.map(|name| self.expand(name, Some(target.clone()))));
         }

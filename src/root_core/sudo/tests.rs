@@ -21,6 +21,7 @@ use super::{
     kind::Kind,
     reading::Reading,
     report::Report,
+    scope::Scope,
     serve,
     sudoers::{Meaning, SecurePath, Sudoers},
     typed::Typed,
@@ -75,7 +76,8 @@ impl Waiting {
         let sudoers = Sudoers {
             secure_path: SecurePath::Set("/usr/local/sbin:/usr/sbin:/usr/bin".into()),
             grace_seconds: 0,
-            meaning: Meaning::default(),
+            meanings: Vec::new(),
+            preferred: Vec::new(),
         };
         Reading::with(self.pid(), Kind::Other, &sudoers).unwrap()
     }
@@ -477,10 +479,15 @@ impl Call {
     }
 
     fn read(&self, kind: Kind, meaning: Meaning) -> Reading {
+        self.read_with(kind, vec![(Scope::default(), meaning)])
+    }
+
+    fn read_with(&self, kind: Kind, meanings: Vec<(Scope, Meaning)>) -> Reading {
         let sudoers = Sudoers {
             secure_path: SecurePath::Set("/usr/sbin:/usr/bin".into()),
             grace_seconds: 0,
-            meaning,
+            meanings,
+            preferred: vec![("PROXY".into(), "system".into())],
         };
         let words = self.line.split(' ').map(|word| word.as_bytes().to_vec());
         let arguments = match self.has_memory {
@@ -596,7 +603,8 @@ fn a_path_that_is_not_plain_finds_no_command() {
     let sudoers = Sudoers {
         secure_path: SecurePath::Unset,
         grace_seconds: 0,
-        meaning: Meaning::default(),
+        meanings: Vec::new(),
+        preferred: Vec::new(),
     };
     let mut command = |environment: &[&[u8]]| {
         call.environment = environment.iter().map(|entry| entry.to_vec()).collect();
@@ -607,12 +615,13 @@ fn a_path_that_is_not_plain_finds_no_command() {
         read.unwrap()
             .to_request(Vec::new())
             .resolved_command
-            .unwrap()
+            .map(|command| String::from_utf8(command).unwrap())
     };
-    assert_eq!(command(&[b"PATH=/usr/bin"]), b"/usr/bin/env");
-    assert_eq!(command(&[b"PATH=/usr/bin", b"PATH=/home/a"]), b"env");
-    assert_eq!(command(&[b"PATH=/home/\xff:/usr/bin"]), b"env");
-    assert_eq!(command(&[]), b"env");
+    let some = |command: &str| Some(command.to_owned());
+    assert_eq!(command(&[b"PATH=/usr/bin"]), some("/usr/bin/env"));
+    assert_eq!(command(&[b"PATH=/usr/bin", b"PATH=/home/a"]), None);
+    assert_eq!(command(&[b"PATH=/home/\xff:/usr/bin"]), some("env"));
+    assert_eq!(command(&[]), some("env"));
 }
 
 /// The administrator can let commands start elsewhere.
@@ -712,7 +721,6 @@ fn what_settings_keep_is_shown_and_checked() {
     append(&place.join("file"));
     let meaning = |kept: &[&str]| Meaning {
         kept: kept.iter().map(|&name| name.into()).collect(),
-        preferred: vec![("PROXY".into(), "system".into())],
         ..Meaning::default()
     };
     let unknown = (Operation::Unknown, vec![]);
@@ -743,6 +751,13 @@ fn what_settings_keep_is_shown_and_checked() {
             shown("SUDO_PS1=x sudo env", kind, &[]),
             run(&["SUDO_PS1=x"])
         );
+        assert_eq!(
+            shown("PS1=x PS2=y sudo sh", kind, &[]),
+            run(&["PS1=x", "PS2=y"])
+        );
+        // That one replaces the other.
+        let both = shown("PS1=x SUDO_PS1=y sudo -s", kind, &["PS1"]);
+        assert_eq!(both, (Operation::Shell, vec!["SUDO_PS1=y".into()]));
         // sudo's own path is stricter.
         assert_eq!(shown("sudo env", kind, &["PATH"]), run(&[]));
         assert_eq!(
@@ -754,6 +769,7 @@ fn what_settings_keep_is_shown_and_checked() {
             "A=1 A=2 sudo env",
             "A=1 A=2 sudo --preserve-env=A env",
             "SUDO_PS1=1 SUDO_PS1=2 sudo env",
+            "PS1=1 PS1=2 sudo env",
             "SHELL=/bin/sh SHELL=/bin/bash sudo -s",
         ] {
             assert_eq!(shown(twice, kind, &["A"]), unknown, "{twice}");
@@ -775,14 +791,91 @@ fn what_settings_keep_is_shown_and_checked() {
         run(&["USER=a", "LOGNAME=b"])
     );
     assert_eq!(shown(names, Kind::Rs, &["USER"]), run(&["USER=a"]));
-    assert_eq!(
-        shown("PROXY=own sudo env", Kind::Other, &["PROXY"]),
-        unknown
-    );
-    assert_eq!(
-        shown("PROXY=system sudo env", Kind::Other, &["PROXY"]),
-        run(&["PROXY=system"])
-    );
+    let named = "PROXY=own sudo --preserve-env=PROXY env";
+    assert_eq!(shown(named, Kind::Other, &[]), unknown);
+    assert_eq!(shown(named, Kind::Other, &["PROXY"]), run(&["PROXY=own"]));
+    let same = "PROXY=system sudo --preserve-env=PROXY env";
+    assert_eq!(shown(same, Kind::Other, &[]), run(&["PROXY=system"]));
+}
+
+/// Without `secure_path`, sudo keeps the user's `PATH`.
+#[test]
+fn the_users_path_is_shown_if_the_command_gets_it() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let call = Call::new(&place, "sudo sh script");
+    let listed = |secure_path, kind| {
+        let sudoers = Sudoers {
+            secure_path,
+            grace_seconds: 0,
+            meanings: Vec::new(),
+            preferred: Vec::new(),
+        };
+        let words = ["sudo", "sh", "script"].map(|word| word.as_bytes().to_vec());
+        let (pid, environment) = (call.waiting.pid(), call.environment.clone());
+        let arguments = Ok(typed(words.to_vec()));
+        let read = Reading::called_with(pid, kind, &sudoers, arguments, environment).unwrap();
+        let kept = read.to_request(Vec::new()).preserved_environment;
+        kept.into_iter()
+            .map(|variable| variable.name)
+            .collect::<Vec<_>>()
+    };
+    for kind in [Kind::Rs, Kind::Other] {
+        assert_eq!(listed(SecurePath::Unset, kind), ["PATH"]);
+        assert_eq!(listed(SecurePath::Unknown, kind), ["PATH"]);
+        assert!(listed(SecurePath::Set("/usr/bin".into()), kind).is_empty());
+    }
+}
+
+/// A line for another user or command changes nothing for this one.
+#[test]
+fn settings_count_only_for_whom_they_are() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let own = Account::with_uid(geteuid().as_raw()).unwrap().name;
+    let read = |line: &str, user: Option<&str>, command: Option<&str>| {
+        let list = |item: Option<&str>| item.map(|item| vec![item.to_owned()]);
+        let scope = Scope {
+            users: list(user),
+            commands: list(command),
+        };
+        let jail = Meaning {
+            is_changed: true,
+            has_root: true,
+            ..Meaning::default()
+        };
+        let call = Call::new(&place, line);
+        call.read_with(Kind::Other, vec![(scope, jail)])
+            .can_be_checked
+    };
+    for (line, user, command, expected) in [
+        ("sudo env", Some("nobody-else"), None, true),
+        ("sudo env", Some(own.as_str()), None, false),
+        ("sudo env", None, Some("/usr/bin/id"), true),
+        ("sudo env", None, Some("/bin/env"), false),
+        ("sudo ./env", None, Some("/usr/bin/env"), false),
+        (
+            "SHELL=/bin/sh sudo -s env",
+            None,
+            Some("/usr/bin/env"),
+            true,
+        ),
+        (
+            "SHELL=/bin/sh sudo -s env",
+            None,
+            Some("/usr/bin/sh"),
+            false,
+        ),
+        // Nobody knows what runs.
+        ("sudo -P id", None, Some("/usr/bin/env"), false),
+        ("sudo /usr/bin/..", None, Some("/usr/bin/env"), false),
+    ] {
+        assert_eq!(
+            read(line, user, command),
+            expected,
+            "{line} {user:?} {command:?}"
+        );
+    }
 }
 
 /// If a change could not be noticed, nobody is asked.
