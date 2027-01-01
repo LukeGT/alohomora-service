@@ -187,6 +187,8 @@ enum Stop {
     Stuck,
     /// It is of another version.
     NotUnderstood,
+    /// Nobody was asked.
+    NotCheckable,
     Ended(End),
 }
 
@@ -345,6 +347,8 @@ fn is_readable(file: BorrowedFd) -> bool {
 enum NoQuestion {
     NoCore,
     Unreadable,
+    /// The phone could approve one thing, and another could run.
+    NotCheckable,
 }
 
 struct Asking<'a> {
@@ -376,6 +380,7 @@ impl Asking<'_> {
             Ok(stream) => stream,
             Err(NoQuestion::NoCore) => return Stop::NotRunning,
             Err(NoQuestion::Unreadable) => return Stop::Ended(End::Failed),
+            Err(NoQuestion::NotCheckable) => return Stop::NotCheckable,
         };
         let mut deadline = Instant::now() + self.patience.first;
         let mut late = Stop::NotAnswering;
@@ -396,6 +401,7 @@ impl Asking<'_> {
                     Ok(stream) => break stream,
                     Err(NoQuestion::NoCore) => {}
                     Err(NoQuestion::Unreadable) => return Stop::Ended(End::Failed),
+                    Err(NoQuestion::NotCheckable) => return Stop::NotCheckable,
                 }
                 let pause = Instant::now() + PAUSE;
                 while Instant::now() < pause {
@@ -420,11 +426,7 @@ impl Asking<'_> {
             Some(token) => FromHelper::AskAgain(token.clone()),
         };
         let stream = UnixStream::connect(&self.socket).map_err(|_| NoQuestion::NoCore)?;
-        let Some(report) = self.report() else {
-            // sudo may just have ended.
-            self.give_up();
-            return Err(NoQuestion::Unreadable);
-        };
+        let report = self.report().inspect_err(|_| self.give_up())?;
         let (own, cores) = UnixStream::pair().map_err(|_| NoQuestion::Unreadable)?;
         self.checks = Some(own);
         let descriptors = [report.as_fd(), cores.as_fd()];
@@ -443,13 +445,20 @@ impl Asking<'_> {
         }
     }
 
-    /// `None` if the process cannot be read, or not in time.
-    fn report(&self) -> Option<OwnedFd> {
+    fn report(&self) -> Result<OwnedFd, NoQuestion> {
         let sudo = self.sudo.number();
         let (tell, told) = mpsc::channel();
         // The process ends with the main thread, whatever this one is waiting for.
-        std::thread::spawn(move || tell.send(Report::of(sudo).and_then(|report| report.to_file())));
-        told.recv_timeout(READ_TIMEOUT).ok()?.ok()
+        std::thread::spawn(move || {
+            let report = Report::of(sudo).map_err(|_| NoQuestion::Unreadable);
+            tell.send(report.and_then(|report| match report.can_be_checked {
+                true => report.to_file().map_err(|_| NoQuestion::Unreadable),
+                false => Err(NoQuestion::NotCheckable),
+            }))
+        });
+        // Not in time, or sudo may just have ended.
+        told.recv_timeout(READ_TIMEOUT)
+            .unwrap_or(Err(NoQuestion::Unreadable))
     }
 
     /// Why to stop, apart from what the core says.
@@ -587,9 +596,11 @@ impl Stop {
             Self::NotRunning | Self::NotAnswering | Self::NotBack | Self::NotUnderstood => {
                 "your Linux password"
             }
-            Self::SudoIsOver | Self::Password | Self::Stuck | Self::Ended(_) => {
-                "your password or backup password"
-            }
+            Self::SudoIsOver
+            | Self::Password
+            | Self::Stuck
+            | Self::NotCheckable
+            | Self::Ended(_) => "your password or backup password",
         }
     }
 
@@ -601,6 +612,7 @@ impl Stop {
             Self::NotAnswering => "not answering",
             Self::NotBack => "stopped while you waited",
             Self::Stuck => "stopped responding",
+            Self::NotCheckable => wording::NOT_CHECKABLE,
             Self::NotUnderstood => "upgraded while you waited",
             Self::Ended(End::Denied) => wording::DENIED,
             Self::Ended(End::Expired) => wording::EXPIRED,

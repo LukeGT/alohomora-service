@@ -18,6 +18,9 @@ pub enum UnknownOptions {
     /// Whoever calls sudo chooses it, and it could pass for the command.
     #[error("sudo was started by another name")]
     OtherName,
+    /// Of the older sudo, if its memory cannot be read.
+    #[error("a list of variables may look like several arguments")]
+    Cut,
     #[error("not every sudo reads {0} alike")]
     Ambiguous(String),
 }

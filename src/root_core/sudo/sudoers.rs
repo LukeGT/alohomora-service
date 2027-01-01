@@ -31,7 +31,19 @@ const DEFAULTS: &str = "Defaults";
 /// What makes sudo run another program, in another directory or as another user than its arguments say: settings,
 /// and in a rule what has capitals.
 const DIRECTORIES: [&str; 2] = ["runcwd", "CWD"];
-const OTHERS: [&str; 4] = ["runchroot", "CHROOT", "runas_default", "exempt_group"];
+const ROOTS: [&str; 2] = ["runchroot", "CHROOT"];
+/// The last ones are about variables, and no list of names says what they come to.
+const OTHERS: [&str; 5] = [
+    "runas_default",
+    "exempt_group",
+    "env_check",
+    "env_delete",
+    "env_file",
+];
+const KEEP: &str = "env_keep";
+const RESET: &str = "env_reset";
+/// From here the older sudo takes variables first, and the user's do not replace them.
+const ENVIRONMENT: &str = "/etc/environment";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurePath {
@@ -50,12 +62,19 @@ pub struct Sudoers {
     pub meaning: Meaning,
 }
 
-/// Whether a command means what sudo's arguments say.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Meaning {
-    Plain,
-    /// It may mean something else, for somebody. These are the directories that it may start in.
-    Changed(Vec<String>),
+/// What the settings add to a command. Nothing, if it means what sudo's arguments say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meaning {
+    /// It may mean something else, for somebody.
+    pub is_changed: bool,
+    /// The directories that it may start in.
+    pub directories: Vec<String>,
+    /// It may run in another root directory.
+    pub has_root: bool,
+    /// The user's variables that are kept for somebody. **Not those that sudo keeps anyway.**
+    pub kept: Vec<String>,
+    /// Variables with the values that the older sudo prefers to those of the user.
+    pub preferred: Vec<(String, String)>,
 }
 
 impl Sudoers {
@@ -72,14 +91,26 @@ impl Sudoers {
         Self {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces),
-            meaning: meaning_in(&lines),
+            meaning: Meaning {
+                preferred: match kind {
+                    Kind::Rs => Vec::new(),
+                    Kind::Other => preferred(),
+                },
+                ..meaning_in(&lines, kind)
+            },
         }
     }
 
     const UNKNOWN: Self = Self {
         secure_path: SecurePath::Unknown,
         grace_seconds: DEFAULT_GRACE,
-        meaning: Meaning::Changed(Vec::new()),
+        meaning: Meaning {
+            is_changed: true,
+            directories: Vec::new(),
+            has_root: false,
+            kept: Vec::new(),
+            preferred: Vec::new(),
+        },
     };
 }
 
@@ -275,11 +306,10 @@ fn is_number(text: &str) -> bool {
 
 /// **Any of the words counts, wherever it is in a line**, but for a comment. The value `*` only allows the user to
 /// choose, which then is among the arguments.
-fn meaning_in(lines: &[Line]) -> Meaning {
-    let mut is_changed = false;
-    let mut directories = Vec::new();
-    for line in lines.iter().filter(|line| !line.text.starts_with('#')) {
-        for word in DIRECTORIES.iter().chain(&OTHERS) {
+fn meaning_in(lines: &[Line], kind: Kind) -> Meaning {
+    let mut meaning = Meaning::default();
+    for line in lines.iter().filter(|line| !is_comment(&line.text)) {
+        for word in DIRECTORIES.iter().chain(&ROOTS).chain(&OTHERS) {
             for (at, _) in line.text.match_indices(word) {
                 let rest = line.text[at + word.len()..].trim_start();
                 let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
@@ -288,20 +318,75 @@ fn meaning_in(lines: &[Line]) -> Meaning {
                     None => value.split([' ', '\t', ',', ':']).next(),
                 };
                 let value = value.unwrap_or_default();
-                if value == "*" {
+                if value == "*" && !OTHERS.contains(word) {
                     continue;
                 }
-                is_changed = true;
+                meaning.is_changed = true;
+                meaning.has_root |= ROOTS.contains(word);
                 if DIRECTORIES.contains(word) {
-                    directories.push(value.to_owned());
+                    meaning.directories.push(value.to_owned());
+                }
+            }
+        }
+        let Some(defaults) = settings(&line.text) else {
+            continue;
+        };
+        for setting in &defaults.settings {
+            if setting.contains(RESET) && kind == Kind::Other {
+                // `Some("")` is the setting alone.
+                let value = value_of(RESET, setting, defaults.is_for_all);
+                meaning.is_changed |= value != Some(Some(""));
+            }
+            if setting.contains(KEEP) {
+                match kept_by(setting, defaults.is_for_all) {
+                    Some(names) => meaning.kept.extend(names),
+                    None => meaning.is_changed = true,
                 }
             }
         }
     }
-    match is_changed {
-        true => Meaning::Changed(directories),
-        false => Meaning::Plain,
+    meaning
+}
+
+/// `#1000` at the start of a rule is a user.
+fn is_comment(line: &str) -> bool {
+    let rest = line.strip_prefix('#');
+    rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+}
+
+/// The names in `env_keep += "A B"`. `None` if it is anything but a list of plain names.
+fn kept_by(setting: &str, is_for_all: bool) -> Option<Vec<String>> {
+    let Some(value) = value_of(KEEP, setting, is_for_all)? else {
+        // None but what the command line says.
+        return Some(Vec::new());
+    };
+    let after = &setting[setting.find(KEEP)? + KEEP.len()..];
+    if after.trim_start().starts_with('-') {
+        return Some(Vec::new());
     }
+    let value = unquoted(value);
+    let is_plain = |name: &&str| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let names: Vec<_> = value.split_whitespace().collect();
+    let all_plain = !names.is_empty() && names.iter().all(is_plain);
+    all_plain.then(|| names.into_iter().map(str::to_owned).collect())
+}
+
+fn preferred() -> Vec<(String, String)> {
+    let text = fs::read(ENVIRONMENT).unwrap_or_default();
+    preferred_in(&String::from_utf8_lossy(&text))
+}
+
+fn preferred_in(text: &str) -> Vec<(String, String)> {
+    let variables = text.lines().filter_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("export").map_or(line, str::trim_start);
+        let (name, value) = line.split_once('=')?;
+        let quoted = ['"', '\'']
+            .iter()
+            .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote));
+        Some((name.to_owned(), quoted.unwrap_or(value).to_owned()))
+    });
+    variables.collect()
 }
 
 fn secure_path_in(lines: &[Line]) -> SecurePath {
@@ -564,7 +649,7 @@ mod tests {
         Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
-            meaning: meaning_in(&lines),
+            meaning: meaning_in(&lines, Kind::Other),
         }
     }
 
@@ -580,19 +665,63 @@ mod tests {
             "alice ALL=(ALL) CWD=* ALL\n",
             "Defaults runcwd = \"*\", runchroot=*\n",
         ] {
-            assert_eq!(read(text).meaning, Meaning::Plain, "{text}");
+            assert!(!read(text).meaning.is_changed, "{text}");
         }
         for (text, directories) in [
             ("Defaults runcwd=/srv\n", &["/srv"][..]),
             ("Defaults:alice env_reset, runcwd = \"/a b\"\n", &["/a b"]),
             ("alice ALL=(ALL) CWD=~ ALL, CWD=/b /bin/c\n", &["~", "/b"]),
             ("alice ALL=(ALL) CHROOT=/jail ALL\n", &[]),
+            ("#1000 ALL=(ALL) CWD=/srv ALL\n", &["/srv"]),
             ("Defaults runas_default=bob\n", &[]),
+            ("Defaults !env_reset\n", &[]),
+            ("Defaults mail_badpass, ! env_reset\n", &[]),
+            ("Defaults env_file=/etc/more\n", &[]),
+            ("Defaults restricted_env_file=/etc/more\n", &[]),
+            ("Defaults env_check += \"A\"\n", &[]),
+            ("Defaults env_delete -= \"LD_*\"\n", &[]),
+            ("Defaults env_keep += \"LC_* A\"\n", &[]),
+            ("Defaults env_keep += \"A=b\"\n", &[]),
+            ("Defaults:alice env_keep = *\n", &[]),
             ("Defaults exempt_group=admin\n", &[]),
         ] {
-            let directories = directories.iter().map(|&name| name.into()).collect();
-            assert_eq!(read(text).meaning, Meaning::Changed(directories), "{text}");
+            let meaning = read(text).meaning;
+            assert!(meaning.is_changed, "{text}");
+            assert_eq!(meaning.directories, directories, "{text}");
+            assert_eq!(meaning.has_root, text.contains("CHROOT"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_variables_that_settings_keep() {
+        for (text, kept) in [
+            ("Defaults env_reset\n", &[][..]),
+            ("# Defaults env_keep += \"A\"\n", &[]),
+            ("Defaults !env_keep\n", &[]),
+            ("Defaults env_keep -= \"A\"\n", &[]),
+            ("Defaults env_keep += \"A B_1\"\n", &["A", "B_1"]),
+            ("Defaults env_reset, env_keep = A # B\n", &["A"]),
+            ("Defaults:%sudo env_keep += \"A  B\"\n", &["A", "B"]),
+            (
+                "Defaults env_keep += A\nDefaults env_keep+=\"B\"\n",
+                &["A", "B"],
+            ),
+        ] {
+            let meaning = read(text).meaning;
+            assert!(!meaning.is_changed, "{text}");
+            assert_eq!(meaning.kept, kept, "{text}");
+        }
+        // sudo-rs always clears the environment.
+        let lines = |text| whole(Path::new("/s"), Some((Path::new("/s"), text)), 0).unwrap();
+        let meaning = meaning_in(&lines("Defaults !env_reset\n"), Kind::Rs);
+        assert!(!meaning.is_changed);
+
+        let text = "A=b\n# c\nexport B = c\nC=\"d e\"\nD='f'\n";
+        let expected = [("A", "b"), ("B ", " c"), ("C", "d e"), ("D", "f")];
+        assert_eq!(
+            preferred_in(text),
+            expected.map(|(name, value)| (name.into(), value.into()))
+        );
     }
 
     fn secure_path(text: &str) -> SecurePath {
@@ -866,12 +995,12 @@ mod tests {
         let read = Sudoers {
             secure_path: secure_path_in(&lines),
             grace_seconds: longest(&graces_in(&lines).unwrap()),
-            meaning: meaning_in(&lines),
+            meaning: meaning_in(&lines, Kind::Other),
         };
         let expected = Sudoers {
             secure_path: SecurePath::Set("/20".into()),
             grace_seconds: 0,
-            meaning: Meaning::Plain,
+            meaning: Meaning::default(),
         };
         assert_eq!(read, expected);
         // One that includes itself, and one that is not there.

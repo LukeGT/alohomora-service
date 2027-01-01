@@ -23,6 +23,7 @@ use super::{
     report::Report,
     serve,
     sudoers::{Meaning, SecurePath, Sudoers},
+    typed::Typed,
     ApprovedSudos,
 };
 use crate::{
@@ -74,7 +75,7 @@ impl Waiting {
         let sudoers = Sudoers {
             secure_path: SecurePath::Set("/usr/local/sbin:/usr/sbin:/usr/bin".into()),
             grace_seconds: 0,
-            meaning: Meaning::Plain,
+            meaning: Meaning::default(),
         };
         Reading::with(self.pid(), Kind::Other, &sudoers).unwrap()
     }
@@ -445,6 +446,15 @@ struct Call {
     waiting: Waiting,
     line: String,
     environment: Vec<Vec<u8>>,
+    /// Whether the memory of the process can be read.
+    has_memory: bool,
+}
+
+fn typed(arguments: Vec<Vec<u8>>) -> Typed {
+    Typed {
+        arguments,
+        pieces: Vec::new(),
+    }
 }
 
 impl Call {
@@ -459,6 +469,7 @@ impl Call {
         Self {
             waiting,
             line: line.to_owned(),
+            has_memory: true,
             environment: variables
                 .map(|variable| variable.as_bytes().to_vec())
                 .collect(),
@@ -472,20 +483,17 @@ impl Call {
             meaning,
         };
         let words = self.line.split(' ').map(|word| word.as_bytes().to_vec());
+        let arguments = match self.has_memory {
+            true => Ok(typed(words.collect())),
+            false => Err(words.collect()),
+        };
         let environment = self.environment.clone();
-        Reading::called_with(
-            self.waiting.pid(),
-            kind,
-            &sudoers,
-            words.collect(),
-            environment,
-        )
-        .unwrap()
+        Reading::called_with(self.waiting.pid(), kind, &sudoers, arguments, environment).unwrap()
     }
 
     /// The operation, and what the phone shows as the command, and whether that may be another.
     fn shown(&self, kind: Kind) -> (Operation, Option<Vec<u8>>, bool) {
-        let request = self.read(kind, Meaning::Plain).to_request(Vec::new());
+        let request = self.read(kind, Meaning::default()).to_request(Vec::new());
         let may_differ = request.changeable_files.first() == request.resolved_command.as_ref();
         (
             request.operation(),
@@ -496,7 +504,8 @@ impl Call {
 
     /// Whether an approval would still count after something was written to this file.
     fn is_still_after(&self, file: &Path) -> bool {
-        let seen = || [Kind::Rs, Kind::Other].map(|kind| self.read(kind, Meaning::Plain).seen());
+        let seen =
+            || [Kind::Rs, Kind::Other].map(|kind| self.read(kind, Meaning::default()).seen());
         let before = seen();
         append(file);
         let same = [before[0] == seen()[0], before[1] == seen()[1]];
@@ -563,7 +572,7 @@ fn the_shell_is_the_one_that_this_sudo_takes() {
             .iter()
             .map(|value| [b"SHELL=", *value].concat())
             .collect();
-        call.read(kind, Meaning::Plain)
+        call.read(kind, Meaning::default())
             .to_request(Vec::new())
             .shell
             .unwrap()
@@ -587,14 +596,14 @@ fn a_path_that_is_not_plain_finds_no_command() {
     let sudoers = Sudoers {
         secure_path: SecurePath::Unset,
         grace_seconds: 0,
-        meaning: Meaning::Plain,
+        meaning: Meaning::default(),
     };
     let mut command = |environment: &[&[u8]]| {
         call.environment = environment.iter().map(|entry| entry.to_vec()).collect();
         let words = vec![b"sudo".to_vec(), b"env".to_vec()];
         let environment = call.environment.clone();
         let pid = call.waiting.pid();
-        let read = Reading::called_with(pid, Kind::Other, &sudoers, words, environment);
+        let read = Reading::called_with(pid, Kind::Other, &sudoers, Ok(typed(words)), environment);
         read.unwrap()
             .to_request(Vec::new())
             .resolved_command
@@ -613,7 +622,11 @@ fn settings_that_change_the_command_make_it_unknown() {
     let place = directory.path().canonicalize().unwrap();
     fs::create_dir(place.join("other")).unwrap();
     let call = Call::new(&place, "sudo sh script");
-    let changed = || Meaning::Changed(vec![place.join("other").to_str().unwrap().into()]);
+    let changed = || Meaning {
+        is_changed: true,
+        directories: vec![place.join("other").to_str().unwrap().into()],
+        ..Meaning::default()
+    };
     for kind in [Kind::Rs, Kind::Other] {
         let request = call.read(kind, changed()).to_request(Vec::new());
         assert_eq!(request.operation(), Operation::Unknown);
@@ -656,7 +669,7 @@ fn what_could_run_may_not_change_whatever_the_options_mean() {
         let call = Call::new(&place, line);
         if line.contains("-E") {
             // sudo-rs drops it.
-            let seen = || call.read(Kind::Other, Meaning::Plain).seen();
+            let seen = || call.read(Kind::Other, Meaning::default()).seen();
             let before = seen();
             append(&place.join(file));
             assert_ne!(seen(), before, "{line}");
@@ -677,7 +690,7 @@ fn what_could_run_may_not_change_whatever_the_options_mean() {
     }
     // A directory that is made, or becomes another.
     let call = Call::new(&place, "sudo -P --chd later sh script");
-    let seen = || call.read(Kind::Other, Meaning::Plain).seen();
+    let seen = || call.read(Kind::Other, Meaning::default()).seen();
     let before = seen();
     fs::create_dir(place.join("later")).unwrap();
     let made = seen();
@@ -688,7 +701,169 @@ fn what_could_run_may_not_change_whatever_the_options_mean() {
 
     let many = format!("sudo {}-P sh script", "-n ".repeat(40));
     let call = Call::new(&place, &many);
-    assert!(!call.read(Kind::Other, Meaning::Plain).can_be_checked);
+    assert!(!call.read(Kind::Other, Meaning::default()).can_be_checked);
+}
+
+/// What the user's environment does to a command because of a setting, the phone has to show.
+#[test]
+fn what_settings_keep_is_shown_and_checked() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    append(&place.join("file"));
+    let meaning = |kept: &[&str]| Meaning {
+        kept: kept.iter().map(|&name| name.into()).collect(),
+        preferred: vec![("PROXY".into(), "system".into())],
+        ..Meaning::default()
+    };
+    let unknown = (Operation::Unknown, vec![]);
+    let shown = |line: &str, kind, kept: &[&str]| {
+        let request = Call::new(&place, line)
+            .read(kind, meaning(kept))
+            .to_request(Vec::new());
+        let variables = request.preserved_environment.iter().map(|variable| {
+            let value = String::from_utf8(variable.value.clone().unwrap().start).unwrap();
+            format!("{}={value}", variable.name)
+        });
+        (request.operation(), variables.collect::<Vec<_>>())
+    };
+    let run = |variables: &[&str]| {
+        (
+            Operation::Run,
+            variables
+                .iter()
+                .map(|&variable| variable.into())
+                .collect::<Vec<String>>(),
+        )
+    };
+    for kind in [Kind::Rs, Kind::Other] {
+        assert_eq!(shown("A=1 B=2 sudo env", kind, &["A", "C"]), run(&["A=1"]));
+        let both = shown("A=1 B=2 sudo --preserve-env=A,B env", kind, &["A"]);
+        assert_eq!(both, run(&["A=1", "B=2"]));
+        assert_eq!(
+            shown("SUDO_PS1=x sudo env", kind, &[]),
+            run(&["SUDO_PS1=x"])
+        );
+        // sudo's own path is stricter.
+        assert_eq!(shown("sudo env", kind, &["PATH"]), run(&[]));
+        assert_eq!(
+            shown("HOME=/a sudo -i env", kind, &["HOME"]),
+            (Operation::Login, vec![])
+        );
+        // Not every sudo takes the same one.
+        for twice in [
+            "A=1 A=2 sudo env",
+            "A=1 A=2 sudo --preserve-env=A env",
+            "SUDO_PS1=1 SUDO_PS1=2 sudo env",
+            "SHELL=/bin/sh SHELL=/bin/bash sudo -s",
+        ] {
+            assert_eq!(shown(twice, kind, &["A"]), unknown, "{twice}");
+        }
+        assert_eq!(shown("B=1 B=2 sudo env", kind, &["A"]), run(&[]));
+
+        let call = Call::new(&place, "BASH_ENV=file sudo bash -c true");
+        let seen = |kept: &[&str]| call.read(kind, meaning(kept)).seen();
+        for (kept, is_still) in [(&[][..], true), (&["BASH_ENV"], false)] {
+            let before = seen(kept);
+            append(&place.join("file"));
+            assert_eq!(seen(kept) == before, is_still, "{kept:?}");
+        }
+    }
+    // The older sudo treats these two as one, and prefers what the system sets.
+    let names = "USER=a LOGNAME=b sudo env";
+    assert_eq!(
+        shown(names, Kind::Other, &["USER"]),
+        run(&["USER=a", "LOGNAME=b"])
+    );
+    assert_eq!(shown(names, Kind::Rs, &["USER"]), run(&["USER=a"]));
+    assert_eq!(
+        shown("PROXY=own sudo env", Kind::Other, &["PROXY"]),
+        unknown
+    );
+    assert_eq!(
+        shown("PROXY=system sudo env", Kind::Other, &["PROXY"]),
+        run(&["PROXY=system"])
+    );
+}
+
+/// If a change could not be noticed, nobody is asked.
+#[test]
+fn what_cannot_be_checked_is_known_before() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    for number in 0..40 {
+        fs::create_dir(place.join(format!("d{number}"))).unwrap();
+    }
+    let can_be_checked =
+        |line: &str, kind, meaning| Call::new(&place, line).read(kind, meaning).can_be_checked;
+    for line in [
+        "sudo -R /jail env",
+        "sudo -nR/jail env",
+        "sudo --chroot=/jail env",
+        "sudo --chro /jail env",
+    ] {
+        assert!(
+            !can_be_checked(line, Kind::Other, Meaning::default()),
+            "{line}"
+        );
+    }
+    let jail = || Meaning {
+        is_changed: true,
+        has_root: true,
+        ..Meaning::default()
+    };
+    assert!(!can_be_checked("sudo env", Kind::Other, jail()));
+    assert!(can_be_checked(
+        "sudo env -R /jail",
+        Kind::Other,
+        Meaning::default()
+    ));
+
+    // Each of these is looked at in each of the directories.
+    let directories: String = (0..14).map(|number| format!("-D./d{number} ")).collect();
+    let many = format!("sudo -P {directories}sh -Z {}", "a ".repeat(10_000));
+    let start = std::time::Instant::now();
+    assert!(!can_be_checked(&many, Kind::Other, Meaning::default()));
+    println!("many ways took {:?}", start.elapsed());
+    // A single way may have many.
+    let many = format!("sudo sh -Z {}", "a ".repeat(50_000));
+    assert!(can_be_checked(&many, Kind::Other, Meaning::default()));
+    // An argument that names itself again and again.
+    let again = Call {
+        line: format!("sudo env -S {}", "-S\t".repeat(30_000)),
+        ..Call::new(&place, "sudo")
+    };
+    again.read(Kind::Other, Meaning::default());
+}
+
+/// Then a list may have been cut. Its pieces could be the command, or not.
+#[test]
+fn without_the_memory_of_the_process_a_list_is_not_certain() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    append(&place.join("script"));
+    let read = |line: &str, kind| {
+        let call = Call {
+            has_memory: false,
+            ..Call::new(&place, line)
+        };
+        let reading = call.read(kind, Meaning::default());
+        assert!(reading.can_be_checked, "{line}");
+        (reading.to_request(Vec::new()).operation(), reading.seen())
+    };
+    for line in [
+        "sudo --preserve-env=A sh script",
+        "sudo --preserve-en=A B C D sh script",
+    ] {
+        let (operation, before) = read(line, Kind::Other);
+        assert_eq!(operation, Operation::Unknown, "{line}");
+        append(&place.join("script"));
+        assert_ne!(read(line, Kind::Other).1, before, "{line}");
+    }
+    for line in ["sudo --preserve-env=A V=x sh script", "sudo sh script"] {
+        assert_eq!(read(line, Kind::Other).0, Operation::Run, "{line}");
+    }
+    let certain = read("sudo --preserve-env=A sh script", Kind::Rs);
+    assert_eq!(certain.0, Operation::Run);
 }
 
 /// For `tests/vm/calls.py`, which compares it with what the real sudo then runs. PAM starts this.
@@ -709,7 +884,11 @@ fn what_the_phone_would_get() {
         "user": request.target_user,
         "group": request.target_group,
         "directory": hex(directory.as_os_str().as_encoded_bytes()),
-        "kept": kept.map(|variable| &variable.name).collect::<Vec<_>>(),
+        "kept": kept
+            .map(|variable| (&variable.name, hex(&variable.value.as_ref().unwrap().start)))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "arguments": request.argv.iter().map(|argument| hex(&argument.start)).collect::<Vec<_>>(),
+        "can_be_checked": reading.can_be_checked,
     });
     println!("READING {reading}");
 }

@@ -33,6 +33,7 @@ use super::super::processes::{self, Disguise};
 use super::{
     arguments::shorten,
     reading::{list, Reading},
+    typed::joined,
 };
 
 /// A sudo call with the longest arguments that a request can have is a fifth of this.
@@ -50,6 +51,10 @@ pub struct Report {
     message: Vec<u8>,
     /// What the second check compares (6.6).
     pub seen: [u8; SEEN],
+    /// Which of sudo's arguments in `/proc` are pieces of a list ([`super::typed`]).
+    pieces: Vec<usize>,
+    /// Whether the second check can tell that nothing changed. Otherwise nobody is asked.
+    pub can_be_checked: bool,
     /// Among the processes that led to sudo.
     disguises: Vec<Disguise>,
 }
@@ -66,6 +71,8 @@ impl Report {
             sudo,
             message: reading.to_request(writers).encode_to_vec(),
             seen: reading.seen(),
+            can_be_checked: reading.can_be_checked,
+            pieces: reading.pieces,
             disguises: processes::disguises(sudo),
         })
     }
@@ -90,9 +97,14 @@ impl Report {
     /// The parts of a request, after comparing with what the core can see. That includes every argument,
     /// also those that the request leaves out.
     pub fn check(&self) -> io::Result<(Requester, Sudo)> {
+        if !self.can_be_checked {
+            return Err(io::Error::other("what would run cannot be checked"));
+        }
         let sudo: Sudo = load(&self.message).map_err(io::Error::other)?;
         let arguments = std::fs::read(format!("/proc/{}/cmdline", self.sudo))?;
-        let (arguments, omitted) = shorten(&list(&arguments));
+        let arguments = joined(list(&arguments), &self.pieces)
+            .ok_or_else(|| io::Error::other("the report joins other arguments"))?;
+        let (arguments, omitted) = shorten(&arguments);
         if (&sudo.argv, &sudo.omitted_arguments) != (&arguments, &omitted) {
             return Err(io::Error::other("the report has other arguments"));
         }
@@ -107,9 +119,7 @@ pub fn answer_check(channel: &mut UnixStream, sudo: u32) -> io::Result<()> {
     // Without an answer, the core refuses.
     let reading = Reading::of(sudo)?;
     if !reading.can_be_checked {
-        return Err(io::Error::other(
-            "there are too many ways to read the arguments",
-        ));
+        return Err(io::Error::other("what would run cannot be checked now"));
     }
     channel.write_all(&reading.seen())
 }
@@ -197,6 +207,8 @@ mod tests {
                 sudo: process.id(),
                 message: sudo.encode_to_vec(),
                 seen: [0; SEEN],
+                pieces: Vec::new(),
+                can_be_checked: true,
                 disguises: Vec::new(),
             };
             report.check().is_ok()

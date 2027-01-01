@@ -4,7 +4,7 @@
 
 use std::{fs::File, os::unix::fs::FileExt};
 
-use super::reading::list;
+use super::{guesses::is_list, reading::list};
 use crate::process_tree::ProcTree;
 
 const WORD: usize = size_of::<usize>();
@@ -15,8 +15,15 @@ const LAST: usize = 49;
 /// More than Linux takes.
 const MOST: usize = 4 * 1024 * 1024;
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Typed {
+    pub arguments: Vec<Vec<u8>>,
+    /// Which of those in `/proc` belong to the one before them.
+    pub pieces: Vec<usize>,
+}
+
 /// `None` if the memory cannot be read, or does not look like that.
-pub fn typed(pid: u32) -> Option<Vec<Vec<u8>>> {
+pub fn typed(pid: u32) -> Option<Typed> {
     let tree = ProcTree::system();
     let field = |number| tree.stat_field(pid, number)?.parse::<usize>().ok();
     let (stack, first, last) = (field(STACK)?, field(FIRST)?, field(LAST)?);
@@ -45,23 +52,50 @@ pub fn typed(pid: u32) -> Option<Vec<Vec<u8>>> {
 }
 
 /// `area` has all of them, and begins at `first`.
-fn cut(area: &[u8], first: usize, starts: &[usize]) -> Option<Vec<Vec<u8>>> {
+fn cut(area: &[u8], first: usize, starts: &[usize]) -> Option<Typed> {
     if starts.first() != Some(&first) {
         return None;
     }
     let ends = starts[1..].iter().copied().chain([first + area.len()]);
-    let arguments = starts.iter().zip(ends).map(|(start, end)| {
+    let mut typed = Typed {
+        arguments: Vec::new(),
+        pieces: Vec::new(),
+    };
+    let mut shown = 0;
+    for (start, end) in starts.iter().zip(ends) {
         let argument = area.get(start.checked_sub(first)?..end.checked_sub(first)?)?;
         let argument = argument.strip_suffix(b"\0")?;
-        let typed = |&byte: &u8| if byte == 0 { b',' } else { byte };
-        Some(argument.iter().map(typed).collect())
-    });
-    arguments.collect()
+        shown += 1;
+        for _ in argument.iter().filter(|&&byte| byte == 0) {
+            typed.pieces.push(shown);
+            shown += 1;
+        }
+        let comma = |&byte: &u8| if byte == 0 { b',' } else { byte };
+        typed.arguments.push(argument.iter().map(comma).collect());
+    }
+    Some(typed)
+}
+
+/// What `/proc` shows, with the pieces in their places. **Only a list of variables can have any**, so nobody can
+/// make something else of the arguments with this. `None` if they do not fit.
+pub fn joined(shown: Vec<Vec<u8>>, pieces: &[usize]) -> Option<Vec<Vec<u8>>> {
+    let mut pieces = pieces.iter().copied().peekable();
+    let mut arguments: Vec<Vec<u8>> = Vec::new();
+    for (at, argument) in shown.into_iter().enumerate() {
+        if pieces.next_if_eq(&at).is_none() {
+            arguments.push(argument);
+            continue;
+        }
+        let list = arguments.last_mut().filter(|list| is_list(list))?;
+        list.push(b',');
+        list.extend(argument);
+    }
+    pieces.next().is_none().then_some(arguments)
 }
 
 /// The same, or else what `/proc` shows.
 pub fn typed_or_shown(pid: u32, shown: &[u8]) -> Vec<Vec<u8>> {
-    typed(pid).unwrap_or_else(|| list(shown))
+    typed(pid).map_or_else(|| list(shown), |typed| typed.arguments)
 }
 
 #[cfg(test)]
@@ -77,8 +111,20 @@ mod tests {
         let starts = [100, 105, 127, 134].map(|at| at + 900);
         assert_eq!(
             cut(area, 1000, &starts).unwrap(),
-            expected.map(|argument| argument.as_bytes().to_vec())
+            Typed {
+                arguments: expected
+                    .map(|argument| argument.as_bytes().to_vec())
+                    .to_vec(),
+                pieces: vec![2, 3],
+            }
         );
+        let typed = cut(area, 1000, &starts).unwrap();
+        let shown = || list(area);
+        assert_eq!(joined(shown(), &typed.pieces), Some(typed.arguments));
+        // Nothing else can be joined, and nothing may be left.
+        for pieces in [&[0][..], &[1], &[2, 4], &[2, 3, 9], &[3]] {
+            assert_eq!(joined(shown(), pieces), None, "{pieces:?}");
+        }
         // Anything that does not fit is not taken.
         for starts in [
             &[][..],
@@ -108,7 +154,8 @@ mod tests {
         let found = typed(process.id());
         drop(process.stdin.take());
         process.wait().unwrap();
-        assert_eq!(found.unwrap(), shown);
+        let found = found.unwrap();
+        assert_eq!((&found.arguments, found.pieces.len()), (&shown, 0));
         assert_eq!(shown.len(), 7);
     }
 }
