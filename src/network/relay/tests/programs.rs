@@ -61,6 +61,16 @@ with_each_relay!(
     what_the_disk_does_not_take_has_failed_for_everybody,
     reads_that_nobody_waits_for_make_room,
     an_unlock_waits_longer_than_a_call,
+    a_store_waits_longer_than_a_call,
+    a_longer_store_is_approved_for_itself_alone,
+    a_store_that_nobody_wants_unlocked_is_withdrawn,
+    several_longer_stores_have_answers_of_their_own,
+    libsecret_stores_several_at_once,
+    prompts_that_are_mixed_up_store_nothing_wrong,
+    a_longer_store_survives_a_restart_of_the_core,
+    a_longer_store_ends_with_its_program_or_the_go_between,
+    a_longer_store_ends_with_the_hour,
+    keyring_stores_as_before,
     a_late_approval_changes_nothing_but_what_a_prompt_waits_for,
     the_core_may_come_later,
     a_new_go_between_starts_anew,
@@ -78,6 +88,12 @@ with_each_relay!(
 
 /// Set it to see that a program never needs an approval without a prompt: that fails at once then.
 const NO_CALL: &str = "ALOHOMORA_TEST_NO_CALL";
+/// Part of this program, because a virtual machine gets nothing else.
+const STORAGE: &str = include_str!("../../../../tests/programs/storage.py");
+const LIBSECRET: &str = include_str!("../../../../tests/programs/libsecret.py");
+const KEYRINGS: &str = include_str!("../../../../tests/programs/keyrings.py");
+/// In milliseconds. Otherwise it is as it is for real.
+const CALL: &str = "ALOHOMORA_TEST_CALL";
 const SOCKET: &str = "ALOHOMORA_TEST_SOCKET";
 const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
 /// Long enough for a slow program to start its prompt.
@@ -99,10 +115,12 @@ fn act_as_the_go_between() {
             look: Duration::from_secs(5),
             back: Duration::from_secs(15),
             prompt: PROMPT_IDLE,
-            call: match std::env::var_os(NO_CALL) {
-                Some(_) => Duration::ZERO,
-                None => Patience::default().call,
+            call: match (std::env::var_os(NO_CALL), std::env::var(CALL)) {
+                (Some(_), _) => Duration::ZERO,
+                (None, Ok(call)) => Duration::from_millis(call.parse().unwrap()),
+                (None, Err(_)) => Patience::default().call,
             },
+            again: Patience::default().again,
         };
         let ready = std::future::pending();
         run(bus.build().await.unwrap(), socket.into(), patience, ready).await
@@ -217,13 +235,23 @@ impl Programs {
     }
 
     async fn with(kind: Kind, store: Store<SimDisk>, settings: Settings) -> Option<Self> {
+        Self::with_call(kind, store, settings, None).await
+    }
+
+    /// Programs are told after this time that a call takes too long.
+    async fn with_call(
+        kind: Kind,
+        store: Store<SimDisk>,
+        settings: Settings,
+        call: Option<Duration>,
+    ) -> Option<Self> {
         if !has_tools() {
             return None;
         }
         let world = World::with(kind, store, settings, None).await;
         let bus = PrivateBus::start(&world.directory.0);
         let address = bus.address.clone();
-        let go_between = Self::start(&world, &address);
+        let go_between = Self::start_with(&world, &address, call);
         let programs = Self {
             world,
             go_between,
@@ -235,12 +263,17 @@ impl Programs {
     }
 
     fn start(world: &World, address: &str) -> Process {
+        Self::start_with(world, address, None)
+    }
+
+    fn start_with(world: &World, address: &str, call: Option<Duration>) -> Process {
         let test = "network::relay::tests::programs::act_as_the_go_between";
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--ignored", "--exact", test])
             .env(SOCKET, world.directory.0.join("programs"))
             .env(ADDRESS, address)
+            .envs(call.map(|call| (CALL, call.as_millis().to_string())))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         Process(tied(&mut command).spawn().unwrap())
@@ -293,10 +326,13 @@ impl Programs {
 
     /// It unlocks one item, waits for a line, and then prints its secret.
     fn python_reads(&self, service: &str) -> Process {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
+        self.python(STORAGE, &["read", service])
+    }
+
+    fn python(&self, script: &str, arguments: &[&str]) -> Process {
         let mut command = self.program(&python());
-        let child = tied(command.args(["-I", script, "read", service])).spawn();
-        Process(child.unwrap())
+        command.args(["-I", "-c", script]).args(arguments);
+        Process(tied(&mut command).spawn().unwrap())
     }
 
     /// As systemd does it.
@@ -654,9 +690,7 @@ impl Programs {
             let arguments = ["store", "--label=New", "service", "new"];
             return self.secret_tool_with(&arguments, "the value");
         }
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
-        let mut command = self.program(&python());
-        Process(tied(command.args(["-I", script, how])).spawn().unwrap())
+        self.python(STORAGE, &[how])
     }
 
     fn was_not_stored(&self, how: &str, end: &End, said: &str, why: &str) {
@@ -714,10 +748,8 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
     };
     let bus = programs.connect().await;
     let transfer = session_of(&bus).await;
-    let all = [
-        programs.stores("secret-tool"),
-        programs.stores("store-locked"),
-    ];
+    let (how, said) = STORES[1];
+    let program = programs.stores(how);
     // This one stays on the bus.
     let label = Value::from("New");
     let attributes = Value::from(HashMap::from([("service", "new")]));
@@ -737,10 +769,10 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
     let phone = async {
         let mut session = connect(&programs.world).await;
         let mut shown = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             shown.push(asked(&mut session).await);
         }
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert_eq!(settled(&mut session).await.outcome(), Outcome::Cancelled);
         }
         for shows in shown {
@@ -750,14 +782,9 @@ async fn what_was_not_approved_in_time_is_not_stored(kind: Kind) {
     };
     let start = Instant::now();
     let (error, ()) = tokio::join!(stays, phone);
-    assert_eq!(
-        error.unwrap_err(),
-        "org.freedesktop.DBus.Error.AccessDenied"
-    );
+    assert_eq!(error.unwrap_err(), IS_LOCKED);
     assert!(start.elapsed() > Duration::from_secs(20));
-    for (program, (how, said)) in all.into_iter().zip(STORES) {
-        programs.was_not_stored(how, &program.ends().await, said, "not approved in time");
-    }
+    programs.was_not_stored(how, &program.ends().await, said, "not approved in time");
 }
 
 async fn what_the_disk_does_not_take_has_failed_for_everybody(kind: Kind) {
@@ -852,8 +879,9 @@ async fn a_late_approval_changes_nothing_but_what_a_prompt_waits_for(kind: Kind)
     let (ends, (session, shown)) = tokio::join!(changes, phone);
     assert!(begin.elapsed() > Duration::from_secs(20));
     let (a, b, c, d, e, f, g) = ends;
-    for end in [a, b, c, d, e, f, g] {
-        assert_eq!(end.unwrap_err(), "org.freedesktop.DBus.Error.AccessDenied");
+    assert_eq!(a.unwrap_err(), IS_LOCKED);
+    for end in [b, c, d, e, f, g] {
+        assert_eq!(end.unwrap_err(), DENIED);
     }
     assert_eq!(disk.all_contents(), before);
     // Those answers were for nothing that waits, so the phone was thrown out.
@@ -917,6 +945,498 @@ async fn an_unlock_waits_longer_than_a_call(kind: Kind) {
         Outcome::Approved
     );
     assert_eq!(tool.ends().await, found("secret value one"));
+}
+
+/// Shorter than it is, so that the tests need not wait for it.
+const SHORT_CALL: Duration = Duration::from_secs(2);
+
+impl Programs {
+    async fn with_short_calls(kind: Kind) -> Option<Self> {
+        let call = Some(SHORT_CALL);
+        Self::with_call(kind, Sample::new().store, settings(), call).await
+    }
+
+    /// A phone that is connected, which needs a request.
+    async fn phone(&self) -> Session<'static> {
+        let tool = self.look_up_one();
+        let mut phone = connect(&self.world).await;
+        let shows = asked(&mut phone).await;
+        assert!(matches!(shows.request.action, Some(Action::Read(_))));
+        assert_eq!(answer(&mut phone, shows.deny()).await, Outcome::Denied);
+        tool.ends().await;
+        phone
+    }
+
+    /// No request waits, so the user's places are free, and the phone was asked nothing since.
+    async fn is_quiet(&self, phone: &mut Session<'_>) {
+        assert!(self.world.requests.list().await.unwrap().is_empty());
+        let heard = timeout(Duration::from_millis(500), phone.next()).await;
+        assert!(heard.is_err(), "{heard:?}");
+    }
+}
+
+/// With the real times. The phone is asked once for each, whatever the program does behind that.
+async fn a_store_waits_longer_than_a_call(kind: Kind) {
+    let Some(programs) = Programs::new(kind).await else {
+        return;
+    };
+    let begin = Instant::now();
+    let store = |service: &str| {
+        let arguments = ["store", "--label=New", "service", service];
+        programs.secret_tool_with(&arguments, "the value")
+    };
+    let approved = store("new");
+    let mut phone = connect(&programs.world).await;
+    let first = asked(&mut phone).await;
+    let denied = store("denied");
+    let second = asked(&mut phone).await;
+    // These take it for the end, and behave as they did.
+    let python = programs.stores("store-locked");
+    let third = asked(&mut phone).await;
+    let item = programs.python(LIBSECRET, &["item"]);
+    let fourth = asked(&mut phone).await;
+    for mut ends in [python.ends(), item.ends()].map(Box::pin) {
+        let end = ends.as_mut().await;
+        assert!(!end.is_success && end.output.is_empty(), "{end:?}");
+        assert!(end.errors.contains("not approved in time"), "{end:?}");
+    }
+    let waited = begin.elapsed();
+    assert!(waited > Duration::from_secs(23) && waited < Duration::from_secs(28));
+    let mut withdrawn = vec![third.hash, fourth.hash];
+    for _ in 0..2 {
+        let settled = settled(&mut phone).await;
+        assert_eq!(settled.outcome(), Outcome::Cancelled);
+        withdrawn.retain(|hash| hash.as_bytes()[..] != settled.request_hash);
+    }
+    assert!(withdrawn.is_empty());
+
+    sleep(Duration::from_secs(32).saturating_sub(begin.elapsed())).await;
+    let outcome = answer(&mut phone, first.approve(&PHONE)).await;
+    assert_eq!(outcome, Outcome::Approved);
+    // It was stored by then.
+    assert_eq!(programs.value_of("new").unwrap(), b"the value");
+    assert_eq!(approved.ends().await, found(""));
+    assert_eq!(answer(&mut phone, second.deny()).await, Outcome::Denied);
+    let end = denied.ends().await;
+    assert_eq!((end.code, end.output.as_str()), (Some(1), ""));
+    assert!(end.errors.contains("Alohomora: denied"), "{end:?}");
+    assert_eq!(programs.value_of("denied"), None);
+    programs.is_quiet(&mut phone).await;
+}
+
+/// A program that does by itself what libsecret does.
+struct Storing {
+    bus: Connection,
+    session: OwnedObjectPath,
+}
+
+const DEFAULT: &str = "/org/freedesktop/secrets/aliases/default";
+const IS_LOCKED: &str = "org.freedesktop.Secret.Error.IsLocked";
+const DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+
+impl Storing {
+    async fn new(programs: &Programs) -> Self {
+        let bus = programs.connect().await;
+        let session = session_of(&bus).await;
+        Self { bus, session }
+    }
+
+    async fn create(&self, label: &str, service: &str, value: &str) -> Result<(), String> {
+        let attributes = HashMap::from([("service", service)]);
+        let properties = HashMap::from([
+            (format!("{ITEM}.Label"), Value::from(label)),
+            (format!("{ITEM}.Attributes"), Value::from(attributes)),
+        ]);
+        let secret = (
+            &self.session,
+            Vec::<u8>::new(),
+            value.as_bytes(),
+            "text/plain",
+        );
+        let body = (properties, secret, true);
+        let called = call(&self.bus, DEFAULT, COLLECTION, "CreateItem", &body);
+        called.await.map(|_| ())
+    }
+
+    /// The first call, which takes too long. Returns what the phone was asked.
+    async fn begins(&self, service: &str, phone: &mut Session<'_>) -> Shows {
+        let (ended, shows) = tokio::join!(self.create("New", service, service), asked(phone));
+        assert_eq!(ended.unwrap_err(), IS_LOCKED);
+        shows
+    }
+
+    async fn unlocks(&self, path: &str) -> OwnedObjectPath {
+        unlock(&self.bus, &[&path.try_into().unwrap()]).await
+    }
+
+    /// The prompt is started. What is returned ends with whether it was dismissed.
+    async fn waits(&self) -> impl std::future::Future<Output = bool> {
+        start(&self.bus, &self.unlocks(DEFAULT).await).await
+    }
+}
+
+async fn a_longer_store_is_approved_for_itself_alone(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let (own, other) = (Storing::new(&programs).await, Storing::new(&programs).await);
+    let mut phone = programs.phone().await;
+    let (one, _) = find(&own.bus, "one").await;
+    let shows = own.begins("new", &mut phone).await;
+    // Another program cannot take it over.
+    let others = other.unlocks(DEFAULT).await;
+    let ended = own.waits().await;
+    phone.say(shows.approve(&PHONE)).await;
+    assert!(!ended.await);
+    call(&other.bus, &others, PROMPT, "Dismiss", &())
+        .await
+        .unwrap();
+
+    // Nothing is unlocked by it, for nobody.
+    for bus in [&own.bus, &other.bus] {
+        assert!(!find(bus, "one").await.1);
+    }
+    // Everything else is a request of its own, and is not stored.
+    let different = [
+        other.create("New", "new", "new"),
+        own.create("Other", "new", "new"),
+        own.create("New", "other", "new"),
+        own.create("New", "new", "other"),
+    ];
+    let reads = get(&own.bus, &one, &own.session);
+    let phones = async {
+        let mut shown = Vec::new();
+        for _ in 0..5 {
+            shown.push(asked(&mut phone).await);
+        }
+        for shows in shown {
+            phone.say(shows.deny()).await;
+            assert_eq!(settled(&mut phone).await.outcome(), Outcome::Denied);
+        }
+    };
+    let (ends, read, ()) = tokio::join!(futures_util::future::join_all(different), reads, phones);
+    for end in ends {
+        assert_eq!(end.unwrap_err(), DENIED);
+    }
+    assert_eq!(read.unwrap_err(), DENIED);
+    assert_eq!(programs.value_of("new"), None);
+
+    // The phone hears of it only now.
+    own.create("New", "new", "new").await.unwrap();
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Approved);
+    assert_eq!(programs.value_of("new").unwrap(), b"new");
+    // Once.
+    let (again, ()) = tokio::join!(own.create("New", "new", "new"), async {
+        let shows = asked(&mut phone).await;
+        assert_eq!(answer(&mut phone, shows.deny()).await, Outcome::Denied);
+    });
+    assert_eq!(again.unwrap_err(), DENIED);
+    programs.is_quiet(&mut phone).await;
+}
+
+async fn a_store_that_nobody_wants_unlocked_is_withdrawn(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let own = Storing::new(&programs).await;
+    let mut phone = programs.phone().await;
+    for how in ["nothing", "another", "prompt", "dismissed", "unused"] {
+        let shows = own.begins("new", &mut phone).await;
+        let begin = Instant::now();
+        let limit = match how {
+            "nothing" => 4,
+            "another" => {
+                // Another collection, and an item in this one. Their prompts are not for the store.
+                let (item, _) = find(&own.bus, "one").await;
+                own.unlocks(&item).await;
+                let other = programs.world.store.collections().unwrap();
+                let is_default = |one: &crate::root_core::store::Collection| {
+                    one.info.aliases.contains("default")
+                };
+                let other = other.iter().find(|one| !is_default(one)).unwrap();
+                own.unlocks(&crate::go_between::path_of(&other.id)).await;
+                4
+            }
+            "prompt" => {
+                own.unlocks(DEFAULT).await;
+                PROMPT_IDLE.as_secs() + 2
+            }
+            "dismissed" => {
+                let prompt = own.unlocks(DEFAULT).await;
+                let ended = start(&own.bus, &prompt).await;
+                call(&own.bus, &prompt, PROMPT, "Dismiss", &())
+                    .await
+                    .unwrap();
+                assert!(ended.await);
+                1
+            }
+            _ => {
+                let ended = own.waits().await;
+                phone.say(shows.approve(&PHONE)).await;
+                assert!(!ended.await);
+                crate::program_socket::GRANT.as_secs() + 1
+            }
+        };
+        assert_eq!(
+            settled(&mut phone).await.outcome(),
+            Outcome::Cancelled,
+            "{how}"
+        );
+        assert!(begin.elapsed() < Duration::from_secs(limit), "{how}");
+        if how == "nothing" {
+            assert!(begin.elapsed() > Duration::from_secs(1));
+        }
+        programs.is_quiet(&mut phone).await;
+    }
+    assert_eq!(programs.value_of("new"), None);
+}
+
+async fn several_longer_stores_have_answers_of_their_own(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let own = Storing::new(&programs).await;
+    let mut phone = programs.phone().await;
+    let services = ["a", "b", "c"];
+    let own = &own;
+    // One after the other, so that the prompts can be told apart.
+    let calls = [0, 1, 2].map(|at| async move {
+        sleep(Duration::from_millis(100 * at)).await;
+        let service = services[at as usize];
+        own.create("New", service, service).await
+    });
+    let (ends, shown) = tokio::join!(futures_util::future::join_all(calls), async {
+        let mut shown = HashMap::new();
+        for _ in services {
+            let shows = asked(&mut phone).await;
+            let Some(Action::Write(write)) = &shows.request.action else {
+                panic!("it does not write");
+            };
+            let service = write.target.as_ref().unwrap().attributes[0].value.clone();
+            shown.insert(service, shows);
+        }
+        shown
+    });
+    for end in ends {
+        assert_eq!(end.unwrap_err(), IS_LOCKED);
+    }
+    let mut prompts = Vec::new();
+    for _ in services {
+        prompts.push(own.waits().await);
+    }
+    // Each is answered by itself, and not in their order. The prompts are in the order of the errors, which
+    // is that of the calls.
+    let [a, b, c] = <[_; 3]>::try_from(prompts).ok().unwrap();
+    phone.say(shown["c"].approve(&PHONE)).await;
+    assert!(!c.await);
+    own.create("New", "c", "c").await.unwrap();
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Approved);
+    assert_eq!(answer(&mut phone, shown["a"].deny()).await, Outcome::Denied);
+    assert!(a.await);
+    assert_eq!(own.create("New", "a", "a").await.unwrap_err(), DENIED);
+    phone.say(shown["b"].approve(&PHONE)).await;
+    assert!(!b.await);
+    own.create("New", "b", "b").await.unwrap();
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Approved);
+    assert_eq!(
+        services.map(|service| programs.value_of(service)),
+        [None, Some(b"b".to_vec()), Some(b"c".to_vec())]
+    );
+    programs.is_quiet(&mut phone).await;
+}
+
+/// In threads, each of which waits for its own.
+async fn libsecret_stores_several_at_once(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let mut phone = programs.phone().await;
+    let program = programs.python(LIBSECRET, &["stores", "a", "b", "c"]);
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        shown.push(asked(&mut phone).await);
+    }
+    sleep(SHORT_CALL + Duration::from_secs(2)).await;
+    for shows in shown.iter().rev() {
+        let Some(Action::Write(write)) = &shows.request.action else {
+            panic!("it does not write");
+        };
+        let is_b = write
+            .target
+            .as_ref()
+            .unwrap()
+            .attributes
+            .iter()
+            .any(|one| one.value == "b");
+        let (said, outcome) = match is_b {
+            true => (shows.deny(), Outcome::Denied),
+            false => (shows.approve(&PHONE), Outcome::Approved),
+        };
+        assert_eq!(answer(&mut phone, said).await, outcome);
+    }
+    let end = program.ends().await;
+    assert_eq!(
+        end.output, "a stored\nb Alohomora: denied\nc stored\n",
+        "{end:?}"
+    );
+    assert_eq!(
+        ["a", "b", "c"].map(|service| programs.value_of(service).is_some()),
+        [true, false, true]
+    );
+    programs.is_quiet(&mut phone).await;
+}
+
+/// Each thread has the other's prompt. One of the two stores then ends, with an error.
+async fn prompts_that_are_mixed_up_store_nothing_wrong(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let own = Storing::new(&programs).await;
+    let mut phone = programs.phone().await;
+    let first = own.begins("a", &mut phone).await;
+    let firsts = own.waits().await;
+    let _second = own.begins("b", &mut phone).await;
+    let seconds = own.waits().await;
+    phone.say(first.approve(&PHONE)).await;
+    assert!(!firsts.await);
+    let error = own.create("New", "b", "b").await.unwrap_err();
+    assert_eq!(error, "org.freedesktop.DBus.Error.Failed");
+    assert!(seconds.await);
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    own.create("New", "a", "a").await.unwrap();
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Approved);
+    assert_eq!(programs.value_of("a").unwrap(), b"a");
+    assert_eq!(programs.value_of("b"), None);
+    programs.is_quiet(&mut phone).await;
+}
+
+async fn a_longer_store_survives_a_restart_of_the_core(kind: Kind) {
+    let Some(mut programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let arguments = ["store", "--label=New", "service", "new"];
+    let tool = programs.secret_tool_with(&arguments, "the value");
+    let own = Storing::new(&programs).await;
+    let mut phone = connect(&programs.world).await;
+    let shows = asked(&mut phone).await;
+    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    let mut phone = connect(&programs.world).await;
+    let again = asked(&mut phone).await;
+    is_next_version(&shows, &again);
+    assert_eq!(
+        answer(&mut phone, again.approve(&PHONE)).await,
+        Outcome::Approved
+    );
+    assert_eq!(tool.ends().await, found(""));
+    assert_eq!(programs.value_of("new").unwrap(), b"the value");
+
+    // Once it is approved, and before the second call: an error, and no other request.
+    let shows = own.begins("lost", &mut phone).await;
+    let ended = own.waits().await;
+    phone.say(shows.approve(&PHONE)).await;
+    assert!(!ended.await);
+    programs.world.kill_core().await;
+    programs.world.start_core();
+    assert_eq!(own.create("New", "lost", "lost").await.unwrap_err(), DENIED);
+    assert_eq!(programs.value_of("lost"), None);
+    let mut phone = programs.phone().await;
+    programs.is_quiet(&mut phone).await;
+}
+
+async fn a_longer_store_ends_with_its_program_or_the_go_between(kind: Kind) {
+    let Some(mut programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let arguments = ["store", "--label=New", "service", "new"];
+    let mut phone = programs.phone().await;
+    let tool = programs.secret_tool_with(&arguments, "the value");
+    asked(&mut phone).await;
+    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    drop(tool);
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    // Before it has wanted it unlocked.
+    let own = Storing::new(&programs).await;
+    own.begins("new", &mut phone).await;
+    let begin = Instant::now();
+    drop(own);
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    programs.is_quiet(&mut phone).await;
+
+    let tool = programs.secret_tool_with(&arguments, "the value");
+    asked(&mut phone).await;
+    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    programs.stop_go_between().await;
+    // At once, as systemd does it. The phone is not asked again.
+    programs.go_between =
+        Programs::start_with(&programs.world, &programs.address, Some(SHORT_CALL));
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
+    let end = timeout(LIMIT, tool.ends()).await.unwrap();
+    assert!(!end.is_success && !end.errors.is_empty(), "{end:?}");
+    programs.is_ready().await;
+    assert_eq!(programs.value_of("new"), None);
+    programs.is_quiet(&mut phone).await;
+}
+
+async fn a_longer_store_ends_with_the_hour(kind: Kind) {
+    let settings = Settings {
+        lifetime: SHORT_CALL + Duration::from_secs(3),
+        ..settings()
+    };
+    let call = Some(SHORT_CALL);
+    let store = Sample::new().store;
+    let Some(programs) = Programs::with_call(kind, store, settings, call).await else {
+        return;
+    };
+    let arguments = ["store", "--label=New", "service", "new"];
+    let mut phone = programs.phone().await;
+    let tool = programs.secret_tool_with(&arguments, "the value");
+    asked(&mut phone).await;
+    assert_eq!(settled(&mut phone).await.outcome(), Outcome::Expired);
+    let end = tool.ends().await;
+    assert!(
+        !end.is_success && end.errors.contains("Alohomora: expired"),
+        "{end:?}"
+    );
+    assert_eq!(programs.value_of("new"), None);
+    programs.is_quiet(&mut phone).await;
+}
+
+/// python-keyring unlocks first, which has always waited as long as it takes.
+async fn keyring_stores_as_before(kind: Kind) {
+    let Some(programs) = Programs::with_short_calls(kind).await else {
+        return;
+    };
+    let is_there = Command::new(python())
+        .args(["-I", "-c", "import keyring"])
+        .stderr(Stdio::null())
+        .status();
+    if !is_there.is_ok_and(|status| status.success()) {
+        assert!(std::env::var_os("CI").is_none(), "CI has to install it");
+        return eprintln!("SKIPPED: python-keyring is missing");
+    }
+    let mut phone = programs.phone().await;
+    for is_approved in [true, false] {
+        let program = programs.python(KEYRINGS, &[]);
+        let shows = asked(&mut phone).await;
+        assert!(matches!(shows.request.action, Some(Action::Read(_))));
+        sleep(SHORT_CALL + Duration::from_secs(1)).await;
+        let said = match is_approved {
+            true => shows.approve(&PHONE),
+            false => shows.deny(),
+        };
+        answer(&mut phone, said).await;
+        let end = program.ends().await;
+        assert_eq!(end.is_success, is_approved, "{end:?}");
+        assert!(
+            is_approved || end.errors.contains("KeyringLocked"),
+            "{end:?}"
+        );
+        programs.is_quiet(&mut phone).await;
+    }
+    assert_eq!(programs.value_of("new").unwrap(), b"the value");
 }
 
 async fn the_core_may_come_later(kind: Kind) {
@@ -1124,14 +1644,9 @@ async fn python_does_everything(kind: Kind) {
     let Some(programs) = Programs::new(kind).await else {
         return;
     };
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/storage.py");
     let mut session = None;
     for transfer in ["dh", "plain"] {
-        let mut command = programs.program(&python());
-        let child = tied(command.args(["-I", script, transfer]))
-            .spawn()
-            .unwrap();
-        let tool = Process(child);
+        let tool = programs.python(STORAGE, &[transfer]);
         if session.is_none() {
             session = Some(connect(&programs.world).await);
         }

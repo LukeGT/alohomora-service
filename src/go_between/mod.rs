@@ -9,7 +9,8 @@
 //! - its sessions, which are the keys that it agreed on for the transfer of secrets;
 //! - its prompts, each with what it is for;
 //! - the calls that wait for an answer, one of which may bring a secret to be stored;
-//! - approvals for the program's next call. The core has the key for them, not this.
+//! - approvals for the program's next call. The core has the key for them, not this;
+//! - stores that take longer than a call may, without their values ([`stores`]).
 //!
 //! **It runs as the user whose programs ask, and has no rights of its own.** Its memory is locked, cannot
 //! be read by the user's other processes, and is wiped as it is freed ([`wiping`]).
@@ -20,6 +21,7 @@
 mod caller;
 mod core;
 mod objects;
+mod stores;
 pub mod wiping;
 
 use std::{
@@ -37,7 +39,7 @@ use log::{info, warn};
 use serde::Serialize;
 use tokio::{
     signal::unix::{signal, SignalKind},
-    time::{sleep, timeout, timeout_at, Instant},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 use zbus::{
     fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
@@ -55,6 +57,7 @@ use self::{
         alias_path, collection_path, new_path, no_path, target_path, Object, Place, BASE,
         COLLECTION, INTROSPECTABLE, ITEM, PEER, PROMPT, PROPERTIES, SERVICE,
     },
+    stores::{Asking, Stored, Stores},
 };
 use crate::{
     dbus_server::secret_transfer::{
@@ -62,7 +65,7 @@ use crate::{
     },
     program_socket::{
         unreadable_label, Answer, Collection, Item, Question, Refusal, Target, Use, Wanted, Write,
-        DEFAULT_ALIAS,
+        DEFAULT_ALIAS, GRANT,
     },
     root_core::ids::{CollectionId, ItemId},
     secret_store::slugify,
@@ -105,6 +108,14 @@ impl Fault {
     fn no_session() -> Self {
         let name = "org.freedesktop.Secret.Error.NoSession";
         Self::new(name, "The program has no such session")
+    }
+
+    /// libsecret's store then wants the collection unlocked, and calls once more.
+    fn is_locked(why: NoAnswer) -> Self {
+        Self {
+            name: "org.freedesktop.Secret.Error.IsLocked",
+            ..why.into()
+        }
     }
 
     fn not_supported(text: &str) -> Self {
@@ -239,6 +250,10 @@ struct Resolved {
 fn parse<'m, B: DynamicDeserialize<'m>>(body: &'m zbus::message::Body) -> Result<B, Fault> {
     let invalid = |_| Fault::invalid("These are not the arguments of this method");
     body.deserialize().map_err(invalid)
+}
+
+fn too_late() -> NoAnswer {
+    Refusal::NotApproved("not approved in time".to_owned()).into()
 }
 
 fn reply(call: &Message, body: &(impl Serialize + DynamicType)) -> Answered {
@@ -597,6 +612,11 @@ impl GoBetween {
         caller: &Arc<Caller>,
         objects: Vec<OwnedObjectPath>,
     ) -> Answered {
+        if let [path] = &objects[..] {
+            if let Some(prompt) = self.prompt_for_store(caller, path).await? {
+                return reply(call, &(Vec::<OwnedObjectPath>::new(), prompt));
+            }
+        }
         let targets = self.find_targets(&objects).await?;
         let all = objects.into_iter().zip(targets);
         let (unlocked, locked): (Vec<_>, Vec<_>) =
@@ -608,6 +628,32 @@ impl GoBetween {
         let (paths, targets) = locked.into_iter().unzip();
         let prompt = self.new_prompt(caller, Work::Unlock { targets, paths })?;
         reply(call, &(unlocked, prompt))
+    }
+
+    /// If a store in this collection waits that the program was told is locked. The prompt then is for that
+    /// store, and the phone is not asked anything else.
+    async fn prompt_for_store(
+        self: &Arc<Self>,
+        caller: &Arc<Caller>,
+        path: &OwnedObjectPath,
+    ) -> Result<Option<OwnedObjectPath>, Fault> {
+        // Without asking the core first, so that several calls stay in their order.
+        let found = match caller.with_stores(|stores| stores.at_path(path)) {
+            None if caller.with_stores(|stores| stores.is_waiting()) => {
+                let target = self.find_target(path).await?;
+                caller.with_stores(|stores| stores.in_collection(&target))
+            }
+            found => found,
+        };
+        let Some((stored, asking)) = found else {
+            return Ok(None);
+        };
+        let work = Work::Store {
+            stored,
+            asking,
+            path: path.clone(),
+        };
+        self.new_prompt(caller, work).map(Some)
     }
 
     // ---- Collections and items ----
@@ -652,7 +698,12 @@ impl GoBetween {
                     item_type: text(&properties, ITEM, "Type")?,
                     replace,
                 };
-                let written = self.write(caller, own, &write, &value, called).await?;
+                let header = call.header();
+                let path = header.path().ok_or_else(Fault::unknown_object)?;
+                let path = path.to_owned().into();
+                let written = self
+                    .create(caller, (&path, own), &write, &value, called)
+                    .await?;
                 reply(call, &(target_path(&written), no_path()))
             }
             _ => Err(unknown_method()),
@@ -751,9 +802,6 @@ impl GoBetween {
     /// The same for a write, in the item or collection that is `covered`.
     ///
     /// Without a grant, there is an answer before the program stops waiting for one ([`Patience::call`]).
-    /// A prompt could wait longer, but libsecret does not tell its caller if a prompt for a write was
-    /// denied, and `secret-tool store` would then say that it stored the secret.
-    ///
     /// The value goes to the core only once it is approved in time, so nothing is stored later.
     async fn write(
         &self,
@@ -771,15 +819,91 @@ impl GoBetween {
             value: value.clone(),
         };
         work.require_fits()?;
-        let grants = caller.take_grants(&[covered]);
-        if let Some((grant, _)) = grants.and_then(|mut grants| grants.pop()) {
-            if let Some(done) = self.core.use_grant(grant.connection, &work).await {
-                return self.written(done?).await;
-            }
+        if let Some(done) = self.write_with_grant(caller, covered, &work).await? {
+            return self.written(done).await;
         }
         let wanted = Wanted::Write(write.clone());
         let done = self.approved(caller, &wanted, &work, Some(called)).await?;
         self.written(done).await
+    }
+
+    /// `None` if there is no grant for it, or it is gone.
+    async fn write_with_grant(
+        &self,
+        caller: &Caller,
+        covered: Target,
+        work: &core::Work,
+    ) -> Result<Option<Outcome>, Fault> {
+        let grants = caller.take_grants(&[covered]);
+        let Some((grant, _)) = grants.and_then(|mut grants| grants.pop()) else {
+            return Ok(None);
+        };
+        let done = self.core.use_grant(grant.connection, work).await;
+        Ok(done.transpose()?)
+    }
+
+    /// The same for a new item, called at `path`. **If it is not approved in time for this call, its request
+    /// stays on the phones** for as long as any other, and the program is told that the collection is locked
+    /// ([`stores`]). Whoever takes that for the end of it has an error, as for every other late approval, and
+    /// the request is withdrawn soon.
+    ///
+    /// A prompt for the call itself would be simpler, but libsecret does not tell its caller if that was
+    /// denied, and `secret-tool store` would then say that it stored the secret.
+    async fn create(
+        self: &Arc<Self>,
+        caller: &Arc<Caller>,
+        (path, covered): (&OwnedObjectPath, Target),
+        write: &Write,
+        value: &Zeroizing<Vec<u8>>,
+        called: Instant,
+    ) -> Result<Target, Fault> {
+        let work = core::Work {
+            used: Use::Write {
+                write: write.clone(),
+                length: value.len(),
+            },
+            value: value.clone(),
+        };
+        work.require_fits()?;
+        let stored = Stored::new(write, value);
+        if let Some(answer) = caller.with_stores(|stores| stores.take_answer(&stored)) {
+            let done = self.core.use_grant(answer?, &work).await;
+            // Never asks again.
+            let lost = || NoAnswer::from(Refusal::NotApproved("the approval is lost".to_owned()));
+            return self.written(done.ok_or_else(lost)??).await;
+        }
+        if let Some(prompt) = caller.mixed_up(&stored) {
+            // The other store gets its answer once this prompt ends.
+            if let Some(nothing) = caller.end_prompt(&prompt) {
+                self.completed(caller, &prompt, Err(nothing)).await;
+            }
+            return Err(Fault::failed(
+                "Alohomora: the program stores several things at once. Try this one again",
+            ));
+        }
+        if let Some(done) = self.write_with_grant(caller, covered, &work).await? {
+            return self.written(done).await;
+        }
+        let (own, asker, wanted) = (self.clone(), caller.clone(), Wanted::Write(write.clone()));
+        let mut asking: Asking =
+            Box::pin(async move { own.core.ask(asker.program(), &wanted).await });
+        let in_time = timeout_at(called + self.core.patience.call, &mut asking).await;
+        if let Ok(outcome) = in_time {
+            let done = self.use_approval(outcome?, &work).await?;
+            return self.written(done).await;
+        }
+        let wait = |stores: &mut Stores| stores.wait(stored, path.clone(), asking);
+        let number = caller.with_stores(wait);
+        let caller = caller.clone();
+        let patience = self.core.patience.again;
+        tokio::spawn(async move {
+            tokio::select! {
+                () = sleep(patience) => {}
+                () = caller.gone.cancelled() => {}
+            }
+            caller.with_stores(|stores| stores.withdraw(number));
+        });
+        Err(Fault::is_locked(too_late()))
     }
 
     /// Does `work` with an approval of its own. `called` is when the program called, if it waits for the
@@ -798,11 +922,12 @@ impl GoBetween {
             Some(called) => timeout_at(called + self.core.patience.call, asked).await,
             None => Ok(asked.await),
         };
-        let too_late = |_| {
-            let why = "not approved in time".to_owned();
-            NoAnswer::from(Refusal::NotApproved(why))
-        };
-        match asked.map_err(too_late)?? {
+        self.use_approval(asked.map_err(|_| too_late())??, work)
+            .await
+    }
+
+    async fn use_approval(&self, outcome: Outcome, work: &core::Work) -> Result<Outcome, Fault> {
+        match outcome {
             Outcome::Granted(connection) => {
                 let done = self.core.use_grant(connection, work).await;
                 Ok(done.ok_or(NoAnswer::NotAnswering)??)
@@ -873,12 +998,17 @@ impl GoBetween {
         caller: &Arc<Caller>,
         work: Work,
     ) -> Result<OwnedObjectPath, Fault> {
+        let patience = self.core.patience.prompt;
+        let patience = match &work {
+            // It is on the phones already, and an approval does not last longer.
+            Work::Store { .. } => patience.min(GRANT),
+            Work::Unlock { .. } | Work::CreateCollection { .. } => patience,
+        };
         let path = new_path("prompt");
         if !caller.add_prompt(path.clone(), work) {
             return Err(Fault::failed("The program has too many prompts already"));
         }
         let (own, caller, idle) = (self.clone(), caller.clone(), path.clone());
-        let patience = self.core.patience.prompt;
         tokio::spawn(async move {
             tokio::select! {
                 () = sleep(patience) => {}
@@ -939,6 +1069,22 @@ impl GoBetween {
                 caller.add_grant(Grant::new(targets, connection));
                 Ok(Value::from(paths))
             }
+            Work::Store {
+                stored,
+                asking,
+                path,
+            } => {
+                let answer = match asking.await {
+                    Ok(Outcome::Granted(connection)) => Ok(connection),
+                    Ok(_) => Err(NoAnswer::NotAnswering),
+                    Err(why) => Err(why),
+                };
+                let refused = answer.as_ref().err().cloned();
+                // Before the program hears that the prompt has ended, whatever the answer is: libsecret
+                // calls once more even if it was denied.
+                self.answer_store(caller, stored, answer);
+                refused.map_or_else(|| Ok(Value::from(vec![path])), |why| Err(why.into()))
+            }
             Work::CreateCollection { label } => {
                 let wanted = Wanted::CreateCollection { label };
                 let created = self.other(caller, &wanted, None).await?;
@@ -946,6 +1092,25 @@ impl GoBetween {
                 Ok(Value::from(collection_path(&created)))
             }
         }
+    }
+
+    /// Keeps the answer for the program's second call, for as long as a program may take to start a prompt.
+    fn answer_store(
+        &self,
+        caller: &Arc<Caller>,
+        stored: Stored,
+        answer: Result<core::Connection, NoAnswer>,
+    ) {
+        let until = Instant::now() + self.core.patience.prompt;
+        caller.with_stores(|stores| stores.answer(stored, answer, until));
+        let caller = caller.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = sleep_until(until) => {}
+                () = caller.gone.cancelled() => {}
+            }
+            caller.with_stores(Stores::forget_old);
+        });
     }
 
     // ---- Signals ----

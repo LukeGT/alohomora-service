@@ -19,6 +19,7 @@ use zbus::{
 use super::{
     core::{self, Program},
     objects::no_path,
+    stores::{Asking, Stored, Stores},
 };
 use crate::{
     dbus_server::secret_transfer::SessionTransfer,
@@ -56,6 +57,12 @@ pub enum Work {
         targets: Vec<Target>,
         paths: Vec<OwnedObjectPath>,
     },
+    /// The program wants this unlocked, and has a store in it on the phones.
+    Store {
+        stored: Stored,
+        asking: Asking,
+        path: OwnedObjectPath,
+    },
     CreateCollection {
         label: String,
     },
@@ -66,7 +73,7 @@ impl Work {
     /// than what it expects.
     fn nothing(&self) -> Value<'static> {
         match self {
-            Self::Unlock { .. } => Value::from(Vec::<OwnedObjectPath>::new()),
+            Self::Unlock { .. } | Self::Store { .. } => Value::from(Vec::<OwnedObjectPath>::new()),
             Self::CreateCollection { .. } => Value::from(no_path()),
         }
     }
@@ -77,6 +84,7 @@ impl Work {
     fn farewell(&self) -> Result<Value<'static>, Value<'static>> {
         match self {
             Self::Unlock { paths, .. } => Ok(Value::from(paths.clone())),
+            Self::Store { path, .. } => Ok(Value::from(vec![path.clone()])),
             Self::CreateCollection { .. } => Err(self.nothing()),
         }
     }
@@ -89,6 +97,8 @@ struct Prompt {
     nothing: Value<'static>,
     farewell: Result<Value<'static>, Value<'static>>,
     dismissed: CancellationToken,
+    /// For [`Work::Store`].
+    stored: Option<Stored>,
 }
 
 #[derive(Default)]
@@ -96,6 +106,7 @@ struct Kept {
     sessions: HashMap<OwnedObjectPath, Box<dyn SessionTransfer + Send>>,
     prompts: HashMap<OwnedObjectPath, Prompt>,
     grants: Vec<Grant>,
+    stores: Stores,
 }
 
 pub struct Caller {
@@ -177,11 +188,16 @@ impl Caller {
         let prompts = &mut self.kept().prompts;
         let has_room = prompts.len() < MAX_PROMPTS;
         if has_room {
+            let stored = match &work {
+                Work::Store { stored, .. } => Some(stored.clone()),
+                Work::Unlock { .. } | Work::CreateCollection { .. } => None,
+            };
             let prompt = Prompt {
                 nothing: work.nothing(),
                 farewell: work.farewell(),
                 work: Some(work),
                 dismissed: CancellationToken::new(),
+                stored,
             };
             prompts.insert(path, prompt);
         }
@@ -222,6 +238,23 @@ impl Caller {
             (path, prompt.farewell)
         });
         ended.collect()
+    }
+
+    // Stores
+
+    pub fn with_stores<R>(&self, run: impl FnOnce(&mut Stores) -> R) -> R {
+        run(&mut self.kept().stores)
+    }
+
+    /// The prompt of a store whose second call has come, while it still waits and another one was answered.
+    /// So the program has mixed up their prompts, which libsecret can do in several threads.
+    pub fn mixed_up(&self, stored: &Stored) -> Option<OwnedObjectPath> {
+        let kept = self.kept();
+        let mut prompts = kept.prompts.iter();
+        let (path, _) = prompts.find(|(_, prompt)| prompt.stored.as_ref() == Some(stored))?;
+        kept.stores
+            .has_answered_beside(stored)
+            .then(|| path.clone())
     }
 
     // Grants

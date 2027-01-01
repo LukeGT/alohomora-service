@@ -40,6 +40,8 @@ pub struct Patience {
     /// an answer. **Whoever was told that it failed must not find it done later**, so this is shorter. Nor
     /// may a request that nobody waits for take a place from others (6.7).
     pub call: Duration,
+    /// For a program to want a collection unlocked, after it was told that its store there takes longer.
+    pub again: Duration,
 }
 
 impl Default for Patience {
@@ -49,6 +51,7 @@ impl Default for Patience {
             back: Duration::from_secs(60),
             prompt: Duration::from_secs(60),
             call: Duration::from_secs(24),
+            again: Duration::from_secs(2),
         }
     }
 }

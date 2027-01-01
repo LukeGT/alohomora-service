@@ -218,6 +218,20 @@ systemctl start "user@${uid}"
 wait_active "programs@${uid}"
 ok "it goes and comes back with the user's manager"
 
+# Stores that take longer than a call may, with this distribution's libsecret and Python libraries. They have a
+# bus, a core and a phone of their own.
+install -m 0755 "${here}/phone" /usr/local/bin/alohomora-tests
+setpriv --reuid "${uid}" --regid "${uid}" --init-groups --reset-env env CI=true PATH=/usr/bin:/bin \
+    /usr/local/bin/alohomora-tests --test-threads=4 \
+    programs::with_a_stand_in::{a_store_waits_longer,a_longer_store,a_store_that_nobody_wants_unlocked} \
+    programs::with_a_stand_in::{several_longer_stores,libsecret_stores_several,prompts_that_are_mixed_up} \
+    programs::with_a_stand_in::keyring_stores >/tmp/longer-stores 2>&1 || {
+    grep -v ' \.\.\. ok$' /tmp/longer-stores | cut -c1-2000 >&2
+    fail "stores that take longer than a call may"
+}
+grep -q '^test result: ok. 10 passed' /tmp/longer-stores || fail "not all of these tests ran"
+ok "a store waits as long as it takes, with this libsecret, and is asked for once"
+
 core="$(pid core)" network="$(pid network)"
 kill -KILL "${network}"
 sleep 5
