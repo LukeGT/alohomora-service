@@ -584,7 +584,7 @@ fn step_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         Step::NewPhone(phone) => {
             let what = match task {
                 Task::FirstPhone => "choose the backup password on",
-                Task::Phone | Task::BackupPassword => "confirm with your fingerprint on",
+                Task::Phone { .. } | Task::BackupPassword => "confirm with your fingerprint on",
             };
             let text = format!("{what} the phone {}.", named(&phone));
             (with_details(waiting(text), &phone), Exit::Waiting)
@@ -600,7 +600,7 @@ fn step_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
             });
             let password = match task {
                 Task::FirstPhone => " The backup password is set.",
-                Task::Phone | Task::BackupPassword => "",
+                Task::Phone { .. } | Task::BackupPassword => "",
             };
             let text = format!(
                 "Done: the phone {} is paired, with the id {}.{by}{password}",
@@ -651,7 +651,7 @@ fn step_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
             let next = match task {
                 // The store is closed until then.
                 Task::FirstPhone => "Restart the computer, and then",
-                Task::Phone | Task::BackupPassword => {
+                Task::Phone { .. } | Task::BackupPassword => {
                     "Once the disk works again, `sudo alohomora status` says which it is. Then"
                 }
             };
@@ -664,11 +664,24 @@ fn step_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         }
         Step::Failed(why) => {
             let next = match task {
-                Task::FirstPhone => "Nothing was set up. To start again, run: sudo alohomora setup",
-                Task::Phone => "Nothing was paired. To start again, run: sudo alohomora pair",
-                Task::BackupPassword => {
-                    "The old backup password stays. To start again, run: sudo alohomora backup-password"
+                Task::FirstPhone => {
+                    "Nothing was set up. To start again, run: sudo alohomora setup".to_owned()
                 }
+                Task::Phone {
+                    by_password,
+                    replaces,
+                } => {
+                    let replaces = replaces.map(|old| format!(" --replaces {}", short(&old)));
+                    let by = by_password.then_some(" --backup-password");
+                    format!(
+                        "Nothing was paired. To start again, run: sudo alohomora pair{}{}",
+                        replaces.unwrap_or_default(),
+                        by.unwrap_or_default()
+                    )
+                }
+                Task::BackupPassword => "The old backup password stays. To start again, run: sudo \
+                                         alohomora backup-password"
+                    .to_owned(),
             };
             let why = show::escape(why.trim_end_matches('.').as_bytes());
             (vec![format!("Failed: {why}. {next}")], Exit::Failed)

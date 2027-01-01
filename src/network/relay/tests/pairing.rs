@@ -3,7 +3,9 @@
 
 use std::{future::Future, time::Duration};
 
-use alohomora_protocol::{approval_request::Action, host_message::Body, Outcome, PairTrial};
+use alohomora_protocol::{
+    approval_request::Action, host_message::Body, Outcome, PairCancel, PairTrial,
+};
 use tokio::time::{sleep, timeout};
 
 use super::{
@@ -41,6 +43,7 @@ with_each_relay!(
     a_phone_approves_another_one,
     the_backup_password_pairs_a_phone_when_all_are_lost,
     a_wrong_code_ends_it_wherever_it_is_typed,
+    a_phone_cancels_and_the_command_says_so,
     a_second_device_in_the_window_is_refused,
     a_phone_can_come_back_at_every_step,
     a_new_command_takes_the_place_of_the_last,
@@ -170,6 +173,13 @@ impl<'a> Joined<'a> {
         let answer = self.new.confirm(&world.way.host, &trial);
         self.session.say(answer).await;
         self.is_paired().await;
+    }
+
+    /// As the app does, it leaves at once.
+    async fn cancels(self) {
+        let mut session = self.session;
+        session.say(PairCancel {}).await;
+        session.leave().await;
     }
 
     async fn is_paired(&mut self) {
@@ -442,6 +452,68 @@ async fn a_wrong_code_ends_it_wherever_it_is_typed(kind: Kind) {
     world.fails(&["code", &joined.code], "Nothing waits").await;
     assert!(joined.session.next().await.is_none());
     assert_eq!(world.phones(), ["Phone"]);
+}
+
+async fn a_phone_cancels_and_the_command_says_so(kind: Kind) {
+    let phone = new_phone("Tablet");
+    let world = not_set_up(kind).await;
+    let link = world.link(&["setup"]).await;
+    let joined = world.joins(&phone, &link).await;
+    world.stands(Exit::Waiting, "Tablet").await;
+    let code = joined.code.clone();
+    joined.cancels().await;
+    let text = "Failed: cancelled on the phone. Nothing was set up. To start again, run: sudo \
+                alohomora setup";
+    world.stands(Exit::Failed, text).await;
+    world.fails(&["code", &code], "Nothing waits").await;
+
+    let world = World::new(kind).await;
+    let link = world.link(&["pair"]).await;
+    let joined = world.joins(&phone, &link).await;
+    world.stands(Exit::Waiting, "paired already").await;
+    let mut asked = world.way.connect(&PHONE).await.unwrap();
+    let shows = asked.fetch().await;
+    joined.cancels().await;
+    let settled = asked.settled().await;
+    assert_eq!(settled.outcome(), Outcome::Cancelled);
+    assert_eq!(settled.request_hash, shows.hash.as_bytes());
+    let text = "Failed: cancelled on the phone. Nothing was paired. To start again, run: sudo \
+                alohomora pair";
+    world.stands(Exit::Failed, text).await;
+
+    let link = world.link(&["pair", "--backup-password"]).await;
+    let joined = world.joins(&phone, &link).await;
+    world.stands(Exit::Waiting, "Tablet").await;
+    joined.cancels().await;
+    world
+        .stands(Exit::Failed, &format!("{text} --backup-password"))
+        .await;
+
+    assert_eq!(world.phones(), ["Phone"]);
+
+    // Without this option, the next phone would not replace the old one.
+    let words = ["pair", "--replaces", "Phone", "--backup-password"];
+    let link = world.link(&words).await;
+    let joined = world.joins(&phone, &link).await;
+    world.stands(Exit::Waiting, "Tablet").await;
+    joined.cancels().await;
+    let text = world.stands(Exit::Failed, "--replaces").await;
+    let (_, again) = text.split_once("run: sudo ").unwrap();
+    let again = again.lines().next().unwrap();
+    let id = PHONE.id().to_string();
+    assert_eq!(
+        again,
+        format!("alohomora pair --replaces {} --backup-password", &id[..8])
+    );
+    let again: Vec<_> = again.split(' ').skip(1).collect();
+    let mut joined = world.joins(&phone, &world.link(&again).await).await;
+    let words = ["code", &joined.code];
+    runs_with(PASSPHRASE, &words, &world.commands)
+        .await
+        .unwrap();
+    joined.confirms(&world).await;
+    assert_eq!(world.phones(), ["Tablet"]);
+    assert!(world.opens(PASSPHRASE));
 }
 
 /// Somebody else in the chat opens the link first, or later.

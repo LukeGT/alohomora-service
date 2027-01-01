@@ -3,7 +3,8 @@
 use std::{process::Child, sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    host_message::Body, load, HostMessage, Outcome, Pending, PhoneHello, SetBackupPassword, Shown,
+    host_message::Body, load, HostMessage, Outcome, PairCancel, Pending, PhoneHello,
+    SetBackupPassword, Shown,
 };
 use rustix::process::geteuid;
 use tokio::{
@@ -427,8 +428,9 @@ async fn nonsense_ends_the_phones_connection() {
         // An unknown field, and a second `PhoneHello`.
         [Said::from(hello()).0, vec![0x7a, 0]].concat(),
         [Said::from(hello()).0, Said::from(hello()).0].concat(),
-        // `PairRequest` from a phone that is paired.
+        // `PairRequest` and `PairCancel` from a phone that is paired.
         vec![0x1a, 0],
+        Said::from(PairCancel {}).0,
     ];
     for bytes in malformed {
         let mut hostile = Hostile::new().await;

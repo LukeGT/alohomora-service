@@ -42,7 +42,12 @@ pub const BACKUP_PASSWORD: &str = "Backup password";
 #[serde(rename_all = "snake_case")]
 pub enum Task {
     FirstPhone,
-    Phone,
+    Phone {
+        /// It is approved with the backup password, and not by another phone.
+        by_password: bool,
+        /// The phone that is to go.
+        replaces: Option<DeviceId>,
+    },
     BackupPassword,
 }
 
@@ -175,7 +180,7 @@ impl Tasks {
     ) -> Result<String, NotStarted> {
         let mut running = self.0.lock().await;
         stop(running.take()).await;
-        let task = approver.task();
+        let task = approver.task(wanted.replaces);
         let opened = pairing.open().await?;
         let link = opened.link.clone();
         let (codes, given) = mpsc::channel(1);
