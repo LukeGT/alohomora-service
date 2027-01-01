@@ -503,6 +503,20 @@ async fn an_approval_that_comes_together_with_an_interruption_does_not_count() {
     }
 }
 
+/// Only the core knows whether a phone is asked. Until it has said so, nothing else does.
+#[tokio::test]
+async fn nobody_is_asked_before_the_core_says_so() {
+    let directory = TempDir::new();
+    stand_in_core(directory.path(), |stream| {
+        std::thread::sleep(Duration::from_secs(2));
+        say_approved(stream);
+    });
+    let mut sudo = Sudo::in_directory(directory.path());
+    sudo.ends().await;
+    let text = "Alohomora: not answering yet. Press Enter for password:";
+    assert_eq!(sudo.shown().trim(), text);
+}
+
 /// The phone is told that it is over, and by nothing that alerts.
 async fn it_leaves_the_phone(world: &World) {
     let pushes = world.relay.pushed(2).await;
@@ -745,8 +759,9 @@ async fn without_a_phone_there_is_no_wait(kind: Kind) {
     sample.store.revoke_device(&PHONE.id()).unwrap();
     let world = World::with(kind, sample.store, slow_to_gather(), None).await;
     let mut sudo = Sudo::start(&world);
-    sudo.shows("Alohomora: no phone is paired. Use your password or backup password.")
-        .await;
     assert!(!sudo.ends().await);
+    // And no word of asking one before.
+    let text = "Alohomora: no phone is paired. Use your password or backup password.";
+    assert_eq!(sudo.shown().trim_end(), text);
     assert!(Sudo::password(&world, PASSPHRASE.as_bytes()).await);
 }

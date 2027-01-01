@@ -9,6 +9,7 @@ Usage, as root: test_sudo.py [NAME...]
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -188,6 +189,64 @@ def every_kind_of_call():
         request = sudo.request()
         found = {name: request[name] for name in expected}
         assert found == expected, f"{command}: {found}"
+
+
+def options_before_the_command():
+    """However sudo is called, the phone gets all of it, and the program that really runs."""
+    the_phone("approve")
+    calls = [
+        "sudo -k {}", "sudo -knH {}", "sudo --reset-timestamp {}", "sudo -B {}", "sudo -S {}", "sudo -p 'apt upgrade' {}",
+        "sudo --prompt=apt {}", "sudo -u root -g root {}", "sudo -uroot {}", "sudo --user root {}",
+        "sudo --user=root --group=root {}", "sudo A=b {}", "sudo -- {}", "sudo -k -- {}",
+        "KEPT=x sudo --preserve-env=KEPT {}", "sudo -b {}", "sudo -E {}", "/usr/bin/sudo -k {}",
+    ]
+    for call in calls:
+        sudo = Sudo(call.format("touch ran"), terminal=False)
+        assert sudo.ends() == 0, f"{call}: {sudo.shown}"
+        request = sudo.request()
+        found = (request["operation"], request["command"], request["argv"][-2:])
+        assert found == ("RUN", "/usr/bin/touch", ["touch", "ran"]), f"{call}: {found}"
+        words = shlex.split(call.format("touch ran"))
+        equal(request["argv"], words[[word.endswith("sudo") for word in words].index(True):])
+        ran = pathlib.Path(HOME, "ran")
+        wait_until(ran.exists, f"what {call} runs")
+        ran.unlink()
+    nothing_is_left()
+
+
+def nothing_passes_for_another_command():
+    """What sudo and the daemon could read in different ways. Either sudo does nothing, or the phone gets no
+    command and says that it does not know the options."""
+    evil = pathlib.Path(HOME, "evil-shell")
+    evil.write_text("#!/bin/sh\ntouch /root/hostile\n")
+    evil.chmod(0o755)
+    shutil.chown(evil, "tester", "tester")
+    unknown = ("OPERATION_UNKNOWN", None)
+    calls = [
+        ("exec -a 'apt upgrade' sudo touch /root/hostile", unknown),
+        ("exec -a 'apt upgrade /sudo' sudo touch /root/hostile", unknown),
+        ("exec -a sudoedit-rs sudo touch /root/hostile", unknown),
+        ("sudo ./a=b touch /root/hostile", unknown),
+        ("sudo -N touch /root/hostile", unknown),
+        ("sudo -P touch /root/hostile", unknown),
+        ("sudo --us root touch /root/hostile", unknown),
+        ("sudo - touch /root/hostile", unknown),
+        (f"SHELL={evil} sudo -s sudoedit /etc/motd", ("SHELL", str(evil))),
+    ]
+    hostile = pathlib.Path("/root/hostile")
+    wrong = []
+    the_phone("approve")
+    for call, expected in calls:
+        sudo = Sudo(f"EDITOR=true; export EDITOR; {call}", terminal=False)
+        sudo.ends()
+        requests = events("request", sudo.since)
+        found = [(request["operation"], request["command"]) for request in requests]
+        print(f"    {call}: {found}, {'ran' if hostile.exists() else 'did not run'}")
+        if not set(found) <= {expected} or hostile.exists() and not found:
+            wrong.append(call)
+        hostile.unlink(missing_ok=True)
+    evil.unlink()
+    equal(wrong, [])
 
 
 def every_call_is_asked():
@@ -675,7 +734,8 @@ TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
     either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
     the_command_as_typed, the_command_beside_sudo,
-    without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
+    without_a_terminal, non_interactive, every_kind_of_call, options_before_the_command,
+    nothing_passes_for_another_command, every_call_is_asked, files_of_the_user,
     ends_with_sudo, a_helper_that_hangs, a_daemon_that_hangs, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
 ]
 

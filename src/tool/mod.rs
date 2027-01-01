@@ -125,8 +125,8 @@ struct Revoke {
     phone: String,
 }
 
-/// Say what works and what does not. Exit code 0: all of it, 1: something is wrong, 2: sudo is on trial,
-/// 3: not set up yet, or sudo does not ask.
+/// Say what works and what does not. Exit code 0: all of it, 1: something is wrong, 2: a pairing waits, or
+/// sudo is on trial, 3: not set up yet, or sudo does not ask.
 #[derive(FromArgs)]
 #[argh(subcommand, name = "doctor")]
 struct Doctor {}
@@ -331,6 +331,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
 // ---- Pairing ----
 
 const LET_SUDO_ASK: &str = "Next, let sudo ask your phone: sudo alohomora sudo on";
+const WAITING: &str = "Waiting: ";
 const HOW_FAR: &str = "To see how far it is, run: sudo alohomora status";
 /// What to do with the code of the new phone.
 const CODE_HERE: &str = "The phone then shows a code of 6 digits. Within 15 minutes, run:\n  \
@@ -488,17 +489,19 @@ async fn how_far(core: &mut Core, sudo_asks: bool) -> Result<Said, ToolError> {
     let Reply::Status(standing) = core.ask(&Ask::Status).await? else {
         return Err(ToolError::OutOfPlace);
     };
-    let Some(Standing {
-        task,
-        step,
-        minutes_left,
-    }) = standing
-    else {
+    let standing = match standing {
+        Some(standing) if is_past(&standing.step, core).await? => None,
+        standing => standing,
+    };
+    let Some(standing) = standing else {
         let devices = core.devices().await?;
-        let text = match devices.password {
-            PasswordState::NotSetUp => NOT_SET_UP.to_owned(),
-            _ if devices.phones.is_empty() => format!("Nothing is in progress. {NO_PHONE}"),
-            _ => format!(
+        let text = match (cannot_approve(&devices), devices.password) {
+            (Some(why), PasswordState::NotSetUp) => why,
+            (Some(why), PasswordState::Set) => {
+                format!("Nothing is in progress. The backup password is set. {why}")
+            }
+            (Some(why), PasswordState::Unreadable) => format!("Nothing is in progress. {why}"),
+            (None, _) => format!(
                 "Nothing is in progress. Paired phones: {}.",
                 named_phones(&devices)
             ),
@@ -506,10 +509,8 @@ async fn how_far(core: &mut Core, sudo_asks: bool) -> Result<Said, ToolError> {
         let exit = Exit::Nothing;
         return Ok(Said { text, exit });
     };
-    let (mut lines, exit) = standing_lines(task, step);
-    if let (Exit::Waiting, Some(minutes), Some(first)) = (exit, minutes_left, lines.first_mut()) {
-        *first = format!("{first} ({minutes} minutes left)");
-    }
+    let task = standing.task;
+    let (mut lines, exit) = standing_lines(standing);
     if (task, exit) == (Task::FirstPhone, Exit::Done) && !sudo_asks {
         lines.push(LET_SUDO_ASK.to_owned());
     }
@@ -517,8 +518,43 @@ async fn how_far(core: &mut Core, sudo_asks: bool) -> Result<Said, ToolError> {
     Ok(Said { text, exit })
 }
 
-fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
-    let waiting = |text: String| format!("Waiting: {text}");
+/// Whether a phone was removed since, so that what was done says nothing of how things are.
+async fn is_past(step: &Step, core: &mut Core) -> Result<bool, ToolError> {
+    Ok(match step {
+        Step::Paired { id, .. } => {
+            let phones = core.devices().await?.phones;
+            phones.iter().all(|phone| phone.id != *id)
+        }
+        Step::PasswordSet { .. } => core.devices().await?.phones.is_empty(),
+        _ => false,
+    })
+}
+
+/// Why no phone can approve anything, and what to do. `None` if one can.
+fn cannot_approve(devices: &Devices) -> Option<String> {
+    match devices.password {
+        PasswordState::NotSetUp => Some(NOT_SET_UP.to_owned()),
+        _ if !devices.phones.is_empty() => None,
+        PasswordState::Set => Some(NO_PHONE.to_owned()),
+        PasswordState::Unreadable => Some(format!(
+            "No phone is paired. The backup password is set, but it cannot be read. {}",
+            control::REPAIR
+        )),
+    }
+}
+
+fn standing_lines(standing: Standing) -> (Vec<String>, Exit) {
+    let (mut lines, exit) = step_lines(standing.task, standing.step);
+    if let (Exit::Waiting, Some(minutes), Some(first)) =
+        (exit, standing.minutes_left, lines.first_mut())
+    {
+        *first = format!("{first} ({minutes} minutes left)");
+    }
+    (lines, exit)
+}
+
+fn step_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
+    let waiting = |text: String| format!("{WAITING}{text}");
     match step {
         Step::Phone => {
             let text = "open the link on the new phone.".to_owned();
