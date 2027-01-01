@@ -478,7 +478,31 @@ async fn a_phone_cancels_and_the_command_says_so(kind: Kind) {
     world
         .stands(Exit::Failed, &format!("{text} --backup-password"))
         .await;
+
     assert_eq!(world.phones(), ["Phone"]);
+
+    // Without this option, the next phone would not replace the old one.
+    let words = ["pair", "--replaces", "Phone", "--backup-password"];
+    let link = world.link(&words).await;
+    let joined = world.joins(&phone, &link).await;
+    world.stands(Exit::Waiting, "Tablet").await;
+    joined.cancels().await;
+    let text = world.stands(Exit::Failed, "--replaces").await;
+    let (_, again) = text.split_once("run: sudo ").unwrap();
+    let again = again.lines().next().unwrap();
+    let id = PHONE.id().to_string();
+    assert_eq!(
+        again,
+        format!("alohomora pair --replaces {} --backup-password", &id[..8])
+    );
+    let again: Vec<_> = again.split(' ').skip(1).collect();
+    let mut joined = world.joins(&phone, &world.link(&again).await).await;
+    let words = ["code", &joined.code];
+    runs_with(PASSPHRASE, &words, &world.commands)
+        .await
+        .unwrap();
+    joined.confirms(&world).await;
+    assert_eq!(world.phones(), ["Tablet"]);
     assert!(world.opens(PASSPHRASE));
 }
 

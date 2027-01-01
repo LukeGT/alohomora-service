@@ -103,11 +103,13 @@ pub enum Approver {
 }
 
 impl Approver {
-    pub fn task(&self) -> Task {
+    pub fn task(&self, replaces: Option<DeviceId>) -> Task {
         match self {
             Self::First => Task::FirstPhone,
-            Self::Phone => Task::Phone { by_password: false },
-            Self::BackupPassword => Task::Phone { by_password: true },
+            Self::Phone | Self::BackupPassword => Task::Phone {
+                by_password: matches!(self, Self::BackupPassword),
+                replaces,
+            },
         }
     }
 }
@@ -152,7 +154,7 @@ pub enum PairingError {
     /// What became of the request on the other phone.
     #[error("{0}")]
     NotApproved(&'static str),
-    #[error("The new phone did not confirm. Its key does not work, or you cancelled.")]
+    #[error("The new phone did not confirm. Its key does not work.")]
     TrialFailed,
     #[error("The backup password was wrong too often.")]
     WrongPasswords,

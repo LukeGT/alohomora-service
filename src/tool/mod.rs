@@ -628,16 +628,24 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         }
         Step::Failed(why) => {
             let next = match task {
-                Task::FirstPhone => "Nothing was set up. To start again, run: sudo alohomora setup",
-                Task::Phone { by_password: false } => {
-                    "Nothing was paired. To start again, run: sudo alohomora pair"
+                Task::FirstPhone => {
+                    "Nothing was set up. To start again, run: sudo alohomora setup".to_owned()
                 }
-                Task::Phone { by_password: true } => {
-                    "Nothing was paired. To start again, run: sudo alohomora pair --backup-password"
+                Task::Phone {
+                    by_password,
+                    replaces,
+                } => {
+                    let replaces = replaces.map(|old| format!(" --replaces {}", short(&old)));
+                    let by = by_password.then_some(" --backup-password");
+                    format!(
+                        "Nothing was paired. To start again, run: sudo alohomora pair{}{}",
+                        replaces.unwrap_or_default(),
+                        by.unwrap_or_default()
+                    )
                 }
-                Task::BackupPassword => {
-                    "The old backup password stays. To start again, run: sudo alohomora backup-password"
-                }
+                Task::BackupPassword => "The old backup password stays. To start again, run: sudo \
+                                         alohomora backup-password"
+                    .to_owned(),
             };
             let why = show::escape(why.trim_end_matches('.').as_bytes());
             (vec![format!("Failed: {why}. {next}")], Exit::Failed)

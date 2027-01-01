@@ -152,6 +152,13 @@ fn a_phone_is_found_by_name_or_id_if_there_is_just_one() {
     assert_eq!(id(&"77".repeat(32)), Some(0x77));
 }
 
+fn pair(by_password: bool, replaces: Option<DeviceId>) -> Task {
+    Task::Phone {
+        by_password,
+        replaces,
+    }
+}
+
 #[test]
 fn a_status_is_one_line_unless_something_needs_to_be_known() {
     let phone = |attestation| NewPhone {
@@ -161,7 +168,7 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
     };
     let warnings = vec!["Unlocked.".to_owned()];
     let (lines, exit) = standing_lines(
-        Task::Phone { by_password: false },
+        pair(false, None),
         Step::NewPhone(phone(Attestation::Failed { warnings })),
     );
     assert_eq!(exit, Exit::Waiting);
@@ -172,12 +179,15 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
             "  Warning: Unlocked."
         ]
     );
+    let old = Some(DeviceId::from_bytes([1; 32]));
     for (task, next) in [
         (Task::FirstPhone, "alohomora setup"),
-        (Task::Phone { by_password: false }, "alohomora pair"),
+        (pair(false, None), "alohomora pair"),
+        (pair(true, None), "alohomora pair --backup-password"),
+        (pair(false, old), "alohomora pair --replaces 01010101"),
         (
-            Task::Phone { by_password: true },
-            "alohomora pair --backup-password",
+            pair(true, old),
+            "alohomora pair --replaces 01010101 --backup-password",
         ),
         (Task::BackupPassword, "alohomora backup-password"),
     ] {
@@ -218,16 +228,12 @@ fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
     assert!(
         text.starts_with("Unconfirmed: ") && text.contains("Keep both, the old one and the new")
     );
-    let text = says(
-        Task::Phone { by_password: false },
-        Some("Old\u{1b}"),
-        &paired,
-    );
+    let text = says(pair(false, None), Some("Old\u{1b}"), &paired);
     assert!(
         text.contains("The phone Old\\u{1b} may not work any more. Keep both phones."),
         "{text}"
     );
-    let text = says(Task::Phone { by_password: true }, None, &paired);
+    let text = says(pair(true, None), None, &paired);
     assert!(text.contains("Pixel (Example 12) may be paired, or not. Keep your backup password."));
     let text = says(Task::FirstPhone, None, &paired);
     assert!(text.contains("Restart") && !text.contains("Nothing was"));

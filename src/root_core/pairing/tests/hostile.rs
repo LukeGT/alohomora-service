@@ -355,7 +355,10 @@ async fn an_answer_that_does_not_open_the_right_thing_pairs_nothing() {
         };
         host.network.say(NEW, answer).await;
         let end = running.end().await;
-        assert!(matches!(end, Err(PairingError::TrialFailed)), "{change}");
+        let error = end.expect_err("it was paired");
+        assert!(matches!(error, PairingError::TrialFailed), "{change}");
+        // The app says so in another way (7.2).
+        assert!(!error.to_string().contains("cancel"), "{error}");
         assert_eq!(host.phones(), 1);
     }
 }
