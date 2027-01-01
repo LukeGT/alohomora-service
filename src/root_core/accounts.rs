@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, CString};
 
+#[derive(Clone)]
 pub struct Account {
     pub name: String,
     pub group: u32,

@@ -277,7 +277,8 @@ async fn switch_on(on: On, socket: &Path, console: &Console) -> Result<String, T
     let state = state()?;
     if devices.phones.is_empty() || devices.password != PasswordState::Set {
         return Err(failed(
-            "This needs a paired phone and a backup password first. Run: sudo alohomora setup",
+            "This needs a paired phone and a backup password first. To see what is missing, run: sudo \
+             alohomora doctor",
         ));
     }
     let user = on.user.as_ref().or(console.caller.as_ref());

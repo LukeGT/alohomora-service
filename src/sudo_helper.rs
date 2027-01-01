@@ -43,6 +43,7 @@ use crate::{
         sudo::{
             options::Options,
             report::{answer_check, Report},
+            typed::typed_or_shown,
         },
     },
     sudo_socket::{send, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
@@ -138,7 +139,9 @@ fn watch(sudo: &SudoProcess, terminal: Option<PathBuf>, helper: &OwnedFd, beats:
         }
         if silence > SILENCE || over.is_some_and(|since| since.elapsed() > LEAVING) {
             if over.is_none() {
-                User::of(sudo, terminal).ends(&Stop::Stuck);
+                let mut user = User::of(sudo, terminal);
+                user.goes_on();
+                user.ends(&Stop::Stuck);
             }
             // sudo's process may be another by now, but this is still the helper.
             let _ = pidfd_send_signal(helper, Signal::KILL);
@@ -148,6 +151,10 @@ fn watch(sudo: &SudoProcess, terminal: Option<PathBuf>, helper: &OwnedFd, beats:
         silence += step;
     }
 }
+
+/// How long the terminal may stay empty before the core's first word, which comes at once if all is well.
+/// **Only the core knows whether a phone is asked**, so nothing says that before.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// How long it waits for the core, not for the phone.
 #[derive(Clone, Copy, Debug)]
@@ -190,12 +197,12 @@ pub fn run(socket: PathBuf, terminal: Option<PathBuf>, patience: Patience, life:
         return false;
     };
     let mut user = User::of(&sudo, terminal);
-    user.begins();
     let stop = Asking {
         socket,
         patience,
         sudo: &sudo,
         life,
+        began: Instant::now(),
         token: None,
         checks: None,
     }
@@ -324,12 +331,7 @@ impl SudoProcess {
 
     /// `sudo -n`. What sudo does not understand either makes no difference.
     fn is_non_interactive(&self) -> bool {
-        let arguments = self.read("cmdline");
-        let arguments = arguments.strip_suffix(b"\0").unwrap_or(&arguments);
-        let arguments: Vec<_> = arguments
-            .split(|&byte| byte == 0)
-            .map(<[u8]>::to_vec)
-            .collect();
+        let arguments = typed_or_shown(self.number(), &self.read("cmdline"));
         Options::read(&arguments).is_ok_and(|options| options.non_interactive)
     }
 }
@@ -350,6 +352,7 @@ struct Asking<'a> {
     patience: Patience,
     sudo: &'a SudoProcess,
     life: &'a Life,
+    began: Instant,
     token: Option<Token>,
     /// Where the present core asks for the second check.
     checks: Option<UnixStream>,
@@ -480,6 +483,9 @@ impl Asking<'_> {
             if !spoke && Instant::now() > deadline {
                 return Conversation::Late;
             }
+            if !spoke && self.began.elapsed() > QUIET {
+                user.shows_if_nothing_else(Shown::NoWord);
+            }
             let tick = Timespec::try_from(TICK).expect("it is short");
             let mut files = vec![PollFd::new(&stream, PollFlags::IN)];
             files.extend(
@@ -543,6 +549,8 @@ fn has_ended(stream: &mut UnixStream) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shown {
+    /// The core has not answered yet.
+    NoWord,
     Is(Status),
     Restarting,
 }
@@ -550,6 +558,7 @@ enum Shown {
 impl Shown {
     fn text(self) -> &'static str {
         match self {
+            Self::NoWord => "not answering yet",
             Self::Is(status) => wording::status(status),
             Self::Restarting => "restarting",
         }
@@ -558,7 +567,9 @@ impl Shown {
     /// Whether whoever waits without a terminal should know.
     fn needs_action(self) -> bool {
         match self {
-            Self::Is(Status::Asking | Status::Sent | Status::Reached) | Self::Restarting => false,
+            Self::NoWord
+            | Self::Is(Status::Asking | Status::Sent | Status::Reached)
+            | Self::Restarting => false,
             Self::Is(
                 Status::NotificationsOff
                 | Status::NotReached
@@ -606,13 +617,15 @@ enum User {
     /// One line that changes, and Enter for the password.
     AtTerminal {
         terminal: File,
-        /// How much of the line is in use.
+        /// How much of the line is in use. Nothing, before anything was shown.
         width: usize,
     },
     /// Whoever reads what sudo says, if anybody.
     Elsewhere {
         errors: Option<File>,
-        is_non_interactive: bool,
+        /// With `sudo -n`, somebody should know that it waits. Without, it is as before there was
+        /// Alohomora.
+        says_waiting: bool,
     },
 }
 
@@ -638,28 +651,41 @@ impl User {
                 errors: pidfd_getfd(&sudo.pidfd, 2, PidfdGetfdFlags::empty())
                     .ok()
                     .map(File::from),
-                is_non_interactive,
+                says_waiting: is_non_interactive,
             },
         }
     }
 
-    fn begins(&mut self) {
-        match self {
-            Self::AtTerminal { .. } => self.shows(Shown::Is(Status::Asking)),
-            Self::Elsewhere {
-                errors,
-                is_non_interactive: true,
-            } => {
-                let text = format!("Alohomora: {}\n", wording::WAITING);
-                say(errors.as_mut(), &text);
-            }
-            // As before there was Alohomora.
-            Self::Elsewhere { .. } => {}
+    /// Another process has shown something already.
+    fn goes_on(&mut self) {
+        if let Self::AtTerminal { width, .. } = self {
+            *width = 1;
+        }
+    }
+
+    fn shows_if_nothing_else(&mut self, shown: Shown) {
+        if matches!(self, Self::AtTerminal { width: 0, .. }) {
+            self.shows(shown);
         }
     }
 
     fn shows(&mut self, shown: Shown) {
         let text = shown.text();
+        // Now a phone is asked.
+        if let (
+            Self::Elsewhere {
+                errors,
+                says_waiting: says_waiting @ true,
+            },
+            Shown::Is(_),
+        ) = (&mut *self, shown)
+        {
+            *says_waiting = false;
+            say(
+                errors.as_mut(),
+                &format!("Alohomora: {}\n", wording::WAITING),
+            );
+        }
         match self {
             Self::AtTerminal { terminal, width } => {
                 let line = format!("Alohomora: {text}. Press Enter for password: ");
@@ -702,10 +728,12 @@ impl User {
         match self {
             // The user's own Enter has ended the line.
             Self::AtTerminal { .. } if matches!(stop, Stop::Password) => {}
-            Self::AtTerminal { terminal, .. } => {
+            Self::AtTerminal { terminal, width } => {
                 let text =
                     text.map(|text| format!("Alohomora: {text}. Use {}.\n", stop.passwords()));
-                say(Some(terminal), &format!("\n{}", text.unwrap_or_default()));
+                let line_before = if *width > 0 { "\n" } else { "" };
+                let text = format!("{line_before}{}", text.unwrap_or_default());
+                say(Some(terminal), &text);
             }
             Self::Elsewhere { errors, .. } => {
                 if let Some(text) = text {

@@ -314,6 +314,14 @@ async fn setting_up_pairs_the_first_phone(kind: Kind) {
     print("sudo alohomora devices", &list);
     assert!(list.contains("Pixel (Example 12)") && list.contains("StrongBox"));
     assert!(list.contains("Backup password: set"));
+
+    // What was done once does not hide how it is now.
+    world.says(&["revoke", "Pixel"]).await;
+    let text = world.stands(Exit::Nothing, "Nothing is in progress").await;
+    print("sudo alohomora status", &text);
+    assert!(!text.contains("Done") && !text.contains("Pixel"), "{text}");
+    assert!(text.contains("The backup password is set. No phone is paired."));
+    assert!(text.contains("run: sudo alohomora pair --backup-password"));
 }
 
 /// Whatever the phone does not do or does wrong. The next setup starts from the beginning.
@@ -380,6 +388,8 @@ async fn a_phone_approves_another_one(kind: Kind) {
     print("sudo alohomora status", &text);
     assert_eq!(world.phones().len(), 2);
     can_approve(&world, &phone).await;
+    world.says(&["revoke", "Tablet"]).await;
+    world.stands(Exit::Nothing, "Paired phones: Phone.").await;
 }
 
 async fn the_backup_password_pairs_a_phone_when_all_are_lost(kind: Kind) {

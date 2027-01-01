@@ -280,7 +280,7 @@ const WRAPPERS: &[Wrapper] = &[
 const INPUT: &[&[u8]] = &[b"-", b"/dev/stdin", b"/dev/fd/0", b"/proc/self/fd/0"];
 
 /// Variables whose value names files that programs load as code.
-const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_AUDIT"];
+pub const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_AUDIT"];
 
 /// What the search has found so far.
 pub struct Runs<'a> {
