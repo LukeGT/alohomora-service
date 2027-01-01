@@ -24,29 +24,38 @@ pub struct Guesses<'a> {
     pub users: Vec<&'a [u8]>,
     /// It may start in that user's home directory.
     pub may_log_in: bool,
+    /// It may run in another root directory, where nothing is looked for.
+    pub may_change_root: bool,
     /// Variables for the command that name a file.
     pub variables: Vec<(&'a str, &'a [u8])>,
 }
 
 impl<'a> Guesses<'a> {
-    /// `arguments` are without sudo's own name. `None` if there are too many ways to read them.
-    pub fn of(arguments: &'a [Vec<u8>]) -> Option<Self> {
+    /// `arguments` are without sudo's own name. They may be cut if a list of variables may look like several of
+    /// them ([`super::typed`]). `None` if there are too many ways to read them.
+    pub fn of(arguments: &'a [Vec<u8>], may_be_cut: bool) -> Option<Self> {
         let mut guesses = Self {
             may_be_shell: true,
             ..Self::default()
         };
         let mut may_be_value = false;
+        let mut is_in_list = false;
         for (at, argument) in arguments.iter().enumerate() {
             guesses.starts.push(at);
             let is_option = argument.starts_with(b"-");
-            if !is_option && !argument.contains(&b'=') && !may_be_value {
+            let may_be_piece = is_in_list && is_piece(argument);
+            is_in_list = may_be_cut && (is_list(argument) || may_be_piece);
+            if !is_option && !argument.contains(&b'=') && !may_be_value && !may_be_piece {
                 guesses.may_be_shell = false;
                 break;
             }
             let is_flag = |byte: &u8| FLAGS.contains(byte);
-            may_be_value = is_option && argument != b"--" && !argument[1..].iter().all(is_flag);
+            let has_value = argument.starts_with(b"--") && argument.contains(&b'=');
+            let is_flags = is_option && argument[1..].iter().all(is_flag);
+            may_be_value = is_option && argument != b"--" && !is_flags && !has_value;
             guesses.directories.extend(values(argument, b'D'));
             guesses.users.extend(values(argument, b'u'));
+            guesses.may_change_root |= may_change_root(argument);
             guesses.may_log_in |= match argument.strip_prefix(b"--") {
                 Some(long) => long.starts_with(b"l"),
                 None => is_option && argument.contains(&b'i'),
@@ -63,6 +72,40 @@ impl<'a> Guesses<'a> {
         }
         Some(guesses)
     }
+}
+
+/// Whether the argument after a list of variables may be a part of it, so that nobody can tell what sudo got.
+pub fn may_be_cut(arguments: &[Vec<u8>]) -> bool {
+    let starts =
+        Guesses::of(arguments, true).map_or(arguments.len(), |guesses| guesses.starts.len());
+    let pairs = arguments[..starts].iter().zip(&arguments[1.min(starts)..]);
+    pairs
+        .into_iter()
+        .any(|(list, next)| is_list(list) && is_piece(next))
+}
+
+/// `--preserve-env=A`, or shorter, if it has a name.
+pub fn is_list(argument: &[u8]) -> bool {
+    let value = argument.iter().position(|&byte| byte == b'=');
+    let value = value.map(|at| &argument[at + 1..]).unwrap_or_default();
+    argument.starts_with(b"--preserve-e") && value.iter().any(|&byte| byte != b',')
+}
+
+/// sudo refuses a name with an equals sign. Only commas that follow another are still there.
+fn is_piece(argument: &[u8]) -> bool {
+    let name = argument.iter().position(|&byte| byte != b',');
+    let name = &argument[name.unwrap_or(argument.len())..];
+    !name.iter().any(|byte| b"=,".contains(byte))
+}
+
+fn may_change_root(argument: &[u8]) -> bool {
+    const WITH_VALUE: &[u8] = b"aCcDghprTtUu";
+    if let Some(long) = argument.strip_prefix(b"--") {
+        return long.starts_with(b"chr");
+    }
+    let letters = argument.strip_prefix(b"-").unwrap_or_default().iter();
+    let mut options = letters.take_while(|letter| !WITH_VALUE.contains(letter));
+    options.any(|&letter| letter == b'R')
 }
 
 /// What could be the value of the option with this letter: the whole argument, or what comes behind the letter or
@@ -108,7 +151,7 @@ mod tests {
             ("- sh -c a", 2, false),
         ] {
             let words = words(line);
-            let guesses = Guesses::of(&words).unwrap();
+            let guesses = Guesses::of(&words, false).unwrap();
             assert_eq!(guesses.starts.len(), starts, "{line}");
             assert_eq!(guesses.may_be_shell, may_be_shell, "{line}");
         }
@@ -118,7 +161,7 @@ mod tests {
     fn directories_users_and_variables_are_found_in_every_form() {
         for line in ["-PD dir a", "-PD/dir a", "--chd=dir a", "--chd dir a"] {
             let words = words(line);
-            let guesses = Guesses::of(&words).unwrap();
+            let guesses = Guesses::of(&words, false).unwrap();
             assert!(
                 guesses
                     .directories
@@ -129,20 +172,66 @@ mod tests {
         }
         for line in ["-Piu alice a", "-i -Pualice a", "--log --us=alice a"] {
             let words = words(line);
-            let guesses = Guesses::of(&words).unwrap();
+            let guesses = Guesses::of(&words, false).unwrap();
             assert!(guesses.users.contains(&&b"alice"[..]), "{line}");
             assert!(guesses.may_log_in, "{line}");
         }
         let words = words("-P BASH_ENV=file A=b a");
-        let guesses = Guesses::of(&words).unwrap();
+        let guesses = Guesses::of(&words, false).unwrap();
         assert_eq!(guesses.variables, [("BASH_ENV", &b"file"[..])]);
     }
 
     #[test]
     fn too_many_ways_are_none() {
-        assert!(Guesses::of(&words(&"-n ".repeat(40))).is_none());
-        assert!(Guesses::of(&words(&format!("-{} a", "D".repeat(100)))).is_none());
+        assert!(Guesses::of(&words(&"-n ".repeat(40)), false).is_none());
+        assert!(Guesses::of(&words(&format!("-{} a", "D".repeat(100))), false).is_none());
         // Files are not the matter.
-        assert!(Guesses::of(&words(&format!("-P rm {}", "a ".repeat(1000)))).is_some());
+        assert!(Guesses::of(&words(&format!("-P rm {}", "a ".repeat(1000))), false).is_some());
+    }
+
+    #[test]
+    fn a_list_that_was_cut_can_go_on() {
+        for (line, starts) in [
+            ("--preserve-env=A sh a b", 4),
+            ("--preserve-en=A B C sh a", 5),
+            ("--preserve-env=A B,C sh", 2),
+            ("--preserve-env= sh a", 2),
+            ("-n sh --preserve-env=A b", 2),
+        ] {
+            let words = words(line);
+            assert_eq!(
+                Guesses::of(&words, true).unwrap().starts.len(),
+                starts,
+                "{line}"
+            );
+        }
+        for (line, expected) in [
+            ("--preserve-env=A tool", true),
+            ("-n --preserve-env=A ,B", true),
+            ("--preserve-env=A V=x tool", false),
+            ("--preserve-env=A", false),
+            ("--preserve-env= tool", false),
+            ("tool --preserve-env=A B", false),
+            ("", false),
+        ] {
+            assert_eq!(may_be_cut(&words(line)), expected, "{line}");
+        }
+        assert!(!may_be_cut(&[]));
+    }
+
+    #[test]
+    fn another_root_directory_is_seen() {
+        for (line, expected) in [
+            ("-R /jail sh", true),
+            ("-nR/jail sh", true),
+            ("--chroot=/jail sh", true),
+            ("--chr /jail sh", true),
+            ("-P -pR sh", false),
+            ("-P --chdir=/R sh -R", false),
+        ] {
+            let words = words(line);
+            let guesses = Guesses::of(&words, false).unwrap();
+            assert_eq!(guesses.may_change_root, expected, "{line}");
+        }
     }
 }

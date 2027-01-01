@@ -280,7 +280,14 @@ const WRAPPERS: &[Wrapper] = &[
 const INPUT: &[&[u8]] = &[b"-", b"/dev/stdin", b"/dev/fd/0", b"/proc/self/fd/0"];
 
 /// Variables whose value names files that programs load as code.
-pub const LOADED: &[&str] = &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_AUDIT"];
+pub const LOADED: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "APT_CONFIG",
+];
 
 /// What the search has found so far.
 pub struct Runs<'a> {
@@ -376,6 +383,9 @@ impl Runs<'_> {
         let Some((name, arguments)) = command.split_first() else {
             return;
         };
+        if !self.budget.allows(8 * arguments.len()) {
+            return;
+        }
         let program = resolve(self.root, name, &self.working, self.path);
         if program.path.is_none() && name.contains(&b'/') {
             // It may be there when it is needed.
@@ -431,6 +441,9 @@ impl Runs<'_> {
     /// Adds a file, also if it is not there. The words of its first line, if that says what runs it.
     fn file(&mut self, path: &Path) -> Option<Vec<Vec<u8>>> {
         let path = self.working.join(path);
+        if !self.budget.allows(path.as_os_str().len()) {
+            return None;
+        }
         let running = self.root.find_running(&path, &mut self.budget);
         let line = running.start.strip_prefix(b"#!").and_then(|rest| {
             let line = rest.split(|&byte| byte == b'\n').next()?.trim_ascii();
@@ -449,6 +462,9 @@ impl Runs<'_> {
     fn all(&mut self, arguments: &[Vec<u8>]) {
         self.reads_input = true;
         for argument in arguments {
+            if !self.budget.allows(0) {
+                return;
+            }
             // Behind an option, it may be the option's value.
             let value = argument.iter().position(|&byte| byte == b'=');
             let value = value.map(|at| &argument[at + 1..]);
@@ -536,7 +552,11 @@ impl Runs<'_> {
                         let words = value.split(u8::is_ascii_whitespace);
                         let words = words.filter(|word| !word.is_empty()).map(<[u8]>::to_vec);
                         let all: Vec<_> = words.chain(rest.cloned()).collect();
-                        return self.wrapped(wrapper, &all, depth);
+                        // It can name itself again, as often as there is room.
+                        return match depth {
+                            DEEPEST => self.all(&all),
+                            _ => self.wrapped(wrapper, &all, depth + 1),
+                        };
                     }
                     "C" | "chdir" => {
                         // Only the last one counts.

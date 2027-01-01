@@ -94,12 +94,35 @@ pub struct Running {
     pub start: Vec<u8>,
 }
 
-/// How much may still be read.
-pub struct Budget(u64);
+/// How much may still be done for one request. The user can name very many files, and many ways to them.
+pub struct Budget {
+    /// How many bytes may be read.
+    read: u64,
+    /// How many may be looked at, as the room that they take.
+    room: usize,
+}
+
+/// Enough for 50,000 files.
+const MOST_ROOM: usize = 64 * 1024 * 1024;
+/// What looking at one takes, besides its name.
+const EACH: usize = 512;
 
 impl Budget {
     pub fn new() -> Self {
-        Self(MOST_READ)
+        Self {
+            read: MOST_READ,
+            room: MOST_ROOM,
+        }
+    }
+
+    /// Whether there is room for one more, whose name has this length. Once there is none, there never is again.
+    pub fn allows(&mut self, length: usize) -> bool {
+        self.room = self.room.saturating_sub(EACH + length);
+        !self.is_spent()
+    }
+
+    pub fn is_spent(&self) -> bool {
+        self.room == 0
     }
 }
 
@@ -183,8 +206,8 @@ impl Root {
         };
         let found = self.found(path, Some(real));
         let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-        let hash = if !found.is_certain && size <= budget.0 {
-            budget.0 -= size;
+        let hash = if !found.is_certain && size <= budget.read {
+            budget.read -= size;
             hash_of(&file, size).ok()
         } else {
             None

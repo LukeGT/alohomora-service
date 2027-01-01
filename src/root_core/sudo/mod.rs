@@ -13,6 +13,7 @@
 //! | [`runs`] | Which files decide what the command does |
 //! | [`files`] | Files as that process sees them |
 //! | [`password`] | The backup password in the place of the Linux password |
+//! | [`scope`] | Whom a line of it is for |
 //! | [`sudoers`] | What matters of the sudoers file |
 
 mod arguments;
@@ -24,6 +25,7 @@ mod password;
 mod reading;
 pub mod report;
 mod runs;
+mod scope;
 pub mod sudoers;
 pub mod typed;
 
