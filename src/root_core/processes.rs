@@ -14,11 +14,25 @@ use crate::{
 
 /// Who started the process, whoever it runs as.
 pub fn real_uid(pid: u32) -> io::Result<u32> {
+    let real = numbers(pid, "Uid:")?.first().copied();
+    real.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// The groups that it was started with and has.
+pub fn groups(pid: u32) -> io::Result<Vec<u32>> {
+    Ok([numbers(pid, "Gid:")?, numbers(pid, "Groups:")?].concat())
+}
+
+fn numbers(pid: u32, name: &str) -> io::Result<Vec<u32>> {
     let path = ProcTree::system().pid_dir(pid).join("status");
     let status = std::fs::read_to_string(path)?;
-    let line = status.lines().find_map(|line| line.strip_prefix("Uid:"));
-    let real = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
-    real.ok_or_else(|| io::ErrorKind::InvalidData.into())
+    let line = status.lines().find_map(|line| line.strip_prefix(name));
+    let numbers = line.and_then(|line| {
+        line.split_whitespace()
+            .map(|number| number.parse().ok())
+            .collect()
+    });
+    numbers.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// What gives a process away that pretends to be another. The kernel tells only root without a sandbox.

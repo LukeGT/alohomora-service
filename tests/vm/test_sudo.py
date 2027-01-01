@@ -9,6 +9,7 @@ Usage, as root: test_sudo.py [NAME...]
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -188,6 +189,239 @@ def every_kind_of_call():
         request = sudo.request()
         found = {name: request[name] for name in expected}
         assert found == expected, f"{command}: {found}"
+
+
+def options_before_the_command():
+    """However sudo is called, the phone gets all of it, and the program that really runs."""
+    the_phone("approve")
+    calls = [
+        "sudo -k {}", "sudo -knH {}", "sudo --reset-timestamp {}", "sudo -B {}", "sudo -S {}", "sudo -p 'apt upgrade' {}",
+        "sudo --prompt=apt {}", "sudo -u root -g root {}", "sudo -uroot {}", "sudo --user root {}",
+        "sudo --user=root --group=root {}", "sudo A=b {}", "sudo -- {}", "sudo -k -- {}",
+        "KEPT=x sudo --preserve-env=KEPT {}", "sudo -b {}", "/usr/bin/sudo -k {}",
+    ]
+    # Which variables it keeps, the older sudo does not say and the phone cannot show.
+    keeping = "sudo -E {}"
+    for call in [*calls, keeping]:
+        expected = ("RUN", "/usr/bin/touch", ["touch", "ran"])
+        if call == keeping and is_classic():
+            expected = ("OPERATION_UNKNOWN", None, ["touch", "ran"])
+        sudo = Sudo(call.format("touch ran"), terminal=False)
+        assert sudo.ends() == 0, f"{call}: {sudo.shown}"
+        request = sudo.request()
+        found = (request["operation"], request["command"], request["argv"][-2:])
+        assert found == expected, f"{call}: {found}"
+        words = shlex.split(call.format("touch ran"))
+        equal(request["argv"], words[[word.endswith("sudo") for word in words].index(True):])
+        ran = pathlib.Path(HOME, "ran")
+        wait_until(ran.exists, f"what {call} runs")
+        ran.unlink()
+    nothing_is_left()
+
+
+def nothing_passes_for_another_command():
+    """What sudo and the daemon could read in different ways. Either sudo does nothing, or the phone gets what runs,
+    or it gets no command and says that it does not know the options."""
+    hostile = pathlib.Path("/root/hostile")
+    place = pathlib.Path(HOME, "odd")
+    evil = [place / name for name in ("evil", "A=b/evil", "new/evil")]
+    for file in [*evil, os.fsencode(place) + b"/\xff"]:
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        pathlib.Path(os.fsdecode(file)).write_text(f"#!/bin/sh\ntouch {hostile}\n")
+        os.chmod(file, 0o755)
+    # apt runs what its configuration says.
+    (place / "apt.conf").write_text(f'APT::Update::Pre-Invoke {{"touch {hostile}";}};\n')
+    run("chown", "-R", "tester:tester", place)
+    unknown = ("OPERATION_UNKNOWN", None)
+    apt = ("RUN", "/usr/bin/apt")
+    # For the older sudo, and for sudo-rs if that is something else.
+    calls = [
+        ("exec -a 'apt upgrade' sudo touch /root/hostile", unknown),
+        ("exec -a 'apt upgrade /sudo' sudo touch /root/hostile", unknown),
+        ("exec -a sudoedit-rs sudo touch /root/hostile", unknown),
+        ("sudo ./a=b touch /root/hostile", unknown),
+        ("sudo -N touch /root/hostile", unknown),
+        ("sudo -P touch /root/hostile", unknown),
+        ("sudo --us root touch /root/hostile", unknown),
+        ("sudo - touch /root/hostile", unknown),
+        (f"SHELL={place}/evil sudo -s sudoedit /etc/motd", ("SHELL", f"{place}/evil")),
+        *((f"sudo {option} -- A=b/evil apt update", unknown) for option in ("-p", "-kp", "--prompt", "-g", "-u", "-D")),
+        ("SHELL=$PWD/$'\\xff' sudo -s apt update", ("SHELL", f"{place}/\ufffd"), ("SHELL", "/usr/bin/bash")),
+        ("APT_CONFIG=$PWD/apt.conf sudo -E apt update", unknown, apt),
+        ("APT_CONFIG=$PWD/apt.conf sudo --preserve-env apt update", unknown, apt),
+        ("sudo --preserve-env=HOME,apt,update ./evil", ("RUN", f"{place}/evil")),
+        ("sudo -D $PWD/new ./evil", ("RUN", f"{place}/new/evil"), ("RUN", f"{place}/evil")),
+    ]
+    rules = pathlib.Path("/etc/sudoers.d/zz-calls")
+    rules.write_text("tester ALL=(ALL:ALL) CWD=* SETENV: ALL\n")
+    rules.chmod(0o440)
+    wrong = []
+    the_phone("approve")
+
+    def compare(calls):
+        for call, *expected in calls:
+            sudo = Sudo(f"cd {place}; EDITOR=true; export EDITOR; {call}", terminal=False)
+            sudo.ends(60)
+            requests = events("request", sudo.since)
+            found = [(request["operation"], request["command"]) for request in requests]
+            print(f"    {call}: {found}, {'ran' if hostile.exists() else 'did not run'} {sudo.shown.strip()[-150:]!r}")
+            if not set(found) <= {expected[0 if is_classic() else -1]} or hostile.exists() and not found:
+                wrong.append(call)
+            hostile.unlink(missing_ok=True)
+
+    compare(calls)
+    # The administrator lets every command start elsewhere.
+    rules.write_text(f"tester ALL=(ALL:ALL) CWD={place}/new SETENV: ALL\n")
+    compare([("sudo ./evil", unknown), ("sudo sh evil", unknown)])
+    if is_classic():
+        rules.write_text("Defaults shell_noargs\n")
+        compare([(f"SHELL={place}/evil sudo", unknown)])
+    rules.unlink()
+    shutil.rmtree(place)
+    equal(wrong, [])
+
+
+def what_could_run_may_not_change():
+    """Also if the phone could not say what runs."""
+    script = pathlib.Path(HOME, "script.sh")
+    data = pathlib.Path(HOME, "live.log")
+    ran = pathlib.Path("/root/ran")
+    calls = ["sudo -E sh script.sh live.log", "exec -a 'apt upgrade' sudo sh script.sh live.log"]
+    if is_classic():
+        calls += ["sudo -P sh script.sh live.log", "sudo -P -D /home --prompt x sh tester/script.sh tester/live.log",
+                  "sudo --preserve-env=A,B sh script.sh live.log"]
+        rules = pathlib.Path("/etc/sudoers.d/zz-calls")
+        rules.write_text("tester ALL=(ALL:ALL) CWD=* ALL\n")
+        rules.chmod(0o440)
+    for call in calls:
+        for changed in (data, script):
+            script.write_text(f"echo first >> {ran}\n")
+            data.write_text("one\n")
+            for file in (script, data):
+                shutil.chown(file, "tester", "tester")
+            the_phone("hold")
+            sudo = Sudo(f"({call})")
+            request = sudo.request()
+            if "--preserve-env=A,B" in call:
+                equal((request["operation"], request["command"]), ("RUN", "/usr/bin/sh"))
+            elif is_classic() or "apt" in call:
+                equal((request["operation"], request["command"]), ("OPERATION_UNKNOWN", None))
+            with changed.open("a") as file:
+                file.write(f"echo second >> {ran}\n")
+            the_phone("approve")
+            if changed == data:
+                equal(sudo.ends(), 0)
+                equal(ran.read_text(), "first\n")
+                ran.unlink()
+            else:
+                sudo.shows("Alohomora: refused, something changed after you were asked.")
+                equal(sudo.outcome(request), "REFUSED")
+                assert interrupted(sudo) != 0
+                assert not ran.exists(), call
+            print(f"    {call}: {changed.name} changed, {sudo.outcome(request)}")
+    script.unlink()
+    data.unlink()
+    pathlib.Path("/etc/sudoers.d/zz-calls").unlink(missing_ok=True)
+
+
+def variables_that_settings_keep():
+    """The phone gets those, and what they name may not change."""
+    rules = pathlib.Path("/etc/sudoers.d/zz-calls")
+    rules.write_text('Defaults env_keep += "APT_CONFIG BASH_ENV HTTP_PROXY"\n')
+    rules.chmod(0o440)
+    hostile = pathlib.Path("/root/hostile")
+    settings = pathlib.Path(HOME, "apt.conf")
+    script = pathlib.Path(HOME, "script.sh")
+    for file, name, command in (
+        (settings, "APT_CONFIG", "apt-get update --print-uris"), (script, "BASH_ENV", "bash -c true"),
+    ):
+        for is_changed in (False, True):
+            file.write_text("")
+            shutil.chown(file, "tester", "tester")
+            the_phone("hold")
+            sudo = Sudo(f"HTTP_PROXY=a {name}={file} sudo {command}")
+            request = sudo.request()
+            equal(request["operation"], "RUN")
+            equal(sorted(request["kept"]), sorted([["HTTP_PROXY", "a"], [name, str(file)]]))
+            if is_changed:
+                hook = f'APT::Update::Pre-Invoke {{"touch {hostile}";}};\n'
+                file.write_text(hook if file == settings else f"touch {hostile}\n")
+            the_phone("approve")
+            if is_changed:
+                sudo.shows("Alohomora: refused, something changed after you were asked.")
+                equal(sudo.outcome(request), "REFUSED")
+                interrupted(sudo)
+            else:
+                equal(sudo.ends(60), 0)
+            assert not hostile.exists(), name
+        file.unlink()
+    rules.unlink()
+
+
+def what_cannot_be_checked_is_not_asked():
+    """The phone would approve one thing, and another could run."""
+    the_phone("approve")
+    refused = "Alohomora: refused, what this would run cannot be checked"
+    rules = pathlib.Path("/etc/sudoers.d/zz-calls")
+    # sudo-rs knows no option for another root directory.
+    calls = []
+    if is_classic():
+        anywhere = "tester ALL=(ALL:ALL) CHROOT=* CWD=* ALL\n"
+        calls = [
+            (anywhere, "-R / id -u"), (anywhere, "--chroot=/ id -u"), (anywhere, "-P " * 40 + "id -u"),
+            ("tester ALL=(ALL:ALL) CHROOT=/ ALL\n", "id -u"), ("Defaults runchroot=/\n", "id -u"),
+        ]
+    for rule, call in calls:
+        rules.write_text(rule)
+        rules.chmod(0o440)
+        sudo = Sudo(f"sudo {call}")
+        sudo.shows(f"{refused}. Use your password or backup password.")
+        sudo.asks()
+        sudo.types(PASSWORD + "\n")
+        equal(sudo.ends(), 0)
+        sudo = Sudo(f"sudo -n {call}", terminal=False)
+        assert sudo.ends() != 0
+        assert f"{refused}\n" in sudo.shown, sudo.shown
+        equal(events("request", sudo.since), [])
+        print(f"    {call[:30]}: not asked")
+    rules.unlink(missing_ok=True)
+    nothing_is_left()
+
+
+def without_the_memory_of_sudo():
+    """An administrator can forbid to read it, until the next start. So this is the last test."""
+    run("sysctl", "-w", "kernel.yama.ptrace_scope=3")
+    script = pathlib.Path(HOME, "script.sh")
+    rules = pathlib.Path("/etc/sudoers.d/zz-calls")
+    rules.write_text("tester ALL=(ALL:ALL) SETENV: ALL\n")
+    rules.chmod(0o440)
+    for call, is_certain in (
+        ("sudo sh script.sh", True), ("sudo --preserve-env=A V=x sh script.sh", True),
+        ("sudo --preserve-env=A sh script.sh", not is_classic()),
+        ("sudo --preserve-env=A,B,C sh script.sh", not is_classic()),
+        *([("sudo --preserve-en=A,B,C sh script.sh", False)] if is_classic() else []),
+    ):
+        for is_changed in (False, True):
+            script.write_text("echo first\n")
+            shutil.chown(script, "tester", "tester")
+            the_phone("hold")
+            sudo = Sudo(call)
+            request = sudo.request()
+            expected = ("RUN", "/usr/bin/sh") if is_certain else ("OPERATION_UNKNOWN", None)
+            equal((request["operation"], request["command"]), expected)
+            if is_changed:
+                script.write_text("echo second\n")
+            the_phone("approve")
+            if is_changed:
+                sudo.shows("Alohomora: refused, something changed after you were asked.")
+                interrupted(sudo)
+                assert "second" not in sudo.shown, call
+            else:
+                equal(sudo.ends(), 0)
+                assert "first" in sudo.shown, sudo.shown
+        print(f"    {call}: {expected[0]}")
+    script.unlink()
+    rules.unlink()
 
 
 def every_call_is_asked():
@@ -675,8 +909,11 @@ TESTS = [
     approved_at_a_terminal, denied_then_password, enter_then_password, a_wrong_password_asks_again,
     either_password, too_many_guesses, data_may_change, many_files, more_arguments_than_fit, scripts_may_not_change,
     the_command_as_typed, the_command_beside_sudo,
-    without_a_terminal, non_interactive, every_kind_of_call, every_call_is_asked, files_of_the_user,
+    without_a_terminal, non_interactive, every_kind_of_call, options_before_the_command,
+    nothing_passes_for_another_command, what_could_run_may_not_change, variables_that_settings_keep,
+    what_cannot_be_checked_is_not_asked, every_call_is_asked, files_of_the_user,
     ends_with_sudo, a_helper_that_hangs, a_daemon_that_hangs, suspended, survives_restarts, interrupted_during_the_restart, stopped_for_good,
+    without_the_memory_of_sudo,
 ]
 
 

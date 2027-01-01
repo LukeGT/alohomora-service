@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, CString};
 
+#[derive(Clone)]
 pub struct Account {
     pub name: String,
     pub group: u32,
@@ -11,6 +12,8 @@ pub struct Account {
 
 /// As much as any entry should need.
 const BUFFER: usize = 64 * 1024;
+/// As many as Linux allows.
+const MOST_GROUPS: usize = 65_536;
 
 /// Calls one of the C library's functions that fill in an entry, and reads the entry.
 fn look_up<E, R>(
@@ -78,6 +81,30 @@ impl Account {
     }
 }
 
+impl Account {
+    /// The numbers of all its groups, by the system's list. `None` if there are more than anybody has.
+    pub fn groups(&self) -> Option<Vec<u32>> {
+        let name = CString::new(self.name.as_str()).ok()?;
+        let mut groups = vec![0; MOST_GROUPS];
+        let mut length = libc::c_int::try_from(groups.len()).ok()?;
+        // SAFETY: there is room for as many groups as `length` says, and `name` lives until it returns.
+        let found = unsafe {
+            libc::getgrouplist(name.as_ptr(), self.group, groups.as_mut_ptr(), &mut length)
+        };
+        groups.truncate(usize::try_from(length).ok()?);
+        (found >= 0).then_some(groups)
+    }
+}
+
+pub fn gid_of(group: &str) -> Option<u32> {
+    let name = CString::new(group).ok()?;
+    // SAFETY: as in `Account::named`.
+    let call = |entry, buffer, length, found| unsafe {
+        libc::getgrnam_r(name.as_ptr(), entry, buffer, length, found)
+    };
+    look_up(call, |entry: &libc::group| entry.gr_gid)
+}
+
 /// `group` is a name, which stays as it is, or `#` and a number.
 pub fn group_named(group: &str) -> Option<String> {
     match group.strip_prefix('#') {
@@ -112,5 +139,11 @@ mod tests {
         assert!(Account::named("no such user").is_none());
         assert_eq!(group_named("#0").as_deref(), Some("root"));
         assert_eq!(group_named("adm").as_deref(), Some("adm"));
+        assert!(Account::named("root")
+            .unwrap()
+            .groups()
+            .unwrap()
+            .contains(&0));
+        assert_eq!((gid_of("root"), gid_of("no such group")), (Some(0), None));
     }
 }

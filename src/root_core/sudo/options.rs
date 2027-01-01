@@ -1,5 +1,8 @@
 //! sudo's own options, read as sudo-rs 0.2.13 reads them (its `src/sudo/cli/mod.rs`). Anything that it
 //! does not know is an error here and never a guess: the phone then shows the raw arguments and says so.
+//!
+//! **The same goes for what the older sudo reads in another way** (its `src/parse_args.c`). Otherwise the
+//! phone could show one command while sudo runs another.
 
 use alohomora_protocol::Operation;
 
@@ -12,6 +15,14 @@ pub enum UnknownOptions {
     NoValue,
     #[error("an option is not text")]
     NotText,
+    /// Whoever calls sudo chooses it, and it could pass for the command.
+    #[error("sudo was started by another name")]
+    OtherName,
+    /// Of the older sudo, if its memory cannot be read.
+    #[error("a list of variables may look like several arguments")]
+    Cut,
+    #[error("not every sudo reads {0} alike")]
+    Ambiguous(String),
 }
 
 type Result<T> = std::result::Result<T, UnknownOptions>;
@@ -27,6 +38,8 @@ pub struct Options {
     /// `NAME=value` before the command.
     pub assignments: Vec<(String, Vec<u8>)>,
     pub non_interactive: bool,
+    /// A bare `-E`. sudo-rs ignores it, and the older one then keeps every variable.
+    pub keeps_environment: bool,
     pub command: Vec<Vec<u8>>,
     shell: bool,
     login: bool,
@@ -50,9 +63,12 @@ impl Options {
     pub fn read(arguments: &[Vec<u8>]) -> Result<Self> {
         let mut options = Self::default();
         let mut arguments = arguments.iter();
-        options.edit = arguments.next().is_some_and(|name| is_sudoedit(name));
+        options.edit = edits(arguments.next().map_or(b"", |name| name))?;
         while let Some(argument) = arguments.next() {
-            if argument == b"--" {
+            if argument == b"-" {
+                // An option for sudo-rs, and the command for the older one.
+                return Err(ambiguous(argument));
+            } else if argument == b"--" {
                 options.command = arguments.cloned().collect();
                 break;
             } else if let Some(long) = argument.strip_prefix(b"--") {
@@ -61,20 +77,26 @@ impl Options {
                 options.short(text(short)?, &mut arguments)?;
             } else if let Some(assignment) = assignment(argument)? {
                 options.assignments.push(assignment);
+            } else if argument.contains(&b'=') && !argument.starts_with(b"/") {
+                // The older one takes more names of variables.
+                return Err(ambiguous(argument));
             } else {
                 options.command = [argument].into_iter().chain(arguments).cloned().collect();
                 break;
             }
         }
-        // sudo turns `sudo sudoedit file` into `sudoedit file`.
-        if !options.edit
-            && options
-                .command
-                .first()
-                .is_some_and(|name| is_sudoedit(name))
-        {
-            options.edit = true;
-            options.command.remove(0);
+        // sudo turns `sudo sudoedit file` into `sudoedit file`. But `sudo -s sudoedit file` runs the shell,
+        // or nothing.
+        if !(options.edit || options.shell || options.login) {
+            match options.command.first().map(|name| file_name(name)) {
+                Some(b"sudoedit") => {
+                    options.edit = true;
+                    options.command.remove(0);
+                }
+                // Only for sudo-rs is it the same.
+                Some(name @ b"sudoedit-rs") => return Err(ambiguous(name)),
+                _ => {}
+            }
         }
         Ok(options)
     }
@@ -104,8 +126,7 @@ impl Options {
         if let Some((name, value)) = option.split_once('=') {
             self.value(&format!("--{name}"), value)
         } else if LONG_WITH_VALUE.contains(&option) {
-            let value = rest.next().ok_or(UnknownOptions::NoValue)?;
-            self.value(&format!("--{option}"), text(value)?)
+            self.value(&format!("--{option}"), next(rest)?)
         } else {
             self.flag(&format!("--{option}"))
         }
@@ -125,7 +146,7 @@ impl Options {
                 continue;
             }
             return match options.as_str() {
-                "" => self.value(&name, text(rest.next().ok_or(UnknownOptions::NoValue)?)?),
+                "" => self.value(&name, next(rest)?),
                 value => self.value(&name, value),
             };
         }
@@ -140,9 +161,9 @@ impl Options {
             "-n" | "--non-interactive" => self.non_interactive = true,
             "-s" | "--shell" => self.shell = true,
             "-v" | "--validate" => self.validate = true,
-            "-A" | "--askpass" | "-B" | "--bell" | "-b" | "--background" | "-E"
-            | "--preserve-env" | "-H" | "--set-home" | "-k" | "--reset-timestamp" | "-K"
-            | "--remove-timestamp" | "-S" | "--stdin" => {}
+            "-E" | "--preserve-env" => self.keeps_environment = true,
+            "-A" | "--askpass" | "-B" | "--bell" | "-b" | "--background" | "-H" | "--set-home"
+            | "-k" | "--reset-timestamp" | "-K" | "--remove-timestamp" | "-S" | "--stdin" => {}
             unknown => return Err(UnknownOptions::Unknown(unknown.to_owned())),
         }
         Ok(())
@@ -165,9 +186,32 @@ fn text(argument: &[u8]) -> Result<&str> {
     std::str::from_utf8(argument).map_err(|_| UnknownOptions::NotText)
 }
 
-fn is_sudoedit(path: &[u8]) -> bool {
-    let name = path.rsplit(|&byte| byte == b'/').next();
-    matches!(name, Some(b"sudoedit" | b"sudoedit-rs"))
+/// The value of an option, in an argument of its own. **The older sudo takes the value `--` for the end of the
+/// options too**, and then no variable comes before the command.
+fn next<'a>(rest: &mut impl Iterator<Item = &'a Vec<u8>>) -> Result<&'a str> {
+    match rest.next().ok_or(UnknownOptions::NoValue)? {
+        value if value == b"--" => Err(ambiguous(value)),
+        value => text(value),
+    }
+}
+
+fn ambiguous(argument: &[u8]) -> UnknownOptions {
+    UnknownOptions::Ambiguous(String::from_utf8_lossy(argument).into_owned())
+}
+
+pub fn file_name(path: &[u8]) -> &[u8] {
+    path.rsplit(|&byte| byte == b'/').next().unwrap_or(path)
+}
+
+/// Whether sudo edits files when it is started by this name.
+fn edits(name: &[u8]) -> Result<bool> {
+    let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"/._-+".contains(byte);
+    match file_name(name) {
+        _ if !name.iter().all(is_plain) => Err(UnknownOptions::OtherName),
+        b"sudo" | b"sudo-rs" | b"sudo.ws" => Ok(false),
+        b"sudoedit" => Ok(true),
+        _ => Err(UnknownOptions::OtherName),
+    }
 }
 
 fn assignment(argument: &[u8]) -> Result<Option<(String, Vec<u8>)>> {
@@ -175,7 +219,8 @@ fn assignment(argument: &[u8]) -> Result<Option<(String, Vec<u8>)>> {
         return Ok(None);
     }
     let assignment = text(argument)?.split_once('=');
-    let is_name = |name: &str| name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let is_name =
+        |name: &str| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     let assignment = assignment.filter(|(name, _)| is_name(name));
     Ok(assignment.map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec())))
 }
@@ -217,6 +262,10 @@ mod tests {
         assert_eq!(options.directory.as_deref(), Some("/srv"));
         assert_eq!(options.preserved, ["A", "B"]);
         assert!(!read("sudo true -n").unwrap().non_interactive);
+        assert!(!options.keeps_environment);
+        for line in ["sudo -E true", "sudo -nE true", "sudo --preserve-env true"] {
+            assert!(read(line).unwrap().keeps_environment, "{line}");
+        }
     }
 
     #[test]
@@ -233,6 +282,57 @@ mod tests {
             ("sudo -v", Operation::Validate),
         ] {
             assert_eq!(read(line).unwrap().operation(), operation, "{line}");
+        }
+    }
+
+    /// What `/proc` shows of a sudo whose caller chose its name, or an argument that looks like another.
+    #[test]
+    fn what_could_pass_for_another_command_is_not_understood() {
+        let named = |name: &str| Options::read(&[name.into(), b"rm".to_vec(), b"x".to_vec()]);
+        for name in ["sudo", "/usr/bin/sudo", "sudo-rs", "/usr/bin/sudo.ws"] {
+            assert_eq!(named(name).unwrap().command[0], b"rm", "{name}");
+        }
+        for name in [
+            "apt upgrade",
+            "apt upgrade /sudo",
+            "apt",
+            "",
+            "sudoedit-rs",
+            "sudoeditor",
+            "fooedit",
+        ] {
+            assert_eq!(named(name), Err(UnknownOptions::OtherName), "{name}");
+        }
+        for line in [
+            "sudo - bash",
+            "sudo ./a=b bash",
+            "sudo =a bash",
+            "sudo sudoedit-rs x",
+            "sudo -p -- A=b/evil apt update",
+            "sudo -kp -- A=b/evil apt update",
+            "sudo --prompt -- A=b/evil apt update",
+            "sudo -g -- A=b/evil apt update",
+            "sudo -u -- A=b/evil apt update",
+            "sudo -D -- A=b/evil apt update",
+        ] {
+            let read = read(line);
+            let is_ambiguous = matches!(read, Err(UnknownOptions::Ambiguous(_)));
+            assert!(is_ambiguous, "{line}: {read:?}");
+        }
+        assert_eq!(command("sudo -- a=b"), [b"a=b"]);
+        assert_eq!(command("sudo /a=b"), [b"/a=b"]);
+    }
+
+    /// The older sudo then runs whatever `SHELL` names, as root.
+    #[test]
+    fn a_shell_does_not_pass_for_an_editor() {
+        for (line, operation) in [
+            ("sudo -s sudoedit /etc/motd", Operation::Shell),
+            ("sudo -i sudoedit /etc/motd", Operation::Login),
+        ] {
+            let options = read(line).unwrap();
+            assert_eq!(options.operation(), operation, "{line}");
+            assert_eq!(options.command[0], b"sudoedit");
         }
     }
 

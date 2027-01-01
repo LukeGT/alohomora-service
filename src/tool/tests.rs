@@ -167,7 +167,7 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
         attestation,
     };
     let warnings = vec!["Unlocked.".to_owned()];
-    let (lines, exit) = standing_lines(
+    let (lines, exit) = step_lines(
         pair(false, None),
         Step::NewPhone(phone(Attestation::Failed { warnings })),
     );
@@ -191,7 +191,7 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
         ),
         (Task::BackupPassword, "alohomora backup-password"),
     ] {
-        let (lines, exit) = standing_lines(task, Step::Failed("It ended.".into()));
+        let (lines, exit) = step_lines(task, Step::Failed("It ended.".into()));
         assert_eq!((lines.len(), exit), (1, Exit::Failed));
         assert!(lines[0].starts_with("Failed: It ended. ") && lines[0].ends_with(next));
     }
@@ -219,7 +219,7 @@ fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
             replaces: replaces.map(str::to_owned),
             if_stored: Box::new(if_stored.clone()),
         };
-        let (lines, exit) = standing_lines(task, step);
+        let (lines, exit) = step_lines(task, step);
         assert_eq!((lines.len(), exit), (1, Exit::Failed));
         println!("{}", lines[0]);
         lines[0].clone()

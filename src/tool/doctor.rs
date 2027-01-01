@@ -5,8 +5,8 @@
 use std::{path::Path, process::Command};
 
 use super::{
-    named_phones, programs, show::escape, sudo_rules, sudo_switch, Console, Core, Exit, Said,
-    ToolError, NOT_SET_UP,
+    cannot_approve, named_phones, programs, show::escape, sudo_rules, sudo_switch, Console, Core,
+    Exit, Said, ToolError, NOT_SET_UP,
 };
 use crate::control::{Ask, PasswordState, Reply};
 
@@ -17,10 +17,26 @@ enum Mark {
     Good,
     /// Nothing is wrong, but it does not do its work yet.
     Open,
+    /// For the user, in something that was started.
+    Waiting,
     OnTrial,
     Wrong,
     /// To know, and maybe on purpose.
     Note,
+}
+
+/// What sudo needs to ask a phone. Nothing of it is known if the service does not run.
+#[derive(Clone, Copy, Default)]
+struct Ready {
+    has_phone: bool,
+    has_password: bool,
+}
+
+impl Ready {
+    /// Whether `sudo on` would do anything but refuse.
+    fn can_turn_on(self) -> bool {
+        self.has_phone && self.has_password
+    }
 }
 
 struct Report(Vec<(Mark, String)>);
@@ -34,7 +50,7 @@ impl Report {
         let has = |mark| self.0.iter().any(|(own, _)| *own == mark);
         let exit = if has(Mark::Wrong) {
             Exit::Failed
-        } else if has(Mark::OnTrial) {
+        } else if has(Mark::Waiting) || has(Mark::OnTrial) {
             Exit::Waiting
         } else if has(Mark::Open) {
             Exit::Nothing
@@ -44,6 +60,7 @@ impl Report {
         let lines = self.0.into_iter().map(|(mark, line)| match mark {
             Mark::Good => format!("ok       {line}"),
             Mark::Open => format!("not yet  {line}"),
+            Mark::Waiting => format!("waiting  {line}"),
             Mark::OnTrial => format!("trial    {line}"),
             Mark::Wrong => format!("WRONG    {line}"),
             Mark::Note => format!("note     {line}"),
@@ -55,35 +72,49 @@ impl Report {
 
 pub async fn run(socket: &Path, console: &Console) -> Result<Said, ToolError> {
     let mut report = Report(Vec::new());
-    service(&mut report, socket).await?;
-    sudo(&mut report, console)?;
+    let ready = service(&mut report, socket).await?;
+    sudo(&mut report, console, ready)?;
     whose_programs(&mut report)?;
     Ok(report.said())
 }
 
-async fn service(report: &mut Report, socket: &Path) -> Result<(), ToolError> {
+async fn service(report: &mut Report, socket: &Path) -> Result<Ready, ToolError> {
     let mut core = match Core::connect(socket).await {
         Ok(core) => core,
         // systemd does not start the service before there is a store.
         Err(ToolError::NoCore) if !super::store::exists() => {
             report.says(Mark::Open, "Setup", NOT_SET_UP);
-            return Ok(());
+            return Ok(Ready::default());
         }
         Err(ToolError::NoCore) => {
             let why = "not running. See: sudo journalctl -u alohomora-core -n 20";
             report.says(Mark::Wrong, "Service", why);
-            return Ok(());
+            return Ok(Ready::default());
         }
         Err(error) => return Err(error),
     };
     let devices = core.devices().await?;
     report.says(Mark::Good, "Service", "running");
-    match devices.password {
-        PasswordState::NotSetUp => report.says(Mark::Open, "Setup", NOT_SET_UP),
-        _ if !devices.phones.is_empty() => {
-            report.says(Mark::Good, "Phones", &named_phones(&devices))
+    let is_set_up = devices.password != PasswordState::NotSetUp;
+    match cannot_approve(&devices) {
+        None => {
+            report.says(Mark::Good, "Phones", &named_phones(&devices));
         }
-        _ => report.says(Mark::Wrong, "Phones", super::NO_PHONE),
+        Some(why) => {
+            let (mark, what) = match is_set_up {
+                true => (Mark::Wrong, "Phones"),
+                false => (Mark::Open, "Setup"),
+            };
+            // To start it again would end what waits.
+            match waiting_for(&mut core).await? {
+                Some(next) => report.says(Mark::Waiting, what, &next),
+                // What to do about that comes below.
+                None if devices.password == PasswordState::Unreadable => {
+                    report.says(mark, what, "No phone is paired.");
+                }
+                None => report.says(mark, what, &why),
+            }
+        }
     }
     if devices.password == PasswordState::Unreadable {
         report.says(Mark::Wrong, "Backup password", crate::control::REPAIR);
@@ -91,7 +122,23 @@ async fn service(report: &mut Report, socket: &Path) -> Result<(), ToolError> {
     for problem in &devices.problems {
         report.says(Mark::Wrong, "Store", &escape(problem.as_bytes()));
     }
-    relay(report, &mut core).await
+    relay(report, &mut core).await?;
+    Ok(Ready {
+        has_phone: !devices.phones.is_empty(),
+        has_password: devices.password == PasswordState::Set,
+    })
+}
+
+/// What the user has to do next in a pairing, as `status` says it.
+async fn waiting_for(core: &mut Core) -> Result<Option<String>, ToolError> {
+    let Reply::Status(standing) = core.ask(&Ask::Status).await? else {
+        return Err(ToolError::OutOfPlace);
+    };
+    let Some((lines, Exit::Waiting)) = standing.map(super::standing_lines) else {
+        return Ok(None);
+    };
+    let first = lines.into_iter().next().unwrap_or_default();
+    Ok(Some(first.trim_start_matches(super::WAITING).to_owned()))
 }
 
 /// The network process connects only while there is something to say, so this tries it. It reads what
@@ -155,7 +202,7 @@ fn whose_programs(report: &mut Report) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
+fn sudo(report: &mut Report, console: &Console, ready: Ready) -> Result<(), ToolError> {
     use sudo_switch::State;
     // Nobody said `off`, so somebody should know.
     if let Some(why) = sudo_switch::why_off()? {
@@ -164,12 +211,20 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
     }
     match sudo_switch::state()? {
         State::Off => {
-            let text = "does not ask your phone. To let it, run: sudo alohomora sudo on";
+            let text = match ready.can_turn_on() {
+                true => "does not ask your phone. To let it, run: sudo alohomora sudo on",
+                false => "does not ask your phone",
+            };
             report.says(Mark::Open, "sudo", text);
             return Ok(());
         }
         State::Partly => {
-            let text = "its files are not complete. Run: sudo alohomora sudo on";
+            let text = match ready.can_turn_on() {
+                true => "its files are not complete. Run: sudo alohomora sudo on",
+                false => {
+                    "its files are not complete. To take them out, run: sudo alohomora sudo off"
+                }
+            };
             report.says(Mark::Wrong, "sudo", text);
         }
         State::Trial => {
@@ -182,7 +237,11 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
                 text.strip_prefix("sudo ").unwrap_or(&text),
             );
         }
-        State::On => report.says(Mark::Good, "sudo", "asks your phone"),
+        State::On if ready.has_phone => report.says(Mark::Good, "sudo", "asks your phone"),
+        State::On => {
+            let text = "cannot ask a phone, so only a password works";
+            report.says(Mark::Open, "sudo", text);
+        }
     }
     for grace in sudo_rules::grace_periods(None) {
         report.says(Mark::Wrong, "sudo", &grace);
@@ -193,8 +252,10 @@ fn sudo(report: &mut Report, console: &Console) -> Result<(), ToolError> {
     let free = sudo_rules::free(&console.sudo, user)?;
     let name = escape(user.as_bytes());
     if !free.asking_instead.is_empty() || free.never_asks {
-        let text =
-            format!("but not for {name}, who needs no password. Run: sudo alohomora sudo on");
+        let mut text = format!("but not for {name}, who needs no password");
+        if ready.can_turn_on() {
+            text += ". Run: sudo alohomora sudo on";
+        }
         report.says(Mark::Wrong, "sudo", &text);
     }
     for rule in &free.some_commands {

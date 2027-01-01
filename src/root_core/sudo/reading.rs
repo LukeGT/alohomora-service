@@ -16,9 +16,13 @@ use sha2::{Digest, Sha256};
 use super::{
     arguments::shorten,
     files::{can_be_a_path, facts, resolve, Budget, Found, Program, Root, Running},
-    options::{Options, UnknownOptions},
-    runs::Runs,
-    sudoers::{SecurePath, Sudoers},
+    guesses::{may_be_cut, Guesses},
+    kind::Kind,
+    options::{file_name, Options, UnknownOptions},
+    runs::{Runs, LOADED},
+    scope::Caller,
+    sudoers::{Meaning, SecurePath, Sudoers},
+    typed::{typed, Typed},
 };
 use crate::{
     process_tree::ProcTree,
@@ -38,23 +42,36 @@ const TERMINALS: [std::ops::RangeInclusive<u32>; 2] = [4..=5, 136..=143];
 const MOST_FILES: usize = 32;
 /// As much room as they get, so that they never keep a request from being sent.
 const MOST_PATH_BYTES: usize = 16 * 1024;
+/// How many variables, and how long a name, by the schema.
+const MOST_VARIABLES: usize = 64;
+const LONGEST_NAME: usize = 256;
 const PSEUDO_TERMINALS: std::ops::RangeInclusive<u32> = 136..=143;
 
 pub struct Reading {
     pub uid: u32,
+    kind: Kind,
+    /// As sudo got them.
     arguments: Vec<Vec<u8>>,
+    /// Which of those in `/proc` are pieces of a list.
+    pub pieces: Vec<usize>,
     environment: Vec<Vec<u8>>,
     options: Result<Options, UnknownOptions>,
+    /// Whether it is certain for this sudo what the options mean. Otherwise the phone shows only the arguments.
+    is_understood: bool,
+    /// Without this, no approval counts, and nobody is asked.
+    pub can_be_checked: bool,
     working: PathBuf,
     working_identity: [i128; 2],
     input: InputReading,
     command: Option<CommandReading>,
     shell: Option<Vec<u8>>,
+    /// The names of the requester's variables that the command gets.
+    kept: Vec<String>,
     /// What decides what the command does. If any of it changes, an approval does not count.
     running: Vec<Running>,
     runs_input: bool,
-    /// The directory of `--chdir`, which is looked up only once PAM is done.
-    chosen_directory: Option<[i128; 2]>,
+    /// Where the command may start, which is looked up only once PAM is done: `--chdir`, for example.
+    chosen_directories: Vec<Option<[i128; 2]>>,
     /// Every file that the command names and that is not certain. Those that run come first, also if
     /// they are not there now.
     changeable: Vec<PathBuf>,
@@ -85,114 +102,220 @@ struct InputReading {
 
 impl Reading {
     pub fn of(pid: u32) -> io::Result<Self> {
-        Self::with(pid, &Sudoers::read())
+        let kind = Kind::of(pid);
+        Self::with(pid, kind, &Sudoers::read(kind))
     }
 
-    pub fn with(pid: u32, sudoers: &Sudoers) -> io::Result<Self> {
+    pub fn with(pid: u32, kind: Kind, sudoers: &Sudoers) -> io::Result<Self> {
         let directory = ProcTree::system().pid_dir(pid);
         let arguments = list(&std::fs::read(directory.join("cmdline"))?);
         let environment = list(&std::fs::read(directory.join("environ"))?);
+        Self::called_with(pid, kind, sudoers, typed(pid).ok_or(arguments), environment)
+    }
+
+    /// The arguments are an error if they are only what `/proc` shows, because the memory of the process cannot be
+    /// read. Then nobody can tell whether a list was cut.
+    pub fn called_with(
+        pid: u32,
+        kind: Kind,
+        sudoers: &Sudoers,
+        arguments: Result<Typed, Vec<Vec<u8>>>,
+        environment: Vec<Vec<u8>>,
+    ) -> io::Result<Self> {
+        let directory = ProcTree::system().pid_dir(pid);
         let uid = processes::real_uid(pid)?;
         let working = std::fs::read_link(directory.join("cwd"))?;
         let [device, inode, ..] = facts(&rustix::fs::stat(directory.join("cwd"))?);
         let working_identity = [device, inode];
-        let options = Options::read(&arguments);
+        let may_be_cut = match &arguments {
+            Err(shown) if kind == Kind::Other => may_be_cut(shown.get(1..).unwrap_or_default()),
+            _ => false,
+        };
+        let Typed { arguments, pieces } = arguments.unwrap_or_else(|arguments| Typed {
+            arguments,
+            pieces: Vec::new(),
+        });
+        let options = match may_be_cut {
+            true => Err(UnknownOptions::Cut),
+            false => Options::read(&arguments),
+        };
         let mut reading = Self {
             uid,
+            kind,
+            is_understood: false,
+            can_be_checked: true,
             input: InputReading::of(&directory)?,
             command: None,
             shell: None,
+            kept: Vec::new(),
             running: Vec::new(),
             runs_input: false,
-            chosen_directory: None,
+            chosen_directories: Vec::new(),
             changeable: Vec::new(),
             data_directory: PathBuf::new(),
             terminal: terminal(pid),
             grace_seconds: sudoers.grace_seconds,
             arguments,
+            pieces,
             environment,
             options,
             working,
             working_identity,
         };
-        reading.find_files(&Root::of(pid)?, &sudoers.secure_path);
+        reading.find_files(&Root::of(pid)?, sudoers, processes::groups(pid)?);
         Ok(reading)
     }
 
-    fn find_files(&mut self, root: &Root, secure_path: &SecurePath) {
-        let Ok(options) = &self.options else {
-            return;
+    /// What sudo does, and with which shell.
+    fn operation(&self, options: &Options) -> (Operation, Option<Vec<u8>>) {
+        // Without a command, the older sudo can be set to start a shell.
+        let has_command = options.operation() != Operation::Run || !options.command.is_empty();
+        let operation = match has_command {
+            true => options.operation(),
+            false => Operation::Shell,
         };
-        let shell = match options.operation() {
+        let shell = match operation {
             Operation::Login => target(options, self.uid).map(|account| account.shell),
-            // Without one that is text, sudo takes the requester's own.
-            Operation::Shell => variable(&self.environment, "SHELL")
-                .filter(|shell| std::str::from_utf8(shell).is_ok())
-                .map(<[u8]>::to_vec)
-                .or_else(|| Account::with_uid(self.uid).map(|account| account.shell)),
+            Operation::Shell => self.own_shell(),
             _ => None,
         };
-        let command = match options.operation() {
-            Operation::Run => options.command.first(),
-            _ => shell.as_ref(),
-        };
-        let own_path = variable(&self.environment, "PATH").map(String::from_utf8_lossy);
-        let path = match secure_path {
+        (operation, shell)
+    }
+
+    /// What the sudoers file adds to this call. A line counts unless it is certain that it is for another.
+    fn meaning(&self, sudoers: &Sudoers, groups: Vec<u32>) -> Meaning {
+        let command = self.options.as_ref().ok().and_then(|options| {
+            let (operation, shell) = self.operation(options);
+            match operation {
+                Operation::Run => options.command.first().cloned(),
+                // That is how a sudoers file calls it.
+                Operation::Edit => Some(b"sudoedit".to_vec()),
+                _ => shell,
+            }
+        });
+        let name = command.as_deref().map(file_name);
+        let name = name.filter(|name| ![&b""[..], b".", b".."].contains(name));
+        sudoers.meaning(&Caller::new(self.uid, groups), name)
+    }
+
+    fn find_files(&mut self, root: &Root, sudoers: &Sudoers, groups: Vec<u32>) {
+        let own_path = own_path(&self.environment).map(str::to_owned);
+        let path = match &sudoers.secure_path {
             SecurePath::Set(path) => Some(path.as_str()),
             SecurePath::Unset => own_path.as_deref(),
             SecurePath::Unknown => None,
         };
-        let typed = command;
-        let command = command.map(|command| self.resolve(root, command, path));
-        // sudo changes the directory only after it has found the command.
-        let working = match (&options.directory, options.operation()) {
-            (Some(directory), _) => self.working.join(directory),
+        let mut runs = Runs {
+            root,
+            working: self.working.clone(),
+            path,
+            budget: Budget::new(),
+            files: Vec::new(),
+            reads_input: false,
+        };
+        let meaning = self.meaning(sudoers, groups);
+        // Nothing is looked for in another root directory.
+        if self.kind == Kind::Other && meaning.has_root {
+            self.can_be_checked = false;
+            return;
+        }
+        let Ok(options) = &self.options else {
+            match self.guess(&mut runs, &meaning) {
+                Some(directories) if !runs.budget.is_spent() => {
+                    self.chosen_directories = directories;
+                }
+                _ => self.can_be_checked = false,
+            }
+            self.runs_input = runs.reads_input;
+            self.running = runs.files;
+            return;
+        };
+        let has_command = options.operation() != Operation::Run || !options.command.is_empty();
+        let (operation, shell) = self.operation(options);
+        // The older sudo then edits files after all.
+        let is_editor = shell
+            .as_deref()
+            .is_some_and(|shell| file_name(shell) == b"sudoedit");
+        let is_odd = options.keeps_environment || is_editor;
+        let kept = self.kept(options, operation, sudoers, &meaning);
+        self.is_understood = has_command
+            && !meaning.is_changed
+            && (self.kind == Kind::Rs || !is_odd)
+            && kept.is_some();
+        let kept = kept.unwrap_or_default();
+
+        // What runs, and with which arguments.
+        let call = match (operation, &shell) {
+            (Operation::Run, _) => options
+                .command
+                .split_first()
+                .map(|(name, arguments)| (name, arguments.to_vec())),
+            // The shell gets the command as text.
+            (_, Some(shell)) if !options.command.is_empty() => Some((shell, vec![b"-c".to_vec()])),
+            (_, Some(shell)) => Some((shell, Vec::new())),
+            (_, None) => None,
+        };
+        let working = match (&options.directory, operation) {
+            (Some(directory), _) => self.expand(directory.as_bytes(), target(options, self.uid)),
             (None, Operation::Login) => target(options, self.uid).map_or_else(
                 || self.working.clone(),
                 |target| PathBuf::from(OsStr::from_bytes(&target.home)),
             ),
             (None, _) => self.working.clone(),
         };
-        self.chosen_directory = options
-            .directory
-            .as_ref()
-            .and_then(|_| root.identity(&working).ok());
-        let arguments = match options.operation() {
-            Operation::Run => options.command.get(1..).unwrap_or_default(),
-            // The files that it edits, or what the shell is to run.
-            _ => &options.command[..],
-        };
-        let mut runs = Runs {
-            root,
-            working: working.clone(),
-            path,
-            budget: Budget::new(),
-            files: Vec::new(),
-            reads_input: false,
-        };
-        let program = command.as_ref().and_then(|program| program.path.as_deref());
-        match (options.operation(), &shell) {
-            (Operation::Run, _) => {
-                if let Some(name) = options.command.first() {
-                    runs.program(name, program, arguments, 0);
-                }
+        // sudo-rs changes the directory only after it has found the command. The older one finds it in the
+        // old directory, and then runs what has its name in the new one.
+        let moves = self.kind == Kind::Other && options.directory.is_some();
+        let start = if moves { &working } else { &self.working };
+        let typed = call.as_ref().map(|(name, _)| *name);
+        let command = typed.map(|name| {
+            let mut program = resolve(root, name, start, path);
+            // The path of the directory may lead elsewhere by now, or is not complete.
+            let is_here = root.identity(&self.working).ok() == Some(self.working_identity);
+            let is_sure = is_here && !(moves && name.contains(&b'/'));
+            program.is_certain &= is_sure || name.starts_with(b"/");
+            program
+        });
+        if let Some((name, arguments)) = &call {
+            let program = command.as_ref().and_then(|program| program.path.as_deref());
+            runs.working = working.clone();
+            runs.program(name, program, arguments, 0);
+            if moves && !name.starts_with(b"/") {
+                let old = resolve(root, name, &self.working, path).path;
+                runs.working = working.clone();
+                runs.program(name, old.as_deref(), arguments, 0);
             }
-            (_, Some(shell)) if arguments.is_empty() => runs.program(shell, program, &[], 0),
-            // The shell gets the command as text.
-            (_, Some(shell)) => {
-                runs.program(shell, program, &[b"-c".to_vec()], 0);
-                runs.command(arguments, 0);
+        }
+        let others = self.directories_of(&meaning, target(options, self.uid));
+        for (at, directory) in [&working].into_iter().chain(&others).enumerate() {
+            if let Some((name, arguments)) = call.as_ref().filter(|_| at > 0) {
+                runs.working = directory.clone();
+                let words = [*name].into_iter().chain(arguments).cloned();
+                runs.command(&words.collect::<Vec<_>>(), 0);
             }
-            (_, None) => {}
-        }
-        for (name, value) in &options.assignments {
-            runs.variable(name, value);
-        }
-        for name in &options.preserved {
-            if let Some(value) = variable(&self.environment, name) {
+            if operation != Operation::Run && shell.is_some() {
+                runs.working = directory.clone();
+                runs.command(&options.command, 0);
+            }
+            runs.working = directory.clone();
+            for (name, value) in &options.assignments {
                 runs.variable(name, value);
             }
+            let names = kept.iter().map(String::as_str);
+            // If that is not certain, any of them could be kept.
+            let all = LOADED.iter().copied().filter(|_| !self.is_understood);
+            for name in names.chain(all) {
+                for value in variables(&self.environment, name) {
+                    runs.variable(name, value);
+                }
+            }
         }
+        self.can_be_checked = !runs.budget.is_spent();
+        let chosen = options.directory.iter().map(|_| &working).chain(&others);
+        self.chosen_directories = chosen
+            .map(|directory| root.identity(directory).ok())
+            .collect();
+
         let running = runs.files.iter().map(|running| running.file.clone());
         self.command = command
             .zip(typed)
@@ -201,7 +324,7 @@ impl Reading {
                 // A name without a slash was looked for, and has no place that is certain.
                 let typed = match typed.components().count() {
                     1 if !typed.has_root() => typed.to_owned(),
-                    _ => self.working.join(typed).components().collect(),
+                    _ => start.join(typed).components().collect(),
                 };
                 CommandReading {
                     shown: path.clone().filter(|_| is_certain).unwrap_or(typed),
@@ -218,15 +341,164 @@ impl Reading {
         self.runs_input = runs.reads_input;
         self.running = runs.files;
         self.shell = shell;
+        self.kept = kept;
     }
 
-    /// Finds the command as sudo does.
-    fn resolve(&self, root: &Root, command: &[u8], path: Option<&str>) -> Program {
-        let mut program = resolve(root, command, &self.working, path);
-        // The path of the directory may lead elsewhere by now, or is not complete.
-        let is_here = root.identity(&self.working).ok() == Some(self.working_identity);
-        program.is_certain &= is_here || command.starts_with(b"/");
-        program
+    /// The variables of the requester that the command gets by an option or a setting, and that are set. `None` if
+    /// it is not certain what their values are there, or if there are too many for a request.
+    fn kept(
+        &self,
+        options: &Options,
+        operation: Operation,
+        sudoers: &Sudoers,
+        meaning: &Meaning,
+    ) -> Option<Vec<String>> {
+        let has = |name| variable(&self.environment, name).is_some();
+        // What the option names, every sudo sets last, also over what `SUDO_PS1` gives.
+        let is_own_prompt = has("PS1") && options.preserved.iter().any(|name| name == "PS1");
+        let mut by_setting = Vec::new();
+        let runs = matches!(
+            operation,
+            Operation::Run | Operation::Shell | Operation::Login
+        );
+        if runs {
+            // Root's `PS1` gets the value of the first one. A shell runs what is in any of them.
+            // `PATH` decides which programs a script gets.
+            by_setting.extend((!is_own_prompt).then_some("SUDO_PS1"));
+            by_setting.extend(["PS1", "PS2", "PATH"]);
+            by_setting.extend(meaning.kept.iter().map(String::as_str));
+            // The older sudo keeps both of them or none.
+            let account = ["USER", "LOGNAME"];
+            if self.kind == Kind::Other && account.iter().any(|name| by_setting.contains(name)) {
+                by_setting.extend(account);
+            }
+        }
+        by_setting.retain(|name| match *name {
+            // sudo sets these itself then.
+            "PATH" => !matches!(sudoers.secure_path, SecurePath::Set(_)),
+            "HOME" | "SHELL" | "USER" | "LOGNAME" => operation != Operation::Login,
+            _ => true,
+        });
+        let is_another = |(name, value): &(String, String)| {
+            // What a setting keeps, PAM does not replace.
+            options.preserved.contains(name)
+                && !by_setting.contains(&name.as_str())
+                && variable(&self.environment, name).is_some_and(|own| own != value.as_bytes())
+        };
+        if sudoers.preferred.iter().any(is_another) {
+            return None;
+        }
+        let mut kept: Vec<String> = Vec::new();
+        let by_option = options.preserved.iter().map(String::as_str);
+        for name in by_option.chain(by_setting) {
+            if name == "PS1" && has("SUDO_PS1") && !is_own_prompt {
+                continue;
+            }
+            let values = variables(&self.environment, name).count();
+            // One sudo takes the first, and another the last.
+            if values > 1 || name.len() > LONGEST_NAME && values > 0 {
+                return None;
+            }
+            if values == 1 && !kept.iter().any(|other| other == name) {
+                kept.push(name.to_owned());
+            }
+        }
+        let shells = variables(&self.environment, "SHELL").count();
+        let is_certain = operation != Operation::Shell || shells <= 1;
+        (is_certain && kept.len() <= MOST_VARIABLES).then_some(kept)
+    }
+
+    /// The shell of `sudo -s`.
+    fn own_shell(&self) -> Option<Vec<u8>> {
+        let named = variable(&self.environment, "SHELL").filter(|shell| match self.kind {
+            Kind::Rs => std::str::from_utf8(shell).is_ok(),
+            Kind::Other => !shell.is_empty(),
+        });
+        let named = named.map(<[u8]>::to_vec);
+        named.or_else(|| Account::with_uid(self.uid).map(|account| account.shell))
+    }
+
+    /// A directory as sudo reads it: `~` is the home of the target, and `~user` of somebody else.
+    fn expand(&self, directory: &[u8], target: Option<Account>) -> PathBuf {
+        let Some(rest) = directory.strip_prefix(b"~") else {
+            return self.working.join(OsStr::from_bytes(directory));
+        };
+        let end = rest.iter().position(|&byte| byte == b'/');
+        let (user, rest) = rest.split_at(end.unwrap_or(rest.len()));
+        let account = match user {
+            b"" => target,
+            user => std::str::from_utf8(user).ok().and_then(Account::named),
+        };
+        let home = account.map(|account| account.home).unwrap_or_default();
+        PathBuf::from(OsStr::from_bytes(&[&home, rest].concat()))
+    }
+
+    /// Where the sudoers file may let a command start.
+    fn directories_of(&self, meaning: &Meaning, target: Option<Account>) -> Vec<PathBuf> {
+        let directories = meaning.directories.iter();
+        directories
+            .map(|directory| self.expand(directory.as_bytes(), target.clone()))
+            .collect()
+    }
+
+    /// Adds all that could run if the options are not understood. Which directories these are in, or `None` if
+    /// there is too much.
+    fn guess(&self, runs: &mut Runs, meaning: &Meaning) -> Option<Vec<Option<[i128; 2]>>> {
+        let arguments = self.arguments.get(1..).unwrap_or_default();
+        let may_be_cut = matches!(self.options, Err(UnknownOptions::Cut));
+        let guesses = Guesses::of(arguments, may_be_cut)?;
+        if guesses.may_change_root {
+            return None;
+        }
+        let users = guesses.users.iter();
+        let users = users.filter_map(|user| Account::named(std::str::from_utf8(user).ok()?));
+        let always = [self.uid, 0].into_iter().filter_map(Account::with_uid);
+        let accounts: Vec<_> = always.chain(users).collect();
+        let mut directories = vec![self.working.clone()];
+        // One that is not there can still be made.
+        for target in &accounts {
+            if guesses.may_log_in {
+                directories.push(PathBuf::from(OsStr::from_bytes(&target.home)));
+            }
+            directories.extend(self.directories_of(meaning, Some(target.clone())));
+            let named = guesses.directories.iter();
+            directories.extend(named.map(|name| self.expand(name, Some(target.clone()))));
+        }
+        directories.sort_unstable();
+        directories.dedup();
+        let identities: Vec<_> = directories
+            .iter()
+            .map(|directory| runs.root.identity(directory).ok())
+            .collect();
+        let mut shells: BTreeSet<_> = accounts.into_iter().map(|account| account.shell).collect();
+        shells.extend(variables(&self.environment, "SHELL").map(<[u8]>::to_vec));
+
+        let exist = directories.iter().zip(&identities);
+        for (directory, _) in exist.filter(|(_, identity)| identity.is_some()) {
+            let mut run = |command: &[Vec<u8>]| {
+                runs.working = directory.clone();
+                runs.command(command, 0);
+            };
+            for start in &guesses.starts {
+                run(&arguments[*start..]);
+            }
+            for shell in &shells {
+                run(&[shell.clone(), b"-c".to_vec()]);
+                if guesses.may_be_shell {
+                    run(std::slice::from_ref(shell));
+                }
+            }
+            runs.working = directory.clone();
+            for (name, value) in &guesses.variables {
+                runs.variable(name, value);
+            }
+            for name in LOADED {
+                for value in variables(&self.environment, name) {
+                    runs.variable(name, value);
+                }
+            }
+        }
+        Some(identities)
     }
 
     /// Adds the files among the arguments that are only data. The second check does not need them, and
@@ -291,7 +563,13 @@ impl Reading {
         let input = input
             .into_iter()
             .flat_map(|(facts, position)| facts.into_iter().chain([position]));
-        for number in self.chosen_directory.into_iter().flatten().chain(input) {
+        for directory in &self.chosen_directories {
+            add(&[u8::from(directory.is_some())]);
+            for number in directory.iter().flatten() {
+                add(&number.to_be_bytes());
+            }
+        }
+        for number in input {
             add(&number.to_be_bytes());
         }
         hasher.finalize().into()
@@ -330,8 +608,11 @@ impl Reading {
         let Ok(options) = &self.options else {
             return sudo;
         };
-        sudo.set_operation(options.operation());
         sudo.non_interactive = options.non_interactive;
+        if !self.is_understood {
+            return sudo;
+        }
+        sudo.set_operation(options.operation());
         sudo.shell = self.shell.clone();
         let target = target(options, self.uid);
         sudo.target_group = match &options.group {
@@ -341,7 +622,7 @@ impl Reading {
                 .and_then(|target| group_with_gid(target.group)),
         };
         sudo.target_user = target.map(|target| target.name);
-        let kept = options.preserved.iter().filter_map(|name| {
+        let kept = self.kept.iter().filter_map(|name| {
             Some(Variable {
                 name: name.clone(),
                 value: Some(text(variable(&self.environment, name)?)),
@@ -361,6 +642,12 @@ impl Reading {
         sudo
     }
 
+    /// For `tests/vm/calls.py`: which sudo it is, and where relative names in the arguments start.
+    #[cfg(test)]
+    pub fn kind_and_directory(&self) -> (Kind, &Path) {
+        (self.kind, &self.data_directory)
+    }
+
     pub fn reads_a_pipe(&self) -> bool {
         self.input.kind == Input::Pipe
     }
@@ -376,6 +663,17 @@ fn target(options: &Options, requester: u32) -> Option<Account> {
     }
 }
 
+/// `None` if not every sudo takes the same: one takes the first that is there, another the last, and not every one
+/// takes what is no text.
+fn own_path(environment: &[Vec<u8>]) -> Option<&str> {
+    let mut paths = environment
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(b"PATH="));
+    let path = paths.next()?;
+    let path = paths.next().is_none().then_some(path)?;
+    std::str::from_utf8(path).ok()
+}
+
 fn bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
@@ -389,11 +687,14 @@ pub fn list(entries: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The first that is there, as the C library takes it.
-fn variable<'a>(environment: &'a [Vec<u8>], name: &str) -> Option<&'a [u8]> {
-    let mut values = environment
+fn variable<'a>(environment: &'a [Vec<u8>], name: &'a str) -> Option<&'a [u8]> {
+    variables(environment, name).next()
+}
+
+fn variables<'a>(environment: &'a [Vec<u8>], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    environment
         .iter()
-        .filter_map(|entry| entry.strip_prefix(name.as_bytes())?.strip_prefix(b"="));
-    values.next()
+        .filter_map(move |entry| entry.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
 }
 
 impl InputReading {

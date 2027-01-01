@@ -18,14 +18,18 @@ use rustix::process::{geteuid, Pid, Uid};
 use tokio::net::UnixListener;
 
 use super::{
+    kind::Kind,
     reading::Reading,
     report::Report,
+    scope::Scope,
     serve,
-    sudoers::{SecurePath, Sudoers},
+    sudoers::{Meaning, SecurePath, Sudoers},
+    typed::Typed,
     ApprovedSudos,
 };
 use crate::{
     root_core::{
+        accounts::Account,
         processes::*,
         requests::{text, RequesterProcess, Requests, Settings},
         tests::support::Sample,
@@ -72,8 +76,10 @@ impl Waiting {
         let sudoers = Sudoers {
             secure_path: SecurePath::Set("/usr/local/sbin:/usr/sbin:/usr/bin".into()),
             grace_seconds: 0,
+            meanings: Vec::new(),
+            preferred: Vec::new(),
         };
-        Reading::with(self.pid(), &sudoers).unwrap()
+        Reading::with(self.pid(), Kind::Other, &sudoers).unwrap()
     }
 
     fn request(&self) -> Sudo {
@@ -211,13 +217,13 @@ fn fifty_thousand_files_are_read_in_time() {
     let sudo = Waiting::start(&place, Stdio::null(), "rm", &names);
     sudo.read();
     let start = std::time::Instant::now();
-    let report = Report::of(sudo.pid()).unwrap();
+    let request = sudo.request();
+    let seen = sudo.read().seen();
     println!("the report took {:?}", start.elapsed());
     let start = std::time::Instant::now();
-    assert_eq!(Reading::of(sudo.pid()).unwrap().seen(), report.seen);
+    assert_eq!(sudo.read().seen(), seen);
     println!("the second check took {:?}", start.elapsed());
 
-    let (_, request) = report.check().unwrap();
     let omitted = request.omitted_arguments.as_ref().unwrap();
     assert_eq!(request.argv.len() + omitted.count as usize, 50_002);
     // Without root, it is not known where sudo looks for `rm`, which then is listed too.
@@ -435,6 +441,557 @@ fn a_command_that_can_come_to_mean_another_is_shown_as_typed() {
     let real = Path::new("/usr/bin/env").canonicalize().unwrap();
     let real = real.into_os_string().into_encoded_bytes();
     assert_eq!(request.command_target, Some(real));
+}
+
+/// A sudo in `place`, of which only its directory is real. `line` has its variables, and then its arguments.
+struct Call {
+    waiting: Waiting,
+    line: String,
+    environment: Vec<Vec<u8>>,
+    /// Whether the memory of the process can be read.
+    has_memory: bool,
+}
+
+fn typed(arguments: Vec<Vec<u8>>) -> Typed {
+    Typed {
+        arguments,
+        pieces: Vec::new(),
+    }
+}
+
+impl Call {
+    fn new(place: &Path, line: &str) -> Self {
+        let at = line.find(" sudo").map_or(0, |at| at + 1);
+        let (variables, line) = line.split_at(at);
+        let variables = ["PATH=/usr/bin:/bin"]
+            .into_iter()
+            .chain(variables.split_whitespace());
+        let waiting = Waiting::start(place, Stdio::null(), "waiting", &[]);
+        waiting.read();
+        Self {
+            waiting,
+            line: line.to_owned(),
+            has_memory: true,
+            environment: variables
+                .map(|variable| variable.as_bytes().to_vec())
+                .collect(),
+        }
+    }
+
+    fn read(&self, kind: Kind, meaning: Meaning) -> Reading {
+        self.read_with(kind, vec![(Scope::default(), meaning)])
+    }
+
+    fn read_with(&self, kind: Kind, meanings: Vec<(Scope, Meaning)>) -> Reading {
+        let sudoers = Sudoers {
+            secure_path: SecurePath::Set("/usr/sbin:/usr/bin".into()),
+            grace_seconds: 0,
+            meanings,
+            preferred: vec![("PROXY".into(), "system".into())],
+        };
+        let words = self.line.split(' ').map(|word| word.as_bytes().to_vec());
+        let arguments = match self.has_memory {
+            true => Ok(typed(words.collect())),
+            false => Err(words.collect()),
+        };
+        let environment = self.environment.clone();
+        Reading::called_with(self.waiting.pid(), kind, &sudoers, arguments, environment).unwrap()
+    }
+
+    /// The operation, and what the phone shows as the command, and whether that may be another.
+    fn shown(&self, kind: Kind) -> (Operation, Option<Vec<u8>>, bool) {
+        let request = self.read(kind, Meaning::default()).to_request(Vec::new());
+        let may_differ = request.changeable_files.first() == request.resolved_command.as_ref();
+        (
+            request.operation(),
+            request.resolved_command.clone(),
+            request.resolved_command.is_some() && may_differ,
+        )
+    }
+
+    /// Whether an approval would still count after something was written to this file.
+    fn is_still_after(&self, file: &Path) -> bool {
+        let seen =
+            || [Kind::Rs, Kind::Other].map(|kind| self.read(kind, Meaning::default()).seen());
+        let before = seen();
+        append(file);
+        let same = [before[0] == seen()[0], before[1] == seen()[1]];
+        assert_eq!(same[0], same[1], "{}", self.line);
+        same[0]
+    }
+}
+
+/// What only the older sudo does in another way is certain for sudo-rs alone.
+#[test]
+fn each_sudo_gets_its_own_reading() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let unknown = (Operation::Unknown, None, false);
+    let run = |command: &str| (Operation::Run, Some(command.as_bytes().to_vec()), false);
+    for line in [
+        "sudo -E env",
+        "sudo --preserve-env env",
+        "sudo -kE -u root env",
+    ] {
+        let call = Call::new(&place, line);
+        assert_eq!(call.shown(Kind::Rs), run("/usr/bin/env"), "{line}");
+        assert_eq!(call.shown(Kind::Other), unknown, "{line}");
+    }
+    // Nobody needs these.
+    for line in ["sudo", "sudo -n", "sudo A=b", "sudo -p -- A=b/evil env"] {
+        let call = Call::new(&place, line);
+        assert_eq!(call.shown(Kind::Rs), unknown, "{line}");
+        assert_eq!(call.shown(Kind::Other), unknown, "{line}");
+    }
+    let editor = Call::new(&place, "SHELL=/x/sudoedit sudo -s /etc/motd");
+    assert_eq!(editor.shown(Kind::Rs).0, Operation::Shell);
+    assert_eq!(editor.shown(Kind::Other), unknown);
+
+    // Where a relative command is, and that it is not certain.
+    for (line, kind, expected) in [
+        ("sudo -D /usr bin/env", Kind::Other, "/usr/bin/env"),
+        ("sudo -D new ./tool", Kind::Other, "~/new/tool"),
+        ("sudo -D new ./tool", Kind::Rs, "~/tool"),
+    ] {
+        let expected = expected.replace('~', place.to_str().unwrap());
+        let (operation, command, may_differ) = Call::new(&place, line).shown(kind);
+        assert_eq!(operation, Operation::Run);
+        assert_eq!(command, Some(expected.into_bytes()), "{line}");
+        assert!(may_differ, "{line}");
+    }
+    for (directory, expected) in [("~root", "/root/x"), ("~", "/root/x"), ("~/a", "/root/a/x")] {
+        let (_, command, _) =
+            Call::new(&place, &format!("sudo -D {directory} ./x")).shown(Kind::Other);
+        assert_eq!(command, Some(expected.as_bytes().to_vec()), "{directory}");
+    }
+    let call = Call::new(&place, "sudo -D /usr env");
+    assert_eq!(call.shown(Kind::Other), run("/usr/bin/env"));
+}
+
+#[test]
+fn the_shell_is_the_one_that_this_sudo_takes() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let mut call = Call::new(&place, "sudo -s");
+    let own = Account::with_uid(geteuid().as_raw()).unwrap().shell;
+    let mut shell = |value: Option<&[u8]>, kind| {
+        call.environment = value
+            .iter()
+            .map(|value| [b"SHELL=", *value].concat())
+            .collect();
+        call.read(kind, Meaning::default())
+            .to_request(Vec::new())
+            .shell
+            .unwrap()
+    };
+    let odd = b"/home/a/\xff";
+    assert_eq!(shell(Some(odd), Kind::Other), odd);
+    assert_eq!(shell(Some(odd), Kind::Rs), own);
+    assert_eq!(shell(Some(b""), Kind::Other), own);
+    for kind in [Kind::Rs, Kind::Other] {
+        assert_eq!(shell(Some(b"/bin/dash"), kind), b"/bin/dash");
+        assert_eq!(shell(None, kind), own);
+    }
+}
+
+/// One sudo takes the first `PATH`, and another the last. Not every one takes what is no text.
+#[test]
+fn a_path_that_is_not_plain_finds_no_command() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let mut call = Call::new(&place, "sudo env");
+    let sudoers = Sudoers {
+        secure_path: SecurePath::Unset,
+        grace_seconds: 0,
+        meanings: Vec::new(),
+        preferred: Vec::new(),
+    };
+    let mut command = |environment: &[&[u8]]| {
+        call.environment = environment.iter().map(|entry| entry.to_vec()).collect();
+        let words = vec![b"sudo".to_vec(), b"env".to_vec()];
+        let environment = call.environment.clone();
+        let pid = call.waiting.pid();
+        let read = Reading::called_with(pid, Kind::Other, &sudoers, Ok(typed(words)), environment);
+        read.unwrap()
+            .to_request(Vec::new())
+            .resolved_command
+            .map(|command| String::from_utf8(command).unwrap())
+    };
+    let some = |command: &str| Some(command.to_owned());
+    assert_eq!(command(&[b"PATH=/usr/bin"]), some("/usr/bin/env"));
+    assert_eq!(command(&[b"PATH=/usr/bin", b"PATH=/home/a"]), None);
+    assert_eq!(command(&[b"PATH=/home/\xff:/usr/bin"]), some("env"));
+    assert_eq!(command(&[]), some("env"));
+}
+
+/// The administrator can let commands start elsewhere.
+#[test]
+fn settings_that_change_the_command_make_it_unknown() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    fs::create_dir(place.join("other")).unwrap();
+    let call = Call::new(&place, "sudo sh script");
+    let changed = || Meaning {
+        is_changed: true,
+        directories: vec![place.join("other").to_str().unwrap().into()],
+        ..Meaning::default()
+    };
+    for kind in [Kind::Rs, Kind::Other] {
+        let request = call.read(kind, changed()).to_request(Vec::new());
+        assert_eq!(request.operation(), Operation::Unknown);
+        assert_eq!(request.resolved_command, None);
+        // Both could be the script.
+        for script in ["script", "other/script"] {
+            let before = call.read(kind, changed()).seen();
+            append(&place.join(script));
+            assert_ne!(call.read(kind, changed()).seen(), before, "{script}");
+        }
+    }
+}
+
+#[test]
+fn what_could_run_may_not_change_whatever_the_options_mean() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    fs::create_dir(place.join("dir")).unwrap();
+    for name in ["script", "data", "dir/script"] {
+        append(&place.join(name));
+    }
+    let interpreted = place.join("interpreted");
+    fs::write(&interpreted, format!("#!{}/script\n", place.display())).unwrap();
+    for (line, file) in [
+        ("sudo -P sh script data", "script"),
+        ("sudo -P ./script data", "script"),
+        ("sudo -P ./interpreted", "script"),
+        ("sudo -P --chd dir sh script", "dir/script"),
+        ("sudo -PD dir sh script", "dir/script"),
+        ("sudo -PDdir sh script", "dir/script"),
+        ("sudo -P env -S sh script", "script"),
+        ("sudo -P -s sh script", "script"),
+        ("sudo -P BASH_ENV=script bash -c true", "script"),
+        ("BASH_ENV=script sudo -E bash -c true", "script"),
+        ("SHELL=./script sudo -P -s", "script"),
+        ("sudo -p -- A=b/evil sh script", "script"),
+        ("sudo - sh script", "script"),
+        ("sudo.evil sh script", "script"),
+    ] {
+        let call = Call::new(&place, line);
+        if line.contains("-E") {
+            // sudo-rs drops it.
+            let seen = || call.read(Kind::Other, Meaning::default()).seen();
+            let before = seen();
+            append(&place.join(file));
+            assert_ne!(seen(), before, "{line}");
+            continue;
+        }
+        assert!(!call.is_still_after(&place.join(file)), "{line}");
+    }
+    // What is only data may change.
+    for line in [
+        "sudo -P sh script data",
+        "sudo -P rm -f ./data",
+        "sudo -E sh script data",
+    ] {
+        assert!(
+            Call::new(&place, line).is_still_after(&place.join("data")),
+            "{line}"
+        );
+    }
+    // A directory that is made, or becomes another.
+    let call = Call::new(&place, "sudo -P --chd later sh script");
+    let seen = || call.read(Kind::Other, Meaning::default()).seen();
+    let before = seen();
+    fs::create_dir(place.join("later")).unwrap();
+    let made = seen();
+    assert_ne!(made, before);
+    fs::rename(place.join("later"), place.join("away")).unwrap();
+    fs::create_dir(place.join("later")).unwrap();
+    assert_ne!(seen(), made);
+
+    let many = format!("sudo {}-P sh script", "-n ".repeat(40));
+    let call = Call::new(&place, &many);
+    assert!(!call.read(Kind::Other, Meaning::default()).can_be_checked);
+}
+
+/// What the user's environment does to a command because of a setting, the phone has to show.
+#[test]
+fn what_settings_keep_is_shown_and_checked() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    append(&place.join("file"));
+    let meaning = |kept: &[&str]| Meaning {
+        kept: kept.iter().map(|&name| name.into()).collect(),
+        ..Meaning::default()
+    };
+    let unknown = (Operation::Unknown, vec![]);
+    let shown = |line: &str, kind, kept: &[&str]| {
+        let request = Call::new(&place, line)
+            .read(kind, meaning(kept))
+            .to_request(Vec::new());
+        let variables = request.preserved_environment.iter().map(|variable| {
+            let value = String::from_utf8(variable.value.clone().unwrap().start).unwrap();
+            format!("{}={value}", variable.name)
+        });
+        (request.operation(), variables.collect::<Vec<_>>())
+    };
+    let run = |variables: &[&str]| {
+        (
+            Operation::Run,
+            variables
+                .iter()
+                .map(|&variable| variable.into())
+                .collect::<Vec<String>>(),
+        )
+    };
+    for kind in [Kind::Rs, Kind::Other] {
+        assert_eq!(shown("A=1 B=2 sudo env", kind, &["A", "C"]), run(&["A=1"]));
+        let both = shown("A=1 B=2 sudo --preserve-env=A,B env", kind, &["A"]);
+        assert_eq!(both, run(&["A=1", "B=2"]));
+        assert_eq!(
+            shown("SUDO_PS1=x sudo env", kind, &[]),
+            run(&["SUDO_PS1=x"])
+        );
+        assert_eq!(
+            shown("PS1=x PS2=y sudo sh", kind, &[]),
+            run(&["PS1=x", "PS2=y"])
+        );
+        // That one replaces the other.
+        let both = shown("PS1=x SUDO_PS1=y sudo -s", kind, &["PS1"]);
+        assert_eq!(both, (Operation::Shell, vec!["SUDO_PS1=y".into()]));
+        // Unless the command line names it.
+        let named = "PS1=x SUDO_PS1=y sudo --preserve-env=PS1 env";
+        assert_eq!(shown(named, kind, &[]), run(&["PS1=x"]));
+        let not_set = "SUDO_PS1=y sudo --preserve-env=PS1 env";
+        assert_eq!(shown(not_set, kind, &[]), run(&["SUDO_PS1=y"]));
+        // Then the command gets that one too, by its own name.
+        let named = "PS1=x SUDO_PS1=y sudo --preserve-env=PS1,SUDO_PS1 env";
+        assert_eq!(shown(named, kind, &[]), run(&["PS1=x", "SUDO_PS1=y"]));
+        // sudo's own path is stricter.
+        assert_eq!(shown("sudo env", kind, &["PATH"]), run(&[]));
+        assert_eq!(
+            shown("HOME=/a sudo -i env", kind, &["HOME"]),
+            (Operation::Login, vec![])
+        );
+        // Not every sudo takes the same one.
+        for twice in [
+            "A=1 A=2 sudo env",
+            "A=1 A=2 sudo --preserve-env=A env",
+            "SUDO_PS1=1 SUDO_PS1=2 sudo env",
+            "PS1=1 PS1=2 sudo env",
+            "SHELL=/bin/sh SHELL=/bin/bash sudo -s",
+        ] {
+            assert_eq!(shown(twice, kind, &["A"]), unknown, "{twice}");
+        }
+        assert_eq!(shown("B=1 B=2 sudo env", kind, &["A"]), run(&[]));
+
+        let call = Call::new(&place, "BASH_ENV=file sudo bash -c true");
+        let seen = |kept: &[&str]| call.read(kind, meaning(kept)).seen();
+        for (kept, is_still) in [(&[][..], true), (&["BASH_ENV"], false)] {
+            let before = seen(kept);
+            append(&place.join("file"));
+            assert_eq!(seen(kept) == before, is_still, "{kept:?}");
+        }
+    }
+    // The older sudo treats these two as one, and prefers what the system sets.
+    let names = "USER=a LOGNAME=b sudo env";
+    assert_eq!(
+        shown(names, Kind::Other, &["USER"]),
+        run(&["USER=a", "LOGNAME=b"])
+    );
+    assert_eq!(shown(names, Kind::Rs, &["USER"]), run(&["USER=a"]));
+    let named = "PROXY=own sudo --preserve-env=PROXY env";
+    assert_eq!(shown(named, Kind::Other, &[]), unknown);
+    assert_eq!(shown(named, Kind::Other, &["PROXY"]), run(&["PROXY=own"]));
+    let same = "PROXY=system sudo --preserve-env=PROXY env";
+    assert_eq!(shown(same, Kind::Other, &[]), run(&["PROXY=system"]));
+}
+
+/// Without `secure_path`, sudo keeps the user's `PATH`.
+#[test]
+fn the_users_path_is_shown_if_the_command_gets_it() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let call = Call::new(&place, "sudo sh script");
+    let listed = |secure_path, kind| {
+        let sudoers = Sudoers {
+            secure_path,
+            grace_seconds: 0,
+            meanings: Vec::new(),
+            preferred: Vec::new(),
+        };
+        let words = ["sudo", "sh", "script"].map(|word| word.as_bytes().to_vec());
+        let (pid, environment) = (call.waiting.pid(), call.environment.clone());
+        let arguments = Ok(typed(words.to_vec()));
+        let read = Reading::called_with(pid, kind, &sudoers, arguments, environment).unwrap();
+        let kept = read.to_request(Vec::new()).preserved_environment;
+        kept.into_iter()
+            .map(|variable| variable.name)
+            .collect::<Vec<_>>()
+    };
+    for kind in [Kind::Rs, Kind::Other] {
+        assert_eq!(listed(SecurePath::Unset, kind), ["PATH"]);
+        assert_eq!(listed(SecurePath::Unknown, kind), ["PATH"]);
+        assert!(listed(SecurePath::Set("/usr/bin".into()), kind).is_empty());
+    }
+}
+
+/// A line for another user or command changes nothing for this one.
+#[test]
+fn settings_count_only_for_whom_they_are() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    let own = Account::with_uid(geteuid().as_raw()).unwrap().name;
+    let read = |line: &str, user: Option<&str>, command: Option<&str>| {
+        let list = |item: Option<&str>| item.map(|item| vec![item.to_owned()]);
+        let scope = Scope {
+            users: list(user),
+            commands: list(command),
+        };
+        let jail = Meaning {
+            is_changed: true,
+            has_root: true,
+            ..Meaning::default()
+        };
+        let call = Call::new(&place, line);
+        call.read_with(Kind::Other, vec![(scope, jail)])
+            .can_be_checked
+    };
+    for (line, user, command, expected) in [
+        ("sudo env", Some("nobody-else"), None, true),
+        ("sudo env", Some(own.as_str()), None, false),
+        ("sudo env", None, Some("/usr/bin/id"), true),
+        ("sudo env", None, Some("/bin/env"), false),
+        ("sudo ./env", None, Some("/usr/bin/env"), false),
+        (
+            "SHELL=/bin/sh sudo -s env",
+            None,
+            Some("/usr/bin/env"),
+            true,
+        ),
+        (
+            "SHELL=/bin/sh sudo -s env",
+            None,
+            Some("/usr/bin/sh"),
+            false,
+        ),
+        // Nobody knows what runs.
+        ("sudo -P id", None, Some("/usr/bin/env"), false),
+        ("sudo /usr/bin/..", None, Some("/usr/bin/env"), false),
+    ] {
+        assert_eq!(
+            read(line, user, command),
+            expected,
+            "{line} {user:?} {command:?}"
+        );
+    }
+}
+
+/// If a change could not be noticed, nobody is asked.
+#[test]
+fn what_cannot_be_checked_is_known_before() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    for number in 0..40 {
+        fs::create_dir(place.join(format!("d{number}"))).unwrap();
+    }
+    let can_be_checked =
+        |line: &str, kind, meaning| Call::new(&place, line).read(kind, meaning).can_be_checked;
+    for line in [
+        "sudo -R /jail env",
+        "sudo -nR/jail env",
+        "sudo --chroot=/jail env",
+        "sudo --chro /jail env",
+    ] {
+        assert!(
+            !can_be_checked(line, Kind::Other, Meaning::default()),
+            "{line}"
+        );
+    }
+    let jail = || Meaning {
+        is_changed: true,
+        has_root: true,
+        ..Meaning::default()
+    };
+    assert!(!can_be_checked("sudo env", Kind::Other, jail()));
+    assert!(can_be_checked(
+        "sudo env -R /jail",
+        Kind::Other,
+        Meaning::default()
+    ));
+
+    // Each of these is looked at in each of the directories.
+    let directories: String = (0..14).map(|number| format!("-D./d{number} ")).collect();
+    let many = format!("sudo -P {directories}sh -Z {}", "a ".repeat(10_000));
+    let start = std::time::Instant::now();
+    assert!(!can_be_checked(&many, Kind::Other, Meaning::default()));
+    println!("many ways took {:?}", start.elapsed());
+    // A single way may have many.
+    let many = format!("sudo sh -Z {}", "a ".repeat(50_000));
+    assert!(can_be_checked(&many, Kind::Other, Meaning::default()));
+    // An argument that names itself again and again.
+    let again = Call {
+        line: format!("sudo env -S {}", "-S\t".repeat(30_000)),
+        ..Call::new(&place, "sudo")
+    };
+    again.read(Kind::Other, Meaning::default());
+}
+
+/// Then a list may have been cut. Its pieces could be the command, or not.
+#[test]
+fn without_the_memory_of_the_process_a_list_is_not_certain() {
+    let directory = TempDir::new();
+    let place = directory.path().canonicalize().unwrap();
+    append(&place.join("script"));
+    let read = |line: &str, kind| {
+        let call = Call {
+            has_memory: false,
+            ..Call::new(&place, line)
+        };
+        let reading = call.read(kind, Meaning::default());
+        assert!(reading.can_be_checked, "{line}");
+        (reading.to_request(Vec::new()).operation(), reading.seen())
+    };
+    for line in [
+        "sudo --preserve-env=A sh script",
+        "sudo --preserve-en=A B C D sh script",
+    ] {
+        let (operation, before) = read(line, Kind::Other);
+        assert_eq!(operation, Operation::Unknown, "{line}");
+        append(&place.join("script"));
+        assert_ne!(read(line, Kind::Other).1, before, "{line}");
+    }
+    for line in ["sudo --preserve-env=A V=x sh script", "sudo sh script"] {
+        assert_eq!(read(line, Kind::Other).0, Operation::Run, "{line}");
+    }
+    let certain = read("sudo --preserve-env=A sh script", Kind::Rs);
+    assert_eq!(certain.0, Operation::Run);
+}
+
+/// For `tests/vm/calls.py`, which compares it with what the real sudo then runs. PAM starts this.
+#[test]
+#[ignore = "reads the sudo that started it"]
+fn what_the_phone_would_get() {
+    let sudo = std::os::unix::process::parent_id();
+    let reading = Reading::of(sudo).unwrap();
+    let request = reading.to_request(Vec::new());
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let (kind, directory) = reading.kind_and_directory();
+    let kept = request.preserved_environment.iter();
+    let reading = serde_json::json!({
+        "kind": format!("{kind:?}"),
+        "operation": request.operation().as_str_name(),
+        "command": request.resolved_command.as_deref().map(hex),
+        "shell": request.shell.as_deref().map(hex),
+        "user": request.target_user,
+        "group": request.target_group,
+        "directory": hex(directory.as_os_str().as_encoded_bytes()),
+        "kept": kept
+            .map(|variable| (&variable.name, hex(&variable.value.as_ref().unwrap().start)))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "arguments": request.argv.iter().map(|argument| hex(&argument.start)).collect::<Vec<_>>(),
+        "can_be_checked": reading.can_be_checked,
+    });
+    println!("READING {reading}");
 }
 
 /// What the core says first to a helper of ours, whose report is about the process `sudo`. The core

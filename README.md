@@ -45,7 +45,7 @@ sudo alohomora sudo on               # asks your phone: if you approve, sudo ask
 - No command waits for the user or needs a terminal. The exception is any `sudo` once your user's sudo asks the phone: it waits for up to an hour.
 - Give the user the link from `setup`, and nobody else. Ask for the 6 digits that the phone shows.
 - `sudo alohomora status` says how far the pairing is. Exit code 0: done, 1: failed, 2: waiting, 3: nothing started.
-- `sudo alohomora doctor` says what works. Exit code 0: everything, 1: something is wrong, 2: sudo is on trial, 3: not finished.
+- `sudo alohomora doctor` says what works. Exit code 1: something is wrong. Otherwise 2: sudo is on trial, or no phone can approve yet and a pairing waits. Otherwise 3: not finished. 0: everything works.
 - Don't choose `--without-linux-password` for the user. Say what it means, and ask.
 
 **Copies of a machine.** Copy a server before the first `alohomora setup`, not after. That also holds if the setup was cancelled or failed, because the machine keeps its keys. A copy with another machine ID or TPM cannot open the store, and says so: move `/var/lib/alohomora` away there, and set it up again. A copy with the same machine ID has the same keys, and your phone cannot tell the two apart.

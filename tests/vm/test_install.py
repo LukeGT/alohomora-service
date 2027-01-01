@@ -11,6 +11,7 @@ Usage, as root:
   test_install.py harm         what other users, packages and full disks can do to it
   test_install.py by-hand      somebody takes the lines out of sudo's files, and starts the machine again
   test_install.py sudoers      whether the sudoers files are read as the real sudo reads them
+  test_install.py calls        whether what the phone gets is what the real sudo runs
   test_install.py copied       what becomes of a copy of the machine
 """
 
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import time
 
+import calls
 import sudoers
 from common import (
     FILES, HOME, PACKAGE, PASSWORD, PHONE, SOCKETS, STAND_IN, STATE, USER, Sudo, alohomora, as_user, equal, events,
@@ -111,10 +113,18 @@ def installing_changes_nothing():
         equal(run("systemctl", "is-enabled", unit), "enabled\n")
         equal(subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0, False)
     equal(run("systemctl", "list-units", "--failed", "--no-legend", "alohomora*"), "")
-    says("not set up yet", "doctor", status=3)
+    said = says("not set up yet", "doctor", status=3)
+    assert "sudo on" not in said, said
     says("not set up yet", "status", status=3)
     # Nothing to undo either.
     says("Nothing was changed", "sudo", "off")
+
+
+def doctor_agrees(text):
+    """With `status`. Neither says to begin again, nor to do what would be refused."""
+    said = says(text, "doctor", status=1)
+    assert "not set up yet" not in said and "sudo on" not in said, said
+    assert said.split(text)[1].splitlines()[0].split("(")[0] in alohomora("status", status=2), said
 
 
 def setting_up():
@@ -131,9 +141,11 @@ def setting_up():
     equal(oct(STATE.stat().st_mode & 0o777), "0o700")
     says("open the link", "status", status=2)
     says("needs a paired phone and a backup password", "sudo", "on", "--user", CLOUD, status=1)
+    doctor_agrees("waiting  Setup: open the link on the new phone.")
     (PHONE / "link").write_text(link)
     the_phone("hold")
     shown = wait_until(lambda: events("code"), "the code")[0]
+    doctor_agrees("waiting  Setup: the phone ")
     equal(shown["host"], "server")
     as_cloud(f"sudo alohomora code {shown['code']}")
     wait_until(lambda: events("paired"), "the pairing")
@@ -555,10 +567,38 @@ def a_file_that_is_not_understood():
     sudo_is_as_before()
 
 
+def without_a_phone():
+    """Nothing says that one is paired, or that it is asked."""
+    turned_on("--without-linux-password")
+    phone = says("Paired phones:", "devices").splitlines()[1].split(" (")[0].strip()
+    says("Removed", "revoke", phone)
+    said = says("The backup password is set. No phone is paired.", "status", status=3)
+    assert "Done" not in said and "sudo alohomora pair --backup-password" in said, said
+    said = says("cannot ask a phone, so only a password works", "doctor", status=1)
+    assert "asks your phone" not in said and "sudo on" not in said, said
+    equal(wrong_in(said), ["Phones", "Relay"])
+    sudo = Sudo("sudo id -u", user=CLOUD)
+    only_word = "Alohomora: no phone is paired. Use your password or backup password.\r\n"
+    wait_until(lambda: sudo.read() and "assword" in sudo.shown.split("\n", 1)[-1], "the prompt")
+    assert sudo.shown.startswith(only_word), sudo.shown
+    sudo.types(BACKUP + "\n")
+    equal(sudo.ends(), 0)
+    sudo = Sudo("sudo -n id -u", terminal=False, user=CLOUD)
+    assert sudo.ends() != 0
+    print("   ", repr(sudo.shown))
+    assert sudo.shown.startswith("Alohomora: no phone is paired\n"), sudo.shown
+    alohomora("sudo", "off")
+    said = says("does not ask your phone", "doctor", status=1)
+    assert "sudo on" not in said, said
+    says("needs a paired phone", "sudo", "on", "--user", CLOUD, status=1)
+    sudo_is_as_before()
+
+
 ALL = [
     installing_changes_nothing, setting_up, what_is_in_the_way_is_said, denied, the_phone_turns_it_on, every_way_into_sudo, without_the_daemon, without_the_relay,
     an_upgrade_with_a_request_waiting, an_upgrade_that_does_not_start, off_and_on_again,
     whose_programs_ask, removing_and_installing_again, without_a_linux_password, a_file_that_is_not_understood,
+    without_a_phone,
 ]
 
 
@@ -1400,6 +1440,8 @@ def main():
         by_hand()
     elif sys.argv[1] == "sudoers":
         sudoers.compare()
+    elif sys.argv[1] == "calls":
+        calls.compare()
     elif sys.argv[1:] == ["copied"]:
         copied()
     elif sys.argv[1:] in (["all"], ["classic"]):

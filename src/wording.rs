@@ -12,6 +12,8 @@ pub const CANCELLED: &str = "cancelled";
 pub const CANCELLED_ON_PHONE: &str = "cancelled on the phone";
 /// The second check failed (6.6).
 pub const CHANGED: &str = "refused, something changed after you were asked";
+/// Nobody was asked, because a change while the phone waits could not be noticed.
+pub const NOT_CHECKABLE: &str = "refused, what this would run cannot be checked";
 pub const TOO_WEAK: &str = "refused, the new password is too weak";
 pub const TOO_MANY: &str = "too many requests";
 pub const NOT_ASKED: &str = "could not ask your phone";
