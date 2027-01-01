@@ -758,6 +758,14 @@ fn what_settings_keep_is_shown_and_checked() {
         // That one replaces the other.
         let both = shown("PS1=x SUDO_PS1=y sudo -s", kind, &["PS1"]);
         assert_eq!(both, (Operation::Shell, vec!["SUDO_PS1=y".into()]));
+        // Unless the command line names it.
+        let named = "PS1=x SUDO_PS1=y sudo --preserve-env=PS1 env";
+        assert_eq!(shown(named, kind, &[]), run(&["PS1=x"]));
+        let not_set = "SUDO_PS1=y sudo --preserve-env=PS1 env";
+        assert_eq!(shown(not_set, kind, &[]), run(&["SUDO_PS1=y"]));
+        // Then the command gets that one too, by its own name.
+        let named = "PS1=x SUDO_PS1=y sudo --preserve-env=PS1,SUDO_PS1 env";
+        assert_eq!(shown(named, kind, &[]), run(&["PS1=x", "SUDO_PS1=y"]));
         // sudo's own path is stricter.
         assert_eq!(shown("sudo env", kind, &["PATH"]), run(&[]));
         assert_eq!(

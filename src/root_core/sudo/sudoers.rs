@@ -51,6 +51,8 @@ const ALIASES: [&str; 5] = [
     "Cmnd_Alias",
     "Cmd_Alias",
 ];
+/// With it, a plugin of the older sudo may say of any group that the user is in it.
+const ANY_GROUP: &str = "always_query_group_plugin";
 const KEEP: &str = "env_keep";
 const RESET: &str = "env_reset";
 /// From here PAM gives variables to the older sudo. They replace those that `--preserve-env=` names.
@@ -231,8 +233,11 @@ fn is_free_rule(line: &str, names: impl Fn(&str) -> bool) -> bool {
 fn line_with_a_server(sources: &str) -> Option<usize> {
     let is_one = |line: &str| {
         let line = line.split('#').next().unwrap_or_default();
-        let sources = line.trim_start().strip_prefix("sudoers:");
-        sources.is_some_and(|sources| sources.split_whitespace().any(|source| source != "files"))
+        // The older sudo makes no difference between small and large letters.
+        let entry = line.trim_start().split_once(':');
+        let sources = entry.filter(|(name, _)| name.eq_ignore_ascii_case("sudoers"));
+        sources
+            .is_some_and(|(_, sources)| sources.split_whitespace().any(|source| source != "files"))
     };
     sources.lines().position(is_one).map(|at| at + 1)
 }
@@ -331,6 +336,10 @@ fn is_number(text: &str) -> bool {
 
 fn meanings_in(lines: &[Line], kind: Kind) -> Vec<(Scope, Meaning)> {
     let lines = lines.iter().filter(|line| !is_comment(&line.text));
+    let asks_a_plugin = kind == Kind::Other
+        && lines
+            .clone()
+            .any(|line| words(ANY_GROUP, &line.text).next().is_some());
     let meanings = lines.flat_map(|line| {
         let text = line.text.as_str();
         let rest = text.strip_prefix(DEFAULTS);
@@ -344,7 +353,14 @@ fn meanings_in(lines: &[Line], kind: Kind) -> Vec<(Scope, Meaning)> {
         }
     });
     let is_something = |(_, meaning): &(_, Meaning)| *meaning != Meaning::default();
-    meanings.filter(is_something).collect()
+    let mut meanings: Vec<_> = meanings.filter(is_something).collect();
+    if asks_a_plugin {
+        for (scope, _) in &mut meanings {
+            let users = scope.users.take();
+            scope.users = users.filter(|users| !users.iter().any(|user| user.starts_with('%')));
+        }
+    }
+    meanings
 }
 
 impl Meaning {
@@ -874,6 +890,19 @@ mod tests {
             assert_eq!(found.len(), 1, "{text}");
             assert_eq!(found[0].0, expected, "{text}");
         }
+        // Then a plugin is asked about every group.
+        let asks = "Defaults always_query_group_plugin\n";
+        for (rule, expected) in [
+            (
+                "bob, %adm ALL=(ALL) CWD=/a /bin/id\n",
+                of(&[], &["/bin/id"]),
+            ),
+            ("bob ALL=(ALL) CWD=/a /bin/id\n", of(&["bob"], &["/bin/id"])),
+        ] {
+            for text in [format!("{asks}{rule}"), format!("{rule}{asks}")] {
+                assert_eq!(read(&text).meanings[0].0, expected, "{text}");
+            }
+        }
     }
 
     fn grace(text: &str) -> u32 {
@@ -1120,6 +1149,7 @@ mod tests {
             line_with_a_server("passwd: files\nsudoers: files sss\n"),
             Some(2)
         );
+        assert_eq!(line_with_a_server("SUDOers: files sss\n"), Some(1));
     }
 
     /// Each of these hid 5 minutes from this, or 0 from a sudo. `tests/vm/sudoers.py` has more.

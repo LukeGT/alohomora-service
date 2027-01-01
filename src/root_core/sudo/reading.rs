@@ -354,6 +354,8 @@ impl Reading {
         meaning: &Meaning,
     ) -> Option<Vec<String>> {
         let has = |name| variable(&self.environment, name).is_some();
+        // What the option names, every sudo sets last, also over what `SUDO_PS1` gives.
+        let is_own_prompt = has("PS1") && options.preserved.iter().any(|name| name == "PS1");
         let mut by_setting = Vec::new();
         let runs = matches!(
             operation,
@@ -362,7 +364,8 @@ impl Reading {
         if runs {
             // Root's `PS1` gets the value of the first one. A shell runs what is in any of them.
             // `PATH` decides which programs a script gets.
-            by_setting.extend(["SUDO_PS1", "PS1", "PS2", "PATH"]);
+            by_setting.extend((!is_own_prompt).then_some("SUDO_PS1"));
+            by_setting.extend(["PS1", "PS2", "PATH"]);
             by_setting.extend(meaning.kept.iter().map(String::as_str));
             // The older sudo keeps both of them or none.
             let account = ["USER", "LOGNAME"];
@@ -388,7 +391,7 @@ impl Reading {
         let mut kept: Vec<String> = Vec::new();
         let by_option = options.preserved.iter().map(String::as_str);
         for name in by_option.chain(by_setting) {
-            if name == "PS1" && has("SUDO_PS1") {
+            if name == "PS1" && has("SUDO_PS1") && !is_own_prompt {
                 continue;
             }
             let values = variables(&self.environment, name).count();

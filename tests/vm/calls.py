@@ -254,8 +254,8 @@ def untrue(words, reading, ran, more):
     if os.path.realpath(named("directory")) != ran["directory"]:
         wrong.append("directory")
     kept = {name.encode(): bytes.fromhex(value) for name, value in reading["kept"].items()}
-    # That is its name for the command.
-    if b"SUDO_PS1" in kept:
+    # That is its name for the command, unless `--preserve-env=` names `PS1`.
+    if b"SUDO_PS1" in kept and b"PS1" not in kept:
         kept[b"PS1"] = kept[b"SUDO_PS1"]
     own = [(b"V1", b"own"), (b"V2", b"own"), (b"V3", b"own"), (b"PATH", OWN_PATH), *more]
     for name, value in ran["variables"].items():
@@ -273,7 +273,7 @@ def compare():
     plain = [(words, SHELLS[2], settings, []) for settings in ("as usual", "kept variables", "the user's PATH", "the system's PATH", *FOR_OTHERS) for words in PLAIN]
     fixed = [*plain, *((words, SHELLS[2], settings, []) for settings in SETTINGS for words in ODD)]
     fixed += [(words, shell, "as usual", []) for words in (["sudo", "-s"], ["sudo", "-s", "tool"]) for shell in SHELLS]
-    some = (["sudo", "tool"], ["sudo", "--preserve-env=V1,V3", "tool"], ["sudo", "-s"], ["sudo", "-i"])
+    some = (["sudo", "tool"], ["sudo", "--preserve-env=V1,V3", "tool"], ["sudo", "-s"], ["sudo", "-i"], ["sudo", "--preserve-env=PS1", "tool"], ["sudo", "--preserve-env=PS1,SUDO_PS1", "tool"])
     fixed += [(words, SHELLS[2], settings, more) for settings in SETTINGS for more in MORE for words in some]
     cases = [*fixed, *by_chance(number)]
     wrong = []
