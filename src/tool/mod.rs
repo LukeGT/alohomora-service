@@ -548,7 +548,7 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         Step::NewPhone(phone) => {
             let what = match task {
                 Task::FirstPhone => "choose the backup password on",
-                Task::Phone | Task::BackupPassword => "confirm with your fingerprint on",
+                Task::Phone { .. } | Task::BackupPassword => "confirm with your fingerprint on",
             };
             let text = format!("{what} the phone {}.", named(&phone));
             (with_details(waiting(text), &phone), Exit::Waiting)
@@ -564,7 +564,7 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
             });
             let password = match task {
                 Task::FirstPhone => " The backup password is set.",
-                Task::Phone | Task::BackupPassword => "",
+                Task::Phone { .. } | Task::BackupPassword => "",
             };
             let text = format!(
                 "Done: the phone {} is paired, with the id {}.{by}{password}",
@@ -615,7 +615,7 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
             let next = match task {
                 // The store is closed until then.
                 Task::FirstPhone => "Restart the computer, and then",
-                Task::Phone | Task::BackupPassword => {
+                Task::Phone { .. } | Task::BackupPassword => {
                     "Once the disk works again, `sudo alohomora status` says which it is. Then"
                 }
             };
@@ -629,7 +629,12 @@ fn standing_lines(task: Task, step: Step) -> (Vec<String>, Exit) {
         Step::Failed(why) => {
             let next = match task {
                 Task::FirstPhone => "Nothing was set up. To start again, run: sudo alohomora setup",
-                Task::Phone => "Nothing was paired. To start again, run: sudo alohomora pair",
+                Task::Phone { by_password: false } => {
+                    "Nothing was paired. To start again, run: sudo alohomora pair"
+                }
+                Task::Phone { by_password: true } => {
+                    "Nothing was paired. To start again, run: sudo alohomora pair --backup-password"
+                }
                 Task::BackupPassword => {
                     "The old backup password stays. To start again, run: sudo alohomora backup-password"
                 }

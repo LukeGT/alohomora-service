@@ -4,8 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use alohomora_protocol::{
-    answer, approval_request::Action, host_message::Body, Answer, Deny, Outcome, PairCommit,
-    PairDevice, PairReveal, PairTrial, SetBackupPassword,
+    answer, approval_request::Action, host_message::Body, Answer, Deny, Outcome, PairCancel,
+    PairCommit, PairDevice, PairReveal, PairTrial, SetBackupPassword,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -734,6 +734,107 @@ async fn a_phone_that_comes_back_gets_no_second_guess() {
     host.network.say(fourth, answer).await;
     running.end().await.unwrap();
     assert_eq!(host.phones(), 2);
+}
+
+/// Before anything is stored, the phone that took the window can end it, also while it comes back.
+#[tokio::test]
+async fn the_new_phone_can_cancel_at_every_step() {
+    let maker = Maker::new();
+    for (approver, is_on_trial, comes_back) in [
+        (Approver::Phone, false, false),
+        (Approver::Phone, false, true),
+        (Approver::BackupPassword, false, false),
+        (Approver::BackupPassword, false, true),
+        (Approver::BackupPassword, true, false),
+        (Approver::BackupPassword, true, true),
+    ] {
+        let other = new_phone();
+        let mut host = Host::new(&maker).await;
+        let mut running = host.pair_by(approver, None).await;
+        let new = NewPhone::new(&other, &maker, &running.link);
+        let (sent, reveal) = host.claim(&new, NEW).await;
+        running.found().await;
+        if is_on_trial {
+            running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+            host.trial().await;
+        }
+        let connection = if comes_back { ConnectionId(11) } else { NEW };
+        if comes_back {
+            host.commitment(&new, connection).await;
+        }
+        host.network.say(connection, PairCancel {}).await;
+        let end = running.end().await;
+        assert!(matches!(end, Err(PairingError::Cancelled)), "{end:?}");
+        assert_eq!(host.phones(), 1);
+        // A phone that was asked is asked no more.
+        host.network.connect(ConnectionId(30), &PHONE).await;
+        assert!(matches!(
+            host.network.message().await,
+            Body::AllPendingSent(_)
+        ));
+    }
+}
+
+/// Whoever only has the link ends nothing, neither before the window is taken nor after.
+#[tokio::test]
+async fn another_phone_cannot_cancel() {
+    let (maker, other, mine) = (Maker::new(), new_phone(), new_phone());
+    let mut host = Host::new(&maker).await;
+    let mut running = host.pair_by_password(None).await;
+    let new = NewPhone::new(&other, &maker, &running.link);
+    let stranger = NewPhone::new(&mine, &maker, &running.link);
+    let [waiting, late] = [6, 11].map(ConnectionId);
+    // As many wrong proofs would end it.
+    for early in (1..=3).map(ConnectionId) {
+        host.commitment(&stranger, early).await;
+        host.network.say(early, PairCancel {}).await;
+        host.closes(early).await;
+    }
+    host.commitment(&stranger, waiting).await;
+    let (sent, reveal) = host.claim(&new, NEW).await;
+    running.found().await;
+    host.network.say(waiting, PairCancel {}).await;
+    host.closes(waiting).await;
+    running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+    let trial = host.trial().await;
+    host.network.connect(late, &mine).await;
+    host.network.say(late, PairCancel {}).await;
+    host.closes(late).await;
+    let answer = new.confirm(&host.network.host, &trial);
+    host.network.say(NEW, answer).await;
+    running.end().await.unwrap();
+    assert_eq!(host.phones(), 2);
+}
+
+/// What is being stored is not cancelled, and the phone hears how it ended.
+#[tokio::test]
+async fn a_phone_cancels_too_late_once_it_has_confirmed() {
+    for fails in [false, true] {
+        let (maker, other) = (Maker::new(), new_phone());
+        let mut host = Host::new(&maker).await;
+        let mut running = host.pair_by_password(None).await;
+        let new = NewPhone::new(&other, &maker, &running.link);
+        let (sent, reveal) = host.claim(&new, NEW).await;
+        running.found().await;
+        running.type_in(&new.code(&sent, &reveal).unwrap()).await;
+        let trial = host.trial().await;
+        if fails {
+            host.disk.fail_after(0, Fault::Full);
+        }
+        let answer = new.confirm(&host.network.host, &trial);
+        host.network.say(NEW, answer).await;
+        host.network.say(NEW, PairCancel {}).await;
+        let end = running.end().await;
+        let heard = host.network.message().await;
+        if fails {
+            assert!(matches!(end, Err(PairingError::Store(_))), "{end:?}");
+            assert!(matches!(heard, Body::Settled(_)), "{heard:?}");
+        } else {
+            assert!(matches!(end, Ok(Step::Paired { .. })), "{end:?}");
+            assert!(matches!(heard, Body::PairComplete(_)), "{heard:?}");
+            assert_eq!(host.phones(), 2);
+        }
+    }
 }
 
 /// Whoever carries the messages may leave, and the phone may come back. The pairing waits for both.

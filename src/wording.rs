@@ -8,6 +8,8 @@ pub const WAITING: &str = "waiting for approval on your phone, for up to an hour
 pub const DENIED: &str = "denied";
 pub const EXPIRED: &str = "expired";
 pub const CANCELLED: &str = "cancelled";
+/// The new phone ended a pairing, whether its user or the app wanted that (7.2).
+pub const CANCELLED_ON_PHONE: &str = "cancelled on the phone";
 /// The second check failed (6.6).
 pub const CHANGED: &str = "refused, something changed after you were asked";
 pub const TOO_WEAK: &str = "refused, the new password is too weak";

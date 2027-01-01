@@ -106,7 +106,8 @@ impl Approver {
     pub fn task(&self) -> Task {
         match self {
             Self::First => Task::FirstPhone,
-            Self::Phone | Self::BackupPassword => Task::Phone,
+            Self::Phone => Task::Phone { by_password: false },
+            Self::BackupPassword => Task::Phone { by_password: true },
         }
     }
 }
@@ -137,6 +138,9 @@ pub enum PairingError {
     Lost,
     #[error("Too many attempts by something that has not seen the QR code.")]
     WrongProofs,
+    /// The new phone said so, and not only left.
+    #[error("{}", wording::CANCELLED_ON_PHONE)]
+    Cancelled,
     #[error("The phone sent something that does not belong here.")]
     OutOfPlace,
     #[error("The phone did not say correctly who it is: {0}.")]
@@ -679,7 +683,7 @@ impl Run<'_> {
     /// The phone may have come back while it was being stored.
     async fn catch_up(&mut self, guest: &mut Guest) {
         while let Ok(event) = self.window.try_recv() {
-            // It is paired. Whatever else it says does not matter any more.
+            // Whatever else it says does not matter any more, and it cannot cancel what is stored.
             let _ = guest.hear(event).await;
         }
     }
@@ -706,6 +710,10 @@ impl Guest {
                     phone,
                     is_known: false,
                 });
+            }
+            // Also if it has come back and has not said again what it said first.
+            Event::PhoneMessage(phone, message) if phone.pin == self.pin && cancels(&message) => {
+                return Err(PairingError::Cancelled);
             }
             Event::PhoneGone(phone) if Some(phone) == current => self.connection = None,
             Event::LinkDown => self.connection = None,
@@ -809,6 +817,12 @@ impl Attestation {
 struct Chains {
     transport: Vec<Vec<u8>>,
     fingerprint: Vec<Vec<u8>>,
+}
+
+fn cancels(message: &Payload) -> bool {
+    let message = load::<PhoneMessage>(message.as_bytes()).ok();
+    let body = message.and_then(|message| message.body);
+    matches!(body, Some(phone_message::Body::PairCancel(_)))
 }
 
 fn pair_request(message: &Payload) -> Option<PairRequest> {

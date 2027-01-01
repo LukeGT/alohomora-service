@@ -992,7 +992,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     warn!("Where a phone gets its push messages is not noted: {error}");
                 }
             }
-            Some(phone_message::Body::PairRequest(_)) | None => {
+            Some(phone_message::Body::PairRequest(_) | phone_message::Body::PairCancel(_))
+            | None => {
                 self.close(phone, "it is paired already").await;
             }
         }

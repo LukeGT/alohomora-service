@@ -42,7 +42,10 @@ pub const BACKUP_PASSWORD: &str = "Backup password";
 #[serde(rename_all = "snake_case")]
 pub enum Task {
     FirstPhone,
-    Phone,
+    Phone {
+        /// It is approved with the backup password, and not by another phone.
+        by_password: bool,
+    },
     BackupPassword,
 }
 

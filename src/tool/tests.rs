@@ -161,7 +161,7 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
     };
     let warnings = vec!["Unlocked.".to_owned()];
     let (lines, exit) = standing_lines(
-        Task::Phone,
+        Task::Phone { by_password: false },
         Step::NewPhone(phone(Attestation::Failed { warnings })),
     );
     assert_eq!(exit, Exit::Waiting);
@@ -174,7 +174,11 @@ fn a_status_is_one_line_unless_something_needs_to_be_known() {
     );
     for (task, next) in [
         (Task::FirstPhone, "alohomora setup"),
-        (Task::Phone, "alohomora pair"),
+        (Task::Phone { by_password: false }, "alohomora pair"),
+        (
+            Task::Phone { by_password: true },
+            "alohomora pair --backup-password",
+        ),
         (Task::BackupPassword, "alohomora backup-password"),
     ] {
         let (lines, exit) = standing_lines(task, Step::Failed("It ended.".into()));
@@ -214,12 +218,16 @@ fn what_the_disk_did_not_confirm_is_not_called_failed_or_done() {
     assert!(
         text.starts_with("Unconfirmed: ") && text.contains("Keep both, the old one and the new")
     );
-    let text = says(Task::Phone, Some("Old\u{1b}"), &paired);
+    let text = says(
+        Task::Phone { by_password: false },
+        Some("Old\u{1b}"),
+        &paired,
+    );
     assert!(
         text.contains("The phone Old\\u{1b} may not work any more. Keep both phones."),
         "{text}"
     );
-    let text = says(Task::Phone, None, &paired);
+    let text = says(Task::Phone { by_password: true }, None, &paired);
     assert!(text.contains("Pixel (Example 12) may be paired, or not. Keep your backup password."));
     let text = says(Task::FirstPhone, None, &paired);
     assert!(text.contains("Restart") && !text.contains("Nothing was"));
