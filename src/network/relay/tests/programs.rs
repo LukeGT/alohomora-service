@@ -995,22 +995,30 @@ async fn a_store_waits_longer_than_a_call(kind: Kind) {
     let third = asked(&mut phone).await;
     let item = programs.python(LIBSECRET, &["item"]);
     let fourth = asked(&mut phone).await;
-    for mut ends in [python.ends(), item.ends()].map(Box::pin) {
-        let end = ends.as_mut().await;
-        assert!(!end.is_success && end.output.is_empty(), "{end:?}");
-        assert!(end.errors.contains("not approved in time"), "{end:?}");
-    }
-    let waited = begin.elapsed();
-    assert!(waited > Duration::from_secs(23) && waited < Duration::from_secs(28));
-    let mut withdrawn = vec![third.hash, fourth.hash];
-    for _ in 0..2 {
-        let settled = settled(&mut phone).await;
-        assert_eq!(settled.outcome(), Outcome::Cancelled);
-        withdrawn.retain(|hash| hash.as_bytes()[..] != settled.request_hash);
-    }
-    assert!(withdrawn.is_empty());
+    let ((), ()) = tokio::join!(
+        async {
+            for mut ends in [python.ends(), item.ends()].map(Box::pin) {
+                let end = ends.as_mut().await;
+                assert!(!end.is_success && end.output.is_empty(), "{end:?}");
+                assert!(end.errors.contains("not approved in time"), "{end:?}");
+            }
+            let waited = begin.elapsed();
+            assert!(waited > Duration::from_secs(23) && waited < Duration::from_secs(28));
+        },
+        async {
+            let mut withdrawn = vec![third.hash, fourth.hash];
+            for _ in 0..2 {
+                let settled = settled(&mut phone).await;
+                assert_eq!(settled.outcome(), Outcome::Cancelled);
+                withdrawn.retain(|hash| hash.as_bytes()[..] != settled.request_hash);
+            }
+            assert!(withdrawn.is_empty());
+        },
+    );
 
-    sleep(Duration::from_secs(32).saturating_sub(begin.elapsed())).await;
+    phone
+        .stays_for(Duration::from_secs(32).saturating_sub(begin.elapsed()))
+        .await;
     let outcome = answer(&mut phone, first.approve(&PHONE)).await;
     assert_eq!(outcome, Outcome::Approved);
     // It was stored by then.
@@ -1256,7 +1264,7 @@ async fn libsecret_stores_several_at_once(kind: Kind) {
     for _ in 0..3 {
         shown.push(asked(&mut phone).await);
     }
-    sleep(SHORT_CALL + Duration::from_secs(2)).await;
+    phone.stays_for(SHORT_CALL + Duration::from_secs(2)).await;
     for shows in shown.iter().rev() {
         let Some(Action::Write(write)) = &shows.request.action else {
             panic!("it does not write");
@@ -1319,7 +1327,7 @@ async fn a_longer_store_survives_a_restart_of_the_core(kind: Kind) {
     let own = Storing::new(&programs).await;
     let mut phone = connect(&programs.world).await;
     let shows = asked(&mut phone).await;
-    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    phone.stays_for(SHORT_CALL + Duration::from_secs(1)).await;
     programs.world.kill_core().await;
     programs.world.start_core();
     let mut phone = connect(&programs.world).await;
@@ -1353,7 +1361,7 @@ async fn a_longer_store_ends_with_its_program_or_the_go_between(kind: Kind) {
     let mut phone = programs.phone().await;
     let tool = programs.secret_tool_with(&arguments, "the value");
     asked(&mut phone).await;
-    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    phone.stays_for(SHORT_CALL + Duration::from_secs(1)).await;
     drop(tool);
     assert_eq!(settled(&mut phone).await.outcome(), Outcome::Cancelled);
     // Before it has wanted it unlocked.
@@ -1367,7 +1375,7 @@ async fn a_longer_store_ends_with_its_program_or_the_go_between(kind: Kind) {
 
     let tool = programs.secret_tool_with(&arguments, "the value");
     asked(&mut phone).await;
-    sleep(SHORT_CALL + Duration::from_secs(1)).await;
+    phone.stays_for(SHORT_CALL + Duration::from_secs(1)).await;
     programs.stop_go_between().await;
     // At once, as systemd does it. The phone is not asked again.
     programs.go_between =
@@ -1422,7 +1430,7 @@ async fn keyring_stores_as_before(kind: Kind) {
         let program = programs.python(KEYRINGS, &[]);
         let shows = asked(&mut phone).await;
         assert!(matches!(shows.request.action, Some(Action::Read(_))));
-        sleep(SHORT_CALL + Duration::from_secs(1)).await;
+        phone.stays_for(SHORT_CALL + Duration::from_secs(1)).await;
         let said = match is_approved {
             true => shows.approve(&PHONE),
             false => shows.deny(),
