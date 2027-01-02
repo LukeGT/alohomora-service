@@ -658,3 +658,139 @@ async fn a_core_that_stops_first_says_how_the_storing_ended() {
     let disconnect = ToNetwork::Command(Command::Disconnect);
     while hostile.next().await != disconnect {}
 }
+
+#[tokio::test]
+async fn settled_says_who_answered_and_when_a_password_was_chosen() {
+    let sample = Sample::new();
+    let master = PHONE.unlock(&sample.store).unwrap();
+    // Same name as PHONE, so only `by_another_device` tells them apart.
+    let mut twin = OTHER_PHONE.with_another_transport_key();
+    twin.phone.name = PHONE.phone.name.clone();
+    sample
+        .store
+        .add_device(&master, twin.new_device(), None)
+        .unwrap();
+    let emergency = sample.store.emergency_device().unwrap();
+    let mut hostile = Hostile::with(Arc::new(sample.store)).await;
+
+    let second = ConnectionId(2);
+    hostile.connect(PHONES_CONNECTION, &PHONE).await;
+    hostile.connect(second, &twin).await;
+
+    async fn next_for(hostile: &mut Hostile) -> (ConnectionId, Body) {
+        loop {
+            if let ToNetwork::Command(Command::Send {
+                connection,
+                message,
+            }) = hostile.next().await
+            {
+                let body = load::<HostMessage>(message.as_bytes())
+                    .unwrap()
+                    .body
+                    .unwrap();
+                if !matches!(body, Body::AllPendingSent(_)) {
+                    return (connection, body);
+                }
+            }
+        }
+    }
+
+    // 1. One phone approves; both have the same name, yet each knows whether its own answer counted.
+    let ticket = hostile.requests.ask(sudo()).await.unwrap();
+    let mut phone_shows = None;
+    for _ in 0..2 {
+        let (connection, Body::Pending(pending)) = next_for(&mut hostile).await else {
+            panic!("not pending");
+        };
+        if connection == PHONES_CONNECTION {
+            phone_shows = Some(check(&PHONE, &hostile.host, pending).unwrap());
+        }
+    }
+    hostile
+        .say(PHONES_CONNECTION, phone_shows.unwrap().approve(&PHONE))
+        .await;
+    let mut seen = BTreeMap::new();
+    for _ in 0..2 {
+        let (connection, Body::Settled(settled)) = next_for(&mut hostile).await else {
+            panic!("not settled");
+        };
+        seen.insert(
+            connection,
+            (
+                settled.outcome(),
+                settled.answered_by,
+                settled.by_another_device,
+            ),
+        );
+    }
+    assert_eq!(
+        seen[&PHONES_CONNECTION],
+        (Outcome::Approved, PHONE.phone.name.clone(), false)
+    );
+    assert_eq!(
+        seen[&second],
+        (Outcome::Approved, PHONE.phone.name.clone(), true)
+    );
+    assert!(matches!(
+        ticket.ended().await,
+        Ended::Approved(Approval::Decision)
+    ));
+
+    // 2. The backup password approves; every phone hears `by_another_device: true`.
+    let ticket = hostile.requests.ask(sudo()).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(next_for(&mut hostile).await.1, Body::Pending(_)));
+    }
+    let number = hostile.requests.list().await.unwrap()[0].number;
+    let settlement = hostile
+        .requests
+        .approve_here(number, emergency, master)
+        .await
+        .unwrap();
+    assert_eq!(settlement, Settlement::Settled(Outcome::Approved));
+    for _ in 0..2 {
+        let (_, Body::Settled(settled)) = next_for(&mut hostile).await else {
+            panic!("not settled");
+        };
+        assert_eq!(
+            (
+                settled.outcome(),
+                &settled.answered_by[..],
+                settled.by_another_device
+            ),
+            (Outcome::Approved, "Emergency", true)
+        );
+    }
+    assert!(matches!(
+        ticket.ended().await,
+        Ended::Approved(Approval::DecisionByPassword)
+    ));
+
+    // 3. Password chosen on the host vs generic cancellation.
+    for (choose_password, expected) in
+        [(true, Outcome::PasswordChosen), (false, Outcome::Cancelled)]
+    {
+        let ticket = hostile.requests.ask(sudo()).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(next_for(&mut hostile).await.1, Body::Pending(_)));
+        }
+        if choose_password {
+            ticket.choose_password();
+        } else {
+            drop(ticket);
+        }
+        for _ in 0..2 {
+            let (_, Body::Settled(settled)) = next_for(&mut hostile).await else {
+                panic!("not settled");
+            };
+            assert_eq!(
+                (
+                    settled.outcome(),
+                    &settled.answered_by[..],
+                    settled.by_another_device
+                ),
+                (expected, "", false)
+            );
+        }
+    }
+}

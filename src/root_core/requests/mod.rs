@@ -25,7 +25,6 @@ pub(crate) mod tests;
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    convert::Infallible,
     future::Future,
     io,
     sync::Arc,
@@ -225,7 +224,7 @@ pub struct Ticket {
     status: watch::Receiver<Status>,
     claim: Option<watch::Receiver<Claim>>,
     ended: oneshot::Receiver<(Ended, Option<DeviceId>)>,
-    _present: oneshot::Sender<Infallible>,
+    present: oneshot::Sender<Outcome>,
 }
 
 impl Ticket {
@@ -238,6 +237,11 @@ impl Ticket {
     /// [`Question::seen`].
     pub fn claim(&self) -> Option<watch::Receiver<Claim>> {
         self.claim.clone()
+    }
+
+    /// Ends the request because the user chose to type a password on the host instead.
+    pub fn choose_password(self) {
+        let _ = self.present.send(Outcome::PasswordChosen);
     }
 
     pub async fn ended(mut self) -> Ended {
@@ -435,8 +439,8 @@ struct Worker<D: Disk> {
     /// The present network process, if there is one.
     link: Option<Link>,
     window: Option<OpenWindow>,
-    /// One for each request: ends when its requester has gone.
-    leaving: JoinSet<RequestNumber>,
+    /// One for each request: ends when its requester has gone, with the outcome for the phones.
+    leaving: JoinSet<(RequestNumber, Outcome)>,
     /// The ids that this core has had in the last hour, with when they were first asked. Each comes back
     /// only to another core. Otherwise a program could ask again and again under the id of a request that
     /// was denied, past every limit (6.7).
@@ -504,8 +508,8 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     }
                     Call::Network(link, event) => self.hear(link, event).await,
                 },
-                Some(Ok(request)) = self.leaving.join_next() => {
-                    self.step(Event::Ended(request, Outcome::Cancelled, None)).await;
+                Some(Ok((request, outcome))) = self.leaving.join_next() => {
+                    self.step(Event::Ended(request, outcome, None)).await;
                 }
                 Some(Ok(stored)) = self.storing.join_next() => self.step(stored).await,
                 due = due => {
@@ -702,7 +706,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                 })
             })
             .unzip();
-        let (present, absent) = oneshot::channel::<Infallible>();
+        let (present, absent) = oneshot::channel();
         let asked = Event::Asked {
             uid,
             origin,
@@ -720,18 +724,18 @@ impl<D: Disk + Send + Sync> Worker<D> {
         self.step(asked).await;
         let request = self.state.newest();
         self.leaving.spawn(async move {
-            tokio::select! {
-                () = watched.ended() => {}
-                _ = absent => {}
-            }
-            request
+            let outcome = tokio::select! {
+                () = watched.ended() => Outcome::Cancelled,
+                reason = absent => reason.unwrap_or(Outcome::Cancelled),
+            };
+            (request, outcome)
         });
         info!("Asked the phones: {request} of user {uid}");
         Ok(Ticket {
             status,
             claim,
             ended,
-            _present: present,
+            present,
         })
     }
 
@@ -848,6 +852,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                     // The requester knows of a failure already: the storing was its own.
                     (
                         Outcome::Cancelled
+                        | Outcome::PasswordChosen
                         | Outcome::Failed
                         | Outcome::Approved
                         | Outcome::Unspecified,
@@ -861,6 +866,7 @@ impl<D: Disk + Send + Sync> Worker<D> {
                         request_hash: hash.as_bytes().to_vec(),
                         outcome: outcome.into(),
                         answered_by: name.clone(),
+                        by_another_device: by.is_some_and(|by| by != device),
                     }))?;
                     self.link.as_ref()?.send(connection, settled).await.ok()?;
                 }

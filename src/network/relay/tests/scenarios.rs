@@ -241,8 +241,30 @@ async fn of_two_phones_the_first_answer_counts(kind: Kind) {
     let (mut first, mut second) = (connect.0.unwrap(), connect.1.unwrap());
     let shown = tokio::join!(first.fetch(), second.fetch());
     let answers = (shown.0.approve(&PHONE), shown.1.approve(&other));
-    let outcomes = tokio::join!(first.answer(answers.0), second.answer(answers.1));
-    assert_eq!(outcomes, (Outcome::Approved, Outcome::Approved));
+    let (first_settled, second_settled) = tokio::join!(
+        async {
+            first.say(answers.0).await;
+            first.settled().await
+        },
+        async {
+            second.say(answers.1).await;
+            second.settled().await
+        },
+    );
+    assert_eq!(
+        (first_settled.outcome(), second_settled.outcome()),
+        (Outcome::Approved, Outcome::Approved)
+    );
+    assert_eq!(first_settled.answered_by, second_settled.answered_by);
+    assert_ne!(
+        first_settled.by_another_device,
+        second_settled.by_another_device
+    );
+    let expected_winner = match first_settled.by_another_device {
+        false => &PHONE.phone.name,
+        true => &other.phone.name,
+    };
+    assert_eq!(first_settled.answered_by, *expected_winner);
     let ended = ticket.ended().await;
     assert!(matches!(ended, Ended::Approved(Approval::Release(_))));
     // Nothing else comes, but the end of both connections.
