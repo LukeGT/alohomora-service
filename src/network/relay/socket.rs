@@ -1,4 +1,5 @@
-//! A WebSocket that notices when the other end has vanished.
+//! A WebSocket to the relay that notices when the other end has vanished. For the one with a phone,
+//! see [`super::heartbeat`].
 
 use std::time::Duration;
 
@@ -16,14 +17,13 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
-/// The relay's own connections stay open without traffic, and a sleeping phone's timers stand still,
-/// but what arrives wakes it to answer. So the host is the one that asks.
+/// Nobody looks at this connection, and the relay counts what it is sent.
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// Longer than two pings, so that one may go missing.
 const SILENT_AFTER: Duration = Duration::from_secs(70);
 /// How long the other end may take to accept a message.
-const SEND_TIMEOUT: Duration = Duration::from_secs(20);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub trait Bidirectional: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Bidirectional for S {}
@@ -36,8 +36,8 @@ pub enum Ended {
     Closed(u16),
     #[error("closed")]
     ClosedWithoutCode,
-    #[error("nothing came for {} s", SILENT_AFTER.as_secs())]
-    Silent,
+    #[error("nothing came for {} s", .0.as_secs())]
+    Silent(Duration),
     #[error("a message was not accepted in time")]
     TooSlow,
     #[error("a message that is not binary")]
@@ -62,6 +62,25 @@ pub fn config(longest_message: usize) -> WebSocketConfig {
         .max_frame_size(Some(longest_message))
 }
 
+/// What came, if it is for somebody else than the library.
+pub fn content(message: Option<Result<Message, Error>>) -> Result<Option<Bytes>, Ended> {
+    match message.ok_or(Ended::ClosedWithoutCode)?? {
+        Message::Binary(bytes) => Ok(Some(bytes)),
+        Message::Ping(_) | Message::Pong(_) => Ok(None),
+        Message::Close(Some(frame)) => Err(Ended::Closed(frame.code.into())),
+        Message::Close(None) => Err(Ended::ClosedWithoutCode),
+        Message::Text(_) | Message::Frame(_) => Err(Ended::NotBinary),
+    }
+}
+
+/// Always with the same code: a phone learns nothing from it (6.4).
+pub fn goodbye() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    }))
+}
+
 pub struct Socket {
     stream: WebSocketStream<AnyStream>,
     heard_at: Instant,
@@ -84,7 +103,7 @@ impl Socket {
         loop {
             let message = tokio::select! {
                 message = self.stream.next() => message,
-                () = sleep_until(self.heard_at + SILENT_AFTER) => return Err(Ended::Silent),
+                () = sleep_until(self.heard_at + SILENT_AFTER) => return Err(Ended::Silent(SILENT_AFTER)),
                 () = sleep_until(self.ping_at) => {
                     self.ping_at = Instant::now() + PING_EVERY;
                     self.pass_on(Message::Ping(Bytes::new())).await?;
@@ -92,12 +111,8 @@ impl Socket {
                 }
             };
             self.heard_at = Instant::now();
-            match message.ok_or(Ended::ClosedWithoutCode)?? {
-                Message::Binary(bytes) => return Ok(bytes),
-                Message::Ping(_) | Message::Pong(_) => {}
-                Message::Close(Some(frame)) => return Err(Ended::Closed(frame.code.into())),
-                Message::Close(None) => return Err(Ended::ClosedWithoutCode),
-                Message::Text(_) | Message::Frame(_) => return Err(Ended::NotBinary),
+            if let Some(bytes) = content(message)? {
+                return Ok(bytes);
             }
         }
     }
@@ -113,14 +128,9 @@ impl Socket {
             .map_err(Ended::from)
     }
 
-    /// Says goodbye, always with the same code: a phone learns nothing from it (6.4).
+    #[cfg(test)]
     pub async fn close(mut self) {
-        let frame = CloseFrame {
-            code: CloseCode::Normal,
-            reason: "".into(),
-        };
-        // It is over either way.
-        let _ = timeout(CLOSE_TIMEOUT, self.stream.close(Some(frame))).await;
+        let _ = timeout(CLOSE_TIMEOUT, self.stream.send(goodbye())).await;
     }
 
     pub fn into_inner(self) -> WebSocketStream<AnyStream> {

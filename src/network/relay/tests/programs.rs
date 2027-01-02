@@ -911,7 +911,7 @@ async fn an_unlock_waits_longer_than_a_call(kind: Kind) {
     let tool = programs.look_up_one();
     let mut phone = connect(&programs.world).await;
     let shows = asked(&mut phone).await;
-    sleep(Duration::from_secs(27)).await;
+    phone.stays_for(Duration::from_secs(27)).await;
     assert_eq!(
         answer(&mut phone, shows.approve(&PHONE)).await,
         Outcome::Approved

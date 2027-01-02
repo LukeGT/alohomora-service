@@ -24,7 +24,7 @@ use tokio::{
     io::{copy_bidirectional, AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -90,6 +90,8 @@ pub struct Relay {
     behind: Arc<Mutex<Option<SocketAddr>>>,
     running: Option<Running>,
     connections: Arc<Mutex<JoinSet<()>>>,
+    /// Counts how often every phone has vanished.
+    vanished: watch::Sender<u32>,
     _door: JoinSet<()>,
 }
 
@@ -99,17 +101,25 @@ impl Relay {
         let address = door.local_addr().unwrap();
         let behind: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
         let connections: Arc<Mutex<JoinSet<()>>> = Arc::default();
+        let (vanished, _) = watch::channel(0);
         let mut tasks = JoinSet::new();
         tasks.spawn({
             let (behind, connections) = (behind.clone(), connections.clone());
+            let vanished = vanished.clone();
             async move {
                 loop {
                     let (mut outside, _) = door.accept().await.unwrap();
                     let relay = *behind.lock().unwrap();
+                    let mut vanished = vanished.subscribe();
                     connections.lock().unwrap().spawn(async move {
-                        if let Some(relay) = relay {
-                            let mut inside = TcpStream::connect(relay).await.unwrap();
-                            let _ = copy_bidirectional(&mut outside, &mut inside).await;
+                        let Some(relay) = relay else {
+                            return;
+                        };
+                        let mut inside = TcpStream::connect(relay).await.unwrap();
+                        let is_phone = is_phone(&outside).await;
+                        tokio::select! {
+                            _ = copy_bidirectional(&mut outside, &mut inside) => {}
+                            _ = vanished.changed(), if is_phone => std::future::pending().await,
                         }
                     });
                 }
@@ -126,6 +136,7 @@ impl Relay {
             behind,
             running: None,
             connections,
+            vanished,
             _door: tasks,
         };
         relay.run().await;
@@ -155,6 +166,12 @@ impl Relay {
         *self.connections.lock().unwrap() = JoinSet::new();
     }
 
+    /// Nothing comes from the phones that are connected any more, or reaches them, and their
+    /// connections do not end either. New ones are as ever.
+    pub fn lose_phones(&self) {
+        self.vanished.send_modify(|count| *count += 1);
+    }
+
     pub fn stop(&mut self) {
         *self.behind.lock().unwrap() = None;
         self.running = None;
@@ -176,6 +193,20 @@ impl Relay {
         }
         panic!("the relay sent {:?}", self.pushes.lock().unwrap());
     }
+}
+
+/// By the first line of its request.
+async fn is_phone(stream: &TcpStream) -> bool {
+    const LINE: &[u8] = b"GET /relay/phone/";
+    let mut start = [0; LINE.len()];
+    while let Ok(1..) = stream.peek(&mut start).await {
+        if start == LINE || !LINE.starts_with(start.split(|byte| *byte == 0).next().unwrap()) {
+            break;
+        }
+        start = [0; LINE.len()];
+        sleep(Duration::from_millis(1)).await;
+    }
+    start == LINE
 }
 
 // ---- The real one ----

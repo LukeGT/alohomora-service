@@ -1,6 +1,6 @@
 //! A phone, simulated: it knows the relay, the host's pin and its own keys, and trusts nothing else.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use alohomora_protocol::{
     host_message::Body, load, Answer, HostMessage, Outcome, Pending, PhoneHello, Settled, Shown,
@@ -16,7 +16,10 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    time::{timeout_at, Instant},
+};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
     client_async,
@@ -228,6 +231,14 @@ impl Session<'_> {
         assert_eq!(frame.len() % 1024, 0);
         let message: HostMessage = load(unpad(&frame).unwrap().as_bytes()).unwrap();
         message.body
+    }
+
+    /// Connected, as long as nobody says anything. Unlike one that sleeps, this answers the host's pings.
+    pub async fn stays_for(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while let Ok(next) = timeout_at(end, self.next()).await {
+            assert!(matches!(next, Some(Body::AllPendingSent(_))), "{next:?}");
+        }
     }
 
     /// What the phone shows of it, if it holds.
