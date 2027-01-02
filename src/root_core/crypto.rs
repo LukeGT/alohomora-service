@@ -40,6 +40,8 @@ pub mod label {
     pub const PUSH_ADDRESS: &str = "alohomora push address";
     pub const DEVICE_RECORD_KEY: &str = "alohomora device record key";
     pub const DEVICE_RECORD: &str = "alohomora device record";
+    pub const BACKUP_KEY: &str = "alohomora backup key";
+    pub const BACKUP: &str = "alohomora backup";
     pub const RELAY_HOST: &str = "alohomora relay host";
     pub const REQUEST: &str = "alohomora request";
     pub const REQUEST_ID_KEY: &str = "alohomora request id key";

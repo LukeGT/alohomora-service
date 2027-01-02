@@ -152,8 +152,8 @@ pub enum Problem {
 }
 
 impl Problem {
-    /// Whether a new folder would lack something that this one has.
-    fn blocks_rotation(&self) -> bool {
+    /// Whether a new folder, or a backup, would lack something that this one has.
+    pub fn is_a_loss(&self) -> bool {
         !matches!(
             self,
             Self::MissingCollection(_) | Self::NoDevice | Self::BadCheckValueCopy
@@ -440,6 +440,11 @@ impl<D: Disk> Folder<'_, D> {
 
     /// An empty one with the host key, which must not exist.
     pub fn make(&self, host_key: &[u8]) -> Result<()> {
+        self.make_directories()?;
+        disk::create_file(self.disk, self.name, HOST_KEY, host_key)
+    }
+
+    pub fn make_directories(&self) -> Result<()> {
         let create = |directory, name| {
             let created = self.disk.create_directory(directory, name);
             created.map_err(about(directory, name))
@@ -448,7 +453,7 @@ impl<D: Disk> Folder<'_, D> {
         for kind in Kind::ALL {
             create(self.name, kind.name())?;
         }
-        disk::create_file(self.disk, self.name, HOST_KEY, host_key)
+        Ok(())
     }
 
     pub fn create_check(&self, keys: &HostKeys, check: &[u8]) -> Result<()> {
@@ -945,10 +950,7 @@ impl<D: Disk> Folder<'_, D> {
 
     /// An item with its secret still encrypted.
     fn stored_item(&self, keys: &HostKeys, id: &ItemId) -> Result<(ItemRecord, Vec<u8>)> {
-        let stored: StoredItem = records::decode(&self.read(id)?, ItemId::DAMAGED)?;
-        let collection = CollectionId::from_bytes(stored.collection);
-        let record = keys.open_item(id, collection, &stored.metadata)?;
-        Ok((record, stored.secret))
+        open_stored(keys, id, &self.read(id)?)
     }
 
     pub fn item(&self, keys: &HostKeys, id: &ItemId) -> Result<Item> {
@@ -974,6 +976,48 @@ impl<D: Disk> Folder<'_, D> {
         }
         let value = sealing::open_secret(master, &known.id, &record, &secret)?;
         Ok((record, value))
+    }
+
+    // For a backup
+
+    /// Everything but the items, by its path in this folder. What cannot be read is not in it, nor is a
+    /// device that was replaced. Fails if nobody could open such a backup.
+    pub fn without_items(&self, keys: &HostKeys) -> Result<Vec<(String, Vec<u8>)>> {
+        if self.is_uninitialised()? {
+            return Err(StoreError::NotSetUp);
+        }
+        let check = self.check_value(keys)?;
+        let check = check.ok_or(StoreError::Damaged(CHECK_VALUE))?;
+        let devices = self.devices(keys)?.records;
+        if devices.is_empty() {
+            return Err(StoreError::NothingOpens);
+        }
+        let mut files = vec![(
+            HOST_KEY.to_owned(),
+            keys.host_key.to_record(&keys.local_key)?,
+        )];
+        files.extend(CHECKS.map(|name| (name.to_owned(), check.record.clone())));
+        for (id, device) in &devices {
+            files.push((path_of(id), keys.seal_device(id, device)?));
+            let address = PushAddressId(*id);
+            // Without it, the phone gets no push message until it has connected again.
+            if let Ok(record) = self.read(&address) {
+                if keys.open_push_address(id, &record).is_ok() {
+                    files.push((path_of(&address), record));
+                }
+            }
+        }
+        for Collection { id, .. } in self.collections(keys)?.records {
+            files.push((path_of(&id), self.read(&id)?));
+        }
+        Ok(files)
+    }
+
+    /// An item's file as it is, with its path, if its label can be read.
+    pub fn item_file(&self, keys: &HostKeys, id: &ItemId) -> Result<(String, Vec<u8>)> {
+        let contents = self.read(id)?;
+        parse_item(id, &open_stored(keys, id, &contents)?.0)?;
+        Ok((path_of(id), contents))
     }
 
     // All of it
@@ -1061,12 +1105,38 @@ impl<D: Disk> Folder<'_, D> {
     /// Fails if a new folder would lack something that this one has.
     pub fn require_complete(&self, keys: &HostKeys, items: &Items) -> Result<()> {
         let mut problems = self.problems(keys, items);
-        problems.retain(Problem::blocks_rotation);
+        problems.retain(Problem::is_a_loss);
         problems
             .is_empty()
             .then_some(())
             .ok_or(StoreError::RotationBlocked(problems))
     }
+}
+
+fn path_of<I: RecordId>(id: &I) -> String {
+    format!("{}/{id}", I::KIND.name())
+}
+
+/// Whether a file with this path in the folder is one that the store makes, and a complete one.
+pub fn is_own_path(path: &str) -> bool {
+    let Some((directory, name)) = path.split_once('/') else {
+        return path == HOST_KEY || CHECKS.contains(&path);
+    };
+    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == directory);
+    kind.is_some_and(|kind| match kind {
+        Kind::Devices => DeviceId::parse(name).is_some(),
+        Kind::Collections => CollectionId::parse(name).is_some(),
+        Kind::Items => ItemId::parse(name).is_some(),
+        Kind::PushAddresses => PushAddressId::parse(name).is_some(),
+    })
+}
+
+/// An item with its secret still encrypted, from its file.
+fn open_stored(keys: &HostKeys, id: &ItemId, contents: &[u8]) -> Result<(ItemRecord, Vec<u8>)> {
+    let stored: StoredItem = records::decode(contents, ItemId::DAMAGED)?;
+    let collection = CollectionId::from_bytes(stored.collection);
+    let record = keys.open_item(id, collection, &stored.metadata)?;
+    Ok((record, stored.secret))
 }
 
 pub fn seal_item(

@@ -14,6 +14,7 @@ mod phone;
 mod programs;
 mod relays;
 mod restarts;
+mod restores;
 mod scenarios;
 mod together;
 mod transport;

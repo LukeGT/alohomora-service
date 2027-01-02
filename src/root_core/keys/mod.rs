@@ -32,6 +32,21 @@ impl LocalKey {
         Locked::random().map(Self)
     }
 
+    /// Runs `fill` on the locked memory itself.
+    pub(super) fn filled(fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
+        Locked::filled(fill).map(Self)
+    }
+
+    /// For another store that is opened with the same key.
+    pub(super) fn copy(&self) -> Result<Self> {
+        self.expose(|key| {
+            Self::filled(|memory| {
+                memory.copy_from_slice(key);
+                Ok(())
+            })
+        })
+    }
+
     /// The key as the credential store gave it back.
     pub fn from_unsealed(bytes: Zeroizing<Vec<u8>>) -> Result<Self> {
         Locked::copy_of(&bytes)?

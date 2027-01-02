@@ -1,8 +1,10 @@
 # The network process: it reads hostile input, so it has no privileges and sees no keys or files.
 [Unit]
 Description=Alohomora network process
-# `alohomora setup` makes it.
-ConditionPathExists=/var/lib/alohomora/current/store
+# `alohomora setup` makes the first. `alohomora restore` makes the second, if a phone has to answer it: there
+# is no store yet then.
+ConditionPathExists=|/var/lib/alohomora/current/store
+ConditionPathExists=|/run/alohomora-network.sock
 Wants=network-online.target
 After=network-online.target alohomora-core.socket
 # It ends with the core's connection, and always comes back.

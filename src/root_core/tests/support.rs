@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use super::sim_disk::SimDisk;
 use crate::boundary::FirebaseId;
 use crate::root_core::{
+    disk::Disk,
     ids::{CollectionId, DeviceId, ItemId},
     keys::{
         Argon2Cost, FingerprintKey, HostKey, InnerBlob, LocalKey, LocalKeySealer, MasterKey,
@@ -200,14 +201,14 @@ impl TestPhone {
     }
 
     /// The raw inner blob in a store's record for this phone.
-    pub fn raw_blob(&self, store: &Store<SimDisk>) -> Zeroizing<Vec<u8>> {
+    pub fn raw_blob(&self, store: &Store<impl Disk>) -> Zeroizing<Vec<u8>> {
         let Device::Phone { sealed_master, .. } = store.device(&self.id()).unwrap() else {
             panic!("not a phone");
         };
         self.open(sealed_master.as_bytes())
     }
 
-    pub fn unlock(&self, store: &Store<SimDisk>) -> Result<MasterKey> {
+    pub fn unlock(&self, store: &Store<impl Disk>) -> Result<MasterKey> {
         let blob = InnerBlob::from_answer(self.raw_blob(store))?;
         store.open_inner_blob(&self.id(), &blob)
     }
@@ -270,11 +271,15 @@ pub fn create(disk: &SimDisk) -> Result<Store<SimDisk>> {
 }
 
 pub fn open(disk: &SimDisk) -> Result<Store<SimDisk>> {
+    open_with_cost(disk, CHEAP)
+}
+
+pub fn open_with_cost(disk: &SimDisk, cost: Argon2Cost) -> Result<Store<SimDisk>> {
     if !disk.files().contains(&SEALED_LOCAL_KEY.to_owned()) {
         return Err(StoreError::Missing);
     }
     let local_key = TestSealer.unseal(&disk.contents(SEALED_LOCAL_KEY))?;
-    Store::open_with_cost(disk.clone(), local_key, CHEAP)
+    Store::open_with_cost(disk.clone(), local_key, cost)
 }
 
 pub const HOST_KEY: &str = "store/host_key";
@@ -323,8 +328,12 @@ pub struct Sample {
 
 impl Sample {
     pub fn new() -> Self {
+        Self::with_cost(CHEAP)
+    }
+
+    pub fn with_cost(cost: Argon2Cost) -> Self {
         let disk = SimDisk::default();
-        let store = create(&disk).unwrap();
+        let store = Store::create_with_cost(disk.clone(), &TestSealer, cost).unwrap();
         let emergency = store.enrol_first_device(emergency(PASSPHRASE)).unwrap();
         let master = store
             .open_emergency(&emergency, &passphrase(PASSPHRASE))
@@ -368,7 +377,7 @@ pub struct Contents {
     pub devices: Vec<(DeviceId, String)>,
 }
 
-pub fn contents(store: &Store<SimDisk>, master: &MasterKey) -> Contents {
+pub fn contents(store: &Store<impl Disk>, master: &MasterKey) -> Contents {
     let items = store.items().unwrap().into_iter().map(|item| {
         let value = store.read_secret(master, &item.id).unwrap().to_vec();
         (item.id, (item.collection, item.metadata, value))

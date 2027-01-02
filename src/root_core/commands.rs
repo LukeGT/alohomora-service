@@ -10,21 +10,23 @@ use log::warn;
 use rustix::process::Pid;
 use tokio::{
     net::{UnixListener, UnixStream},
+    sync::mpsc,
     task::JoinSet,
 };
 
 use super::{
+    backup::{self, About, RecoveryCode},
     disk::Disk,
     keys::Passphrase,
     pairing::{is_name, open_emergency, Approver, Pairing, PairingError, Wanted},
     requests::{text, RequestNumber, Settlement},
-    store::{Device, Store},
+    store::{apart, Device, Store},
     sudo::ApprovedSudos,
     tasks::{minutes_left, phones, NotStarted, Tasks},
     StoreError,
 };
 use crate::control::{
-    self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Waiting,
+    self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Typed, Waiting,
 };
 
 const MAX_CONNECTIONS: usize = 16;
@@ -88,7 +90,10 @@ async fn converse<D: Disk + Send + Sync + 'static>(
     let command = peer.pid().and_then(Pid::from_raw);
     let command = command.ok_or_else(|| io::Error::other("it does not say which process it is"))?;
     while let Some(ask) = control::read::<Ask>(&mut stream).await? {
-        let reply = reply_to(pairing, tasks, approved, command, ask).await;
+        let reply = match ask {
+            Ask::Backup => back_up(pairing, &mut stream).await?.map_err(Into::into),
+            ask => reply_to(pairing, tasks, approved, command, ask).await,
+        };
         let reply = reply.unwrap_or_else(|error| match error {
             NotStarted::Store(StoreError::Refused) => Reply::WrongPassword,
             NotStarted::Store(error) | NotStarted::Pairing(PairingError::Store(error)) => {
@@ -188,6 +193,8 @@ async fn reply_to<D: Disk + Send + Sync + 'static>(
             requests.removed(device).await;
             Reply::Done
         }
+        // It has more than one reply ([`back_up`]).
+        Ask::Backup => unreachable!("it is answered already"),
         Ask::Relay => Reply::Relay(pairing.settings.relay.as_str().to_owned()),
         Ask::Approved => Reply::Approved(approved.above(command)),
         Ask::Requests => {
@@ -277,8 +284,45 @@ async fn approve<D: Disk + Send + Sync + 'static>(
     }))
 }
 
+/// Sends a backup, and returns what ends it. An error of the stream ends the work too.
+async fn back_up<D: Disk + Send + Sync + 'static>(
+    pairing: &Pairing<D>,
+    stream: &mut UnixStream,
+) -> io::Result<Result<Reply, StoreError>> {
+    let store = pairing.store.clone();
+    let about = About {
+        host: machine_name(),
+        created: jiff::Timestamp::now().as_second(),
+        relay: pairing.settings.relay.clone(),
+    };
+    // One at a time, so that a command that does not read costs no memory.
+    let (give, mut parts) = mpsc::channel(1);
+    let work = tokio::spawn(apart(move || {
+        let code = RecoveryCode::generate()?;
+        let left_out = backup::write(&store, &about, &code, |part| {
+            let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe).into();
+            give.blocking_send(part).map_err(gone)
+        })?;
+        Ok(Reply::BackupEnd {
+            code: Typed(code.to_text()),
+            left_out: left_out.iter().map(ToString::to_string).collect(),
+        })
+    }));
+    while let Some(part) = parts.recv().await {
+        for piece in part.chunks(control::BACKUP_PART_BYTES) {
+            control::write(stream, &Reply::BackupPart(piece.to_vec())).await?;
+        }
+    }
+    Ok(work.await.unwrap_or(Err(StoreError::Closed)))
+}
+
+pub fn machine_name() -> String {
+    let name = rustix::system::uname().nodename().to_owned();
+    name.to_string_lossy().into_owned()
+}
+
 /// Root's command, as a phone shows it.
-fn requester(command: Pid) -> Requester {
+pub fn requester(command: Pid) -> Requester {
     let pid = command.as_raw_nonzero().get().unsigned_abs();
     let read = |file: &str| std::fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
     let arguments = read("cmdline");

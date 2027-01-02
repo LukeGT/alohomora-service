@@ -299,6 +299,22 @@ impl SimDisk {
         })))
     }
 
+    /// What is in this directory, as a disk of its own.
+    pub fn below(&self, directory: &str) -> Self {
+        let (state, mut inodes) = (self.state(), vec![]);
+        let at = state.find(directory).unwrap();
+        state.survivor(
+            at,
+            Crash::Process,
+            &mut StdRng::seed_from_u64(0),
+            &mut inodes,
+        );
+        Self(Arc::new(Mutex::new(SimState {
+            inodes,
+            ..SimState::default()
+        })))
+    }
+
     /// Lets this many further steps succeed.
     pub fn crash_after(&self, steps: usize) {
         self.fail_after(steps, Fault::Crash);

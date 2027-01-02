@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// 256 KiB, the most that a message between host and phone may have (6).
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 /// DER SubjectPublicKeyInfo of an uncompressed P-256 point always has this length.
@@ -118,8 +120,15 @@ impl TryFrom<String> for FirebaseId {
 }
 
 /// The relay's host name, in lower case and without a port, as the proof to the relay names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct RelayName(String);
+
+impl From<RelayName> for String {
+    fn from(name: RelayName) -> Self {
+        name.0
+    }
+}
 
 impl RelayName {
     pub fn as_str(&self) -> &str {
