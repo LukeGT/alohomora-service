@@ -1347,7 +1347,7 @@ impl GoBetween {
     }
 }
 
-/// The phone cannot show it (AGT-347).
+/// The phone cannot display alias changes.
 fn alias_cannot_change() -> Fault {
     Fault::not_supported("Alohomora: which collection an alias means cannot be changed")
 }

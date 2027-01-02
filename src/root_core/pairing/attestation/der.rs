@@ -180,4 +180,84 @@ mod tests {
             assert_eq!(Reader(number).number(INTEGER), None);
         }
     }
+
+    #[test]
+    fn fuzz_der_reader_never_panics() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let tags = [
+            BOOLEAN,
+            INTEGER,
+            BIT_STRING,
+            OCTET_STRING,
+            OBJECT_ID,
+            ENUMERATED,
+            SEQUENCE,
+            SET,
+            context(0),
+            context(3),
+            context(701),
+            context(709),
+        ];
+
+        // Oversized and pathological DER headers.
+        let mut oversized = vec![0x30, 0x83, 0x02, 0x00, 0x00];
+        oversized.resize(128 * 1024, 0xab);
+        assert!(only(&oversized, SEQUENCE).is_none());
+        let mut reader = Reader(&oversized);
+        while reader.any().is_some() {}
+
+        let mut rng = StdRng::seed_from_u64(0xde00_0004);
+        for round in 0..2000 {
+            let input = match round % 3 {
+                // Arbitrary random bytes.
+                0 => {
+                    let len = rng.gen_range(0..=512);
+                    (0..len).map(|_| rng.gen::<u8>()).collect::<Vec<_>>()
+                }
+                // Crafted DER-like prefixes with random tails (long tags, multi-byte lengths).
+                1 => {
+                    let mut buf = Vec::with_capacity(64);
+                    match rng.gen_range(0..4) {
+                        0 => buf.extend_from_slice(&[0x30, 0x82, rng.gen(), rng.gen()]),
+                        1 => buf.extend_from_slice(&[0xbf, 0x80 | rng.gen::<u8>(), rng.gen()]),
+                        2 => buf.extend_from_slice(&[0x02, rng.gen_range(0..=8)]),
+                        _ => buf.extend_from_slice(&[0x03, rng.gen_range(0..=16), rng.gen()]),
+                    }
+                    let tail = rng.gen_range(0..=64);
+                    buf.extend((0..tail).map(|_| rng.gen::<u8>()));
+                    buf
+                }
+                // Deeply nested sequences.
+                _ => {
+                    let depth = rng.gen_range(1..=64);
+                    let mut buf = vec![0x02, 0x01, rng.gen()];
+                    for _ in 0..depth {
+                        let len = buf.len();
+                        let mut outer = vec![0x30];
+                        if len < 0x80 {
+                            outer.push(len as u8);
+                        } else {
+                            outer.push(0x82);
+                            outer.extend_from_slice(&(len as u16).to_be_bytes());
+                        }
+                        outer.extend_from_slice(&buf);
+                        buf = outer;
+                    }
+                    if rng.gen_bool(0.5) {
+                        let cut = rng.gen_range(0..=buf.len());
+                        buf.truncate(cut);
+                    }
+                    buf
+                }
+            };
+
+            let tag = tags[round % tags.len()];
+            let _ = only(&input, tag);
+            let _ = Reader(&input).number(INTEGER);
+            let _ = Reader(&input).bits();
+            let mut reader = Reader(&input);
+            while reader.any().is_some() {}
+        }
+    }
 }

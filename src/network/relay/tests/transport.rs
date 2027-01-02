@@ -305,3 +305,72 @@ async fn only_eight_phones_may_be_in_the_middle_of_connecting() {
     control.say(open(9)).await;
     assert!(!play.is_left_alone_for(seconds(1)).await);
 }
+
+#[tokio::test]
+async fn websocket_compression_is_never_negotiated() {
+    use tokio::io::duplex;
+    use tokio_tungstenite::{
+        accept_hdr_async, client_async,
+        tungstenite::{
+            client::IntoClientRequest,
+            handshake::server::{Request, Response},
+            http::HeaderValue,
+        },
+    };
+
+    use super::super::{frame::pad, heartbeat};
+
+    // 1. Phone-facing server: even when the phone explicitly offers `permessage-deflate`,
+    // the daemon completes the handshake without echoing `Sec-WebSocket-Extensions`.
+    let (phone_stream, host_stream) = duplex(64 * 1024);
+    let mut request = "ws://relayed.invalid/".into_client_request().unwrap();
+    request.headers_mut().insert(
+        "Sec-WebSocket-Extensions",
+        HeaderValue::from_static("permessage-deflate; client_max_window_bits"),
+    );
+
+    let host_accept = heartbeat::accept(Box::new(host_stream));
+    let phone_connect = client_async(request, phone_stream);
+    let (host_res, phone_res) = tokio::join!(host_accept, phone_connect);
+    let (mut speaker, mut listener) = host_res.unwrap();
+    let (mut phone_ws, response) = phone_res.unwrap();
+
+    assert!(
+        response.headers().get("sec-websocket-extensions").is_none(),
+        "daemon must refuse permessage-deflate, got headers: {:?}",
+        response.headers()
+    );
+
+    // Uncompressed padded binary frames still flow cleanly in both directions.
+    let payload = b"uncompressed-check".to_vec().try_into().unwrap();
+    let expected = pad(&payload);
+    let send_task = async {
+        phone_ws
+            .send(Message::Binary(expected.clone().into()))
+            .await
+            .unwrap();
+    };
+    let recv_task = async { listener.receive().await.unwrap() };
+    let ((), received) = tokio::join!(send_task, recv_task);
+    assert_eq!(received.as_ref(), expected.as_slice());
+    speaker.close().await;
+    drop(phone_ws);
+
+    // 2. Relay-facing client: the daemon's own WebSocket upgrade never offers compression.
+    let mut play = Play::new();
+    let stream = play.attempt().await;
+    let mut offered_extensions = None;
+    let _ws = accept_hdr_async(stream, |req: &Request, res: Response| {
+        offered_extensions = req
+            .headers()
+            .get("sec-websocket-extensions")
+            .map(|v| v.to_str().unwrap_or("<non-utf8>").to_owned());
+        Ok(res)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        offered_extensions, None,
+        "daemon must never offer WebSocket extensions to the relay"
+    );
+}
