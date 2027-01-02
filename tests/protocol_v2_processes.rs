@@ -455,6 +455,7 @@ fn the_units_keep_what_the_design_needs() {
         }
         // A second line could undo the first: only these settings add up.
         let adds_up = [
+            "ConditionPathExists=|",
             "IPAddress",
             "SystemCallFilter=",
             "InaccessiblePaths=",
