@@ -599,11 +599,25 @@ async fn enter_and_interruption_cancel_at_once(kind: Kind) {
                 session
             }
         };
-        match typed {
-            Some(typed) => sudo.terminal.write_all(typed.as_bytes()).unwrap(),
-            None => sudo.signal(Signal::INT),
-        }
-        assert_eq!(session.settled().await.outcome(), Outcome::Cancelled);
+        let expected = match typed {
+            Some(typed) => {
+                sudo.terminal.write_all(typed.as_bytes()).unwrap();
+                Outcome::PasswordChosen
+            }
+            None => {
+                sudo.signal(Signal::INT);
+                Outcome::Cancelled
+            }
+        };
+        let settled = session.settled().await;
+        assert_eq!(
+            (
+                settled.outcome(),
+                &settled.answered_by[..],
+                settled.by_another_device
+            ),
+            (expected, "", false)
+        );
         assert!(!sudo.ends().await);
         sudo.leaves_nothing(&world).await;
     }

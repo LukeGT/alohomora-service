@@ -176,7 +176,7 @@ impl<D: Disk> Store<D> {
         Self::create_with_cost(disk, sealer, Argon2Cost::STANDARD)
     }
 
-    pub(super) fn create_with_cost(
+    pub(crate) fn create_with_cost(
         disk: D,
         sealer: &impl LocalKeySealer,
         emergency_cost: Argon2Cost,
@@ -211,7 +211,7 @@ impl<D: Disk> Store<D> {
         Self::open_with_cost(disk, local_key, Argon2Cost::STANDARD)
     }
 
-    pub(super) fn open_with_cost(
+    pub(crate) fn open_with_cost(
         disk: D,
         local_key: LocalKey,
         emergency_cost: Argon2Cost,

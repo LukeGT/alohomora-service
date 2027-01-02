@@ -3,7 +3,7 @@ use std::{future::Future, sync::atomic::Ordering, time::Duration};
 use alohomora_protocol::Outcome;
 use tokio::{
     io::AsyncWriteExt,
-    time::{sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
 
 use super::{phone::NoWay, reaches, relays::Relay, settings, with_each_relay, Kind, World};
@@ -29,6 +29,7 @@ with_each_relay!(
     a_request_expires,
     a_cancelled_request_leaves_the_phone,
     a_request_that_the_phone_says_nothing_about_gets_its_push,
+    a_phone_that_vanished_is_woken_soon_and_once,
     a_stranger_reaches_nobody,
     an_answer_cannot_be_replayed_or_moved,
     of_two_phones_the_first_answer_counts,
@@ -188,6 +189,40 @@ async fn a_request_that_the_phone_says_nothing_about_gets_its_push(kind: Kind) {
     reaches(&mut ticket.status(), Status::Sent).await;
 }
 
+/// The connection does not end, it only falls silent, as when a phone loses its network.
+async fn a_phone_that_vanished_is_woken_soon_and_once(kind: Kind) {
+    let world = World::new(kind).await;
+    let first = world.ask(sudo()).await;
+    let mut lost = world.way.connect(&PHONE).await.unwrap();
+    lost.fetch().await;
+    reaches(&mut first.status(), Status::Reached).await;
+    // A push may just have been on its way.
+    sleep(Duration::from_millis(500)).await;
+    let before = world.relay.pushes.lock().unwrap().len();
+    world.relay.lose_phones();
+    let start = Instant::now();
+    let second = world.ask(sudo()).await;
+    let pushes = world.relay.pushed(before + 1).await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert!(pushes[before].is_urgent);
+
+    // The phone comes back, and loses its network again and again. Nothing wakes it a second time.
+    for _ in 0..2 {
+        let mut session = world.way.connect(&PHONE).await.unwrap();
+        assert_eq!(session.list().await.len(), 2);
+        world.relay.lose_phones();
+        sleep(Duration::from_secs(11)).await;
+    }
+    assert_eq!(world.relay.pushes.lock().unwrap().len(), before + 1);
+    let mut session = world.way.connect(&PHONE).await.unwrap();
+    for shows in session.list().await {
+        assert_eq!(session.answer(shows.deny()).await, Outcome::Denied);
+    }
+    assert!(matches!(first.ended().await, Ended::Denied));
+    assert!(matches!(second.ended().await, Ended::Denied));
+}
+
 async fn a_stranger_reaches_nobody(kind: Kind) {
     let world = World::new(kind).await;
     let ticket = world.ask(sudo()).await;
@@ -241,8 +276,30 @@ async fn of_two_phones_the_first_answer_counts(kind: Kind) {
     let (mut first, mut second) = (connect.0.unwrap(), connect.1.unwrap());
     let shown = tokio::join!(first.fetch(), second.fetch());
     let answers = (shown.0.approve(&PHONE), shown.1.approve(&other));
-    let outcomes = tokio::join!(first.answer(answers.0), second.answer(answers.1));
-    assert_eq!(outcomes, (Outcome::Approved, Outcome::Approved));
+    let (first_settled, second_settled) = tokio::join!(
+        async {
+            first.say(answers.0).await;
+            first.settled().await
+        },
+        async {
+            second.say(answers.1).await;
+            second.settled().await
+        },
+    );
+    assert_eq!(
+        (first_settled.outcome(), second_settled.outcome()),
+        (Outcome::Approved, Outcome::Approved)
+    );
+    assert_eq!(first_settled.answered_by, second_settled.answered_by);
+    assert_ne!(
+        first_settled.by_another_device,
+        second_settled.by_another_device
+    );
+    let expected_winner = match first_settled.by_another_device {
+        false => &PHONE.phone.name,
+        true => &other.phone.name,
+    };
+    assert_eq!(first_settled.answered_by, *expected_winner);
     let ended = ticket.ended().await;
     assert!(matches!(ended, Ended::Approved(Approval::Release(_))));
     // Nothing else comes, but the end of both connections.

@@ -46,7 +46,7 @@ use crate::{
             typed::typed_or_shown,
         },
     },
-    sudo_socket::{send, End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
+    sudo_socket::{send, tell, End, FromHelper, ToHelper, Token, WhileWaiting, MAX_PASSWORD_BYTES},
     wording,
 };
 
@@ -485,6 +485,10 @@ impl Asking<'_> {
         loop {
             if let Some(stop) = self.interruption(user) {
                 if has_ended(&mut stream) {
+                    self.give_up();
+                } else if matches!(stop, Stop::Password)
+                    && tell(&stream, WhileWaiting::PasswordChosen).is_err()
+                {
                     self.give_up();
                 }
                 return Conversation::Stop(stop);

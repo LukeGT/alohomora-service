@@ -20,7 +20,8 @@ use crate::{local_socket, root_core::requests::Status};
 
 pub const PATH: &str = "/run/alohomora-sudo.sock";
 
-/// The first and only message of a connection. After it, closing the connection cancels the request.
+/// The first message of a connection. While it waits, the helper may send [`WhileWaiting`]; closing
+/// the connection cancels the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FromHelper {
@@ -33,6 +34,14 @@ pub enum FromHelper {
     /// Whether what the user typed is the backup password. That many bytes follow the line, as they
     /// were typed. They are never part of a line, which would leave copies of them.
     Password { sudo: u32, length: usize },
+}
+
+/// What a helper may say while it waits for an answer, before closing the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileWaiting {
+    /// The user pressed Enter to type a password instead.
+    PasswordChosen,
 }
 
 /// A longer password is wrong.
@@ -70,6 +79,15 @@ pub fn send(socket: impl AsFd, message: &FromHelper, descriptors: &[BorrowedFd])
     let line = local_socket::line(message)?;
     let sent = local_socket::send(socket, &line, descriptors, SendFlags::empty())?;
     // It is short, and nothing else is in the socket yet.
+    (sent == line.len())
+        .then_some(())
+        .ok_or_else(|| io::ErrorKind::WriteZero.into())
+}
+
+/// Sends a message on a connection that already asked.
+pub fn tell(socket: impl AsFd, message: WhileWaiting) -> io::Result<()> {
+    let line = local_socket::line(&message)?;
+    let sent = local_socket::send(socket, &line, &[], SendFlags::empty())?;
     (sent == line.len())
         .then_some(())
         .ok_or_else(|| io::ErrorKind::WriteZero.into())

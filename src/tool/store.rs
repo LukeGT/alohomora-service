@@ -24,7 +24,7 @@ use crate::root_core::{
 
 /// `StateDirectory=` of the core's unit, and the store in it.
 pub const STATE: &str = "/var/lib/alohomora";
-const DIRECTORY: &str = "/var/lib/alohomora/current";
+pub const DIRECTORY: &str = "/var/lib/alohomora/current";
 /// As the core's unit has it.
 const NAME: &str = "--name=local_key";
 

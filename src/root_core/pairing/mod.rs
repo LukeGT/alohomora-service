@@ -782,6 +782,7 @@ impl Guest {
             request_hash: copy.hash.as_bytes().to_vec(),
             outcome: Outcome::Failed.into(),
             answered_by: self.registration.name.clone(),
+            by_another_device: false,
         };
         send(&present.link, present.phone, Body::Settled(settled)).await;
     }

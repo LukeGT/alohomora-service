@@ -1,25 +1,33 @@
 //! One phone's connection, from the relay's word that it waits to its end.
 
-use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io,
+    pin::{pin, Pin},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
-use futures_util::{future::ready, SinkExt, StreamExt, TryStreamExt};
+use futures_util::{
+    future::{maybe_done, ready, MaybeDone},
+    SinkExt, StreamExt, TryStreamExt,
+};
 use log::{info, warn};
 use tokio::{
     sync::{mpsc, Mutex, OwnedSemaphorePermit},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::{
-    accept_async_with_config,
-    tungstenite::{Error, Message},
-};
+use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
 
 use super::{
     dial::End,
-    frame::{pad, unpad, MAX_FRAME_BYTES},
-    socket::{config, AnyStream, Ended, Socket},
+    frame::{pad, unpad},
+    heartbeat::{self, Listener, Speaker},
+    socket::{AnyStream, Ended, Socket},
     tls::{admission_is, admits, phone_of},
     wire::{self, Said, Secret},
     Station,
@@ -59,7 +67,7 @@ impl PhoneQueues {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum PhoneError {
+pub enum PhoneError {
     #[error(transparent)]
     Ended(#[from] Ended),
     #[error("it did not finish connecting in time")]
@@ -90,11 +98,11 @@ pub async fn serve(
         .unwrap_or(Err(PhoneError::TooSlow));
     let end = match admission {
         Err(error) => Err(error),
-        Ok((socket, pin)) => {
+        Ok((ends, pin)) => {
             // If the control connection was lost meanwhile, the relay ends the attempt.
             let _ = proven.send(secret);
             drop(attempt);
-            converse(&station, socket, pin).await
+            converse(&station, ends, pin).await
         }
     };
     match end {
@@ -103,7 +111,9 @@ pub async fn serve(
     }
 }
 
-async fn admit(station: &Station, secret: &Secret) -> Result<(Socket, PhonePin), PhoneError> {
+pub type Ends = (Speaker, Listener);
+
+async fn admit(station: &Station, secret: &Secret) -> Result<(Ends, PhonePin), PhoneError> {
     let mut relay = station.dial.connect(End::Data).await?;
     relay.send(wire::accept(secret)).await?;
     if wire::load(&relay.receive().await?) != Some(Said::Matched) {
@@ -113,17 +123,13 @@ async fn admit(station: &Station, secret: &Secret) -> Result<(Socket, PhonePin),
 }
 
 /// TLS and then a WebSocket with the phone, over any stream.
-async fn secure(
+pub async fn secure(
     acceptor: &TlsAcceptor,
     stream: AnyStream,
-) -> Result<(Socket, PhonePin), PhoneError> {
+) -> Result<(Ends, PhonePin), PhoneError> {
     let stream = acceptor.accept(stream).await.map_err(PhoneError::Tls)?;
     let pin = phone_of(&stream).ok_or(PhoneError::WrongProtocol)?;
-    let stream: AnyStream = Box::new(stream);
-    let socket = accept_async_with_config(stream, Some(config(MAX_FRAME_BYTES)))
-        .await
-        .map_err(Ended::from)?;
-    Ok((Socket::new(socket), pin))
+    Ok((heartbeat::accept(Box::new(stream)).await?, pin))
 }
 
 /// The bytes that the relay carries, each binary message being the next part of them.
@@ -149,56 +155,91 @@ pub fn carried_by(relay: Socket) -> AnyStream {
     Box::new(tokio::io::join(reader, writer))
 }
 
-async fn converse(station: &Station, socket: Socket, pin: PhonePin) -> Result<(), PhoneError> {
+/// Carries messages both ways until one side ends it.
+pub async fn converse(
+    station: &Station,
+    (speaker, mut listener): Ends,
+    pin: PhonePin,
+) -> Result<(), PhoneError> {
     let (queue, waiting) = mpsc::channel(QUEUE);
-    let connection = {
+    // From the start and until the end, whatever else takes long: the phone counts the seconds.
+    let mut speaking = pin!(maybe_done(speak(station, speaker, pin, waiting)));
+    let connection = alongside(speaking.as_mut(), async {
         // Held while the core is told, so that its first message finds the entry.
         let mut queues = station.phones.0.lock().await;
         let connection = station.core.phone_connected(pin).await?;
         queues.insert(connection, queue);
-        connection
+        Ok::<_, NotConnected>(connection)
+    })
+    .await?;
+    let end = loop {
+        let received = tokio::select! {
+            // The last thing that the phone said counts, also if it takes no more.
+            biased;
+            received = listener.receive() => received,
+            () = speaking.as_mut() => {
+                // Nothing more goes into its queue.
+                station.phones.close(connection).await;
+                listener.hear_out().await;
+                break speaking.as_mut().take_output().expect("it has just ended");
+            }
+        };
+        let frame = match received {
+            Ok(frame) => frame,
+            Err(Ended::Closed(_) | Ended::ClosedWithoutCode) => break Ok(()),
+            Err(ended) => break Err(ended.into()),
+        };
+        let Some(message) = unpad(&frame) else {
+            break Err(PhoneError::Malformed);
+        };
+        let told = station.core.phone_message(connection, message);
+        if let Err(gone) = alongside(speaking.as_mut(), told).await {
+            break Err(gone.into());
+        }
     };
-    let end = carry(station, socket, connection, pin, waiting).await;
     station.phones.close(connection).await;
     station.core.phone_gone(connection).await?;
     end
 }
 
-/// Carries messages both ways until one side ends it.
-async fn carry(
+/// Does all of `work` while the speaking goes on. If that ends, it keeps how.
+async fn alongside<T>(
+    speaking: Pin<&mut MaybeDone<impl Future>>,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = pin!(work);
+    tokio::select! {
+        biased;
+        () = speaking => work.await,
+        done = &mut work => done,
+    }
+}
+
+/// Sends what waits, and pings, until nothing more is to be said to this phone.
+async fn speak(
     station: &Station,
-    mut socket: Socket,
-    connection: ConnectionId,
+    mut speaker: Speaker,
     pin: PhonePin,
     mut waiting: mpsc::Receiver<Payload>,
 ) -> Result<(), PhoneError> {
     let mut admitted = station.admitted.clone();
     loop {
         tokio::select! {
-            received = socket.receive() => match received {
-                Ok(frame) => {
-                    let message = unpad(&frame).ok_or(PhoneError::Malformed)?;
-                    station.core.phone_message(connection, message).await?;
-                }
-                Err(Ended::Closed(_) | Ended::ClosedWithoutCode) => return Ok(()),
-                Err(ended) => return Err(ended.into()),
-            },
             message = waiting.recv() => match message {
-                Some(message) => socket.send(pad(&message)).await?,
-                None => {
-                    socket.close().await;
-                    return Ok(());
-                }
+                Some(message) => speaker.send(pad(&message)).await?,
+                None => break,
             },
             // The core has changed its mind about this phone.
             () = admission_is(&mut admitted, |now| !admits(now, &pin)) => {
                 // What it said before that still counts, such as that a request has ended.
                 while let Ok(message) = waiting.try_recv() {
-                    socket.send(pad(&message)).await?;
+                    speaker.send(pad(&message)).await?;
                 }
-                socket.close().await;
-                return Ok(());
+                break;
             }
+            () = speaker.ping_is_due() => speaker.ping().await?,
         }
     }
+    speaker.close().await;
+    Ok(())
 }

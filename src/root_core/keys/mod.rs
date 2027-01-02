@@ -100,7 +100,7 @@ impl MasterKey {
     }
 
     #[cfg(test)]
-    pub(super) fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+    pub(crate) fn expose<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         self.0.expose(read)
     }
 

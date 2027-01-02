@@ -112,7 +112,7 @@ def enter_then_password():
     sudo.shows("reached your phone")
     sudo.types("\n")
     sudo.asks()
-    equal(sudo.outcome(request), "CANCELLED")
+    equal(sudo.outcome(request), "PASSWORD_CHOSEN")
     sudo.types(PASSWORD + "\n")
     equal(sudo.ends(), 0)
     nothing_is_left()

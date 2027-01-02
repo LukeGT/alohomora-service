@@ -9,6 +9,7 @@
 //! ```
 
 mod handshakes;
+mod heartbeat;
 mod pairing;
 mod phone;
 mod programs;

@@ -754,8 +754,12 @@ async fn the_backup_password_approves_a_request(kind: Kind) {
     // The phone hears who it was.
     let settled = session.settled().await;
     assert_eq!(
-        (settled.outcome(), &settled.answered_by[..]),
-        (Outcome::Approved, "Emergency")
+        (
+            settled.outcome(),
+            &settled.answered_by[..],
+            settled.by_another_device
+        ),
+        (Outcome::Approved, "Emergency", true)
     );
 
     // A pairing takes a code as well, and a new password comes from a phone.

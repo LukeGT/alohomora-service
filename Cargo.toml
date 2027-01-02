@@ -40,6 +40,11 @@ path = "src/bin/alohomora_sudo.rs"
 name = "alohomora"
 path = "src/bin/alohomora.rs"
 
+# The one-off move from the old daemon. It is no part of the package.
+[[bin]]
+name = "alohomora-migrate"
+path = "src/bin/alohomora_migrate.rs"
+
 [[bin]]
 name = "alohomora-core"
 path = "src/bin/alohomora_core.rs"

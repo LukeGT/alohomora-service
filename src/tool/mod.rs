@@ -16,9 +16,11 @@
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
 //! | [`programs`] | Chooses whose programs may ask for secrets |
 //! | [`doctor`] | Says what works |
+//! | [`migration`] | Another command: the one-off move from the old daemon |
 
 pub(crate) mod backup;
 mod doctor;
+pub mod migration;
 pub(crate) mod network;
 mod programs;
 mod show;
