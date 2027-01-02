@@ -61,7 +61,7 @@ use super::{disk::Disk, processes, store::Store};
 use crate::{
     local_socket::{first_byte, read_line, say},
     process_tree::ProcTree,
-    sudo_socket::{End, FromHelper, ToHelper, Token, MAX_PASSWORD_BYTES},
+    sudo_socket::{End, FromHelper, ToHelper, Token, WhileWaiting, MAX_PASSWORD_BYTES},
 };
 
 /// More than there can be requests. Whoever comes next waits.
@@ -268,36 +268,44 @@ fn sudo_of(helper: &RequesterProcess, sudo: u32) -> io::Result<RequesterProcess>
 /// Tells the helper everything until the request has ended. `None` if the helper has gone, which ends
 /// the request.
 async fn wait(
-    ticket: Ticket,
+    mut ticket: Ticket,
     reader: &mut OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
 ) -> io::Result<Option<Ended>> {
     let mut status = ticket.status();
     let mut claim = ticket.claim().ok_or_else(|| io::Error::other("no claim"))?;
-    let ended = ticket.ended();
-    tokio::pin!(ended);
     // First, so that the request can come back from now on.
     keep(writer, &mut claim).await?;
     // And always the status, since the helper may just have said that Alohomora is restarting.
     let now = *status.borrow_and_update();
     say(writer, &ToHelper::Is(now)).await?;
-    let mut nothing = [0; 1];
+    let mut first = [0; 1];
     loop {
         tokio::select! {
             biased;
-            ended = &mut ended => return Ok(Some(ended)),
+            (ended, _) = ticket.ended_by() => return Ok(Some(ended)),
             Ok(()) = claim.changed() => keep(writer, &mut claim).await?,
             Ok(()) = status.changed() => {
                 let status: Status = *status.borrow_and_update();
                 say(writer, &ToHelper::Is(status)).await?;
             }
-            read = reader.read(&mut nothing) => {
-                read?;
+            read = reader.read(&mut first) => {
+                if read? > 0 && is_password_chosen(first[0], reader).await {
+                    ticket.choose_password();
+                }
                 // Dropping the ticket cancels the request.
                 return Ok(None);
             }
         }
     }
+}
+
+async fn is_password_chosen(first: u8, reader: &mut OwnedReadHalf) -> bool {
+    let line = timeout(SAY_TIMEOUT, read_line(first, reader, MOST_BYTES)).await;
+    matches!(
+        line,
+        Ok(Ok(line)) if matches!(serde_json::from_slice(&line), Ok(WhileWaiting::PasswordChosen))
+    )
 }
 
 async fn keep(writer: &mut OwnedWriteHalf, claim: &mut watch::Receiver<Claim>) -> io::Result<()> {
