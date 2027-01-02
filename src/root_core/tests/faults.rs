@@ -357,7 +357,7 @@ fn an_unreadable_new_record_does_not_let_the_old_device_approve() {
     }
 }
 
-/// Luke's rule: one bad file costs only that phone, whatever is bad about it.
+/// One unreadable device file costs only that device, whatever is wrong with it.
 #[test]
 fn a_device_file_that_the_disk_cannot_read_costs_only_that_device() {
     let sample = Sample::new();

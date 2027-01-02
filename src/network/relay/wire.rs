@@ -218,4 +218,77 @@ mod tests {
             assert_eq!(load(&frame), None, "{name}");
         }
     }
+
+    #[test]
+    fn fuzz_wire_load_never_panics() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let corpus = [
+            bytes(FromRelayBody::Challenge(Challenge { nonce: vec![7; 32] })),
+            bytes(FromRelayBody::Matched(Empty {})),
+            bytes(FromRelayBody::Registered(Empty {})),
+            bytes(FromRelayBody::Open(PhoneSecret {
+                secret: vec![9; 32],
+            })),
+            bytes(FromRelayBody::WakeResult(WakeResult {
+                id: Some(42),
+                outcome: RelayWakeOutcome::Sent.into(),
+            })),
+            bytes(FromRelayBody::WakeResult(WakeResult {
+                id: Some(0),
+                outcome: RelayWakeOutcome::RateLimited.into(),
+            })),
+        ];
+
+        // Oversized inputs (arbitrary and valid-prefix + trailing junk).
+        assert_eq!(load(&vec![0xff; 256 * 1024]), None);
+        let mut oversized = corpus[0].clone();
+        oversized.resize(1024 * 1024 + 1, 0xaa);
+        assert_eq!(load(&oversized), None);
+
+        let mut rng = StdRng::seed_from_u64(0x5718_e001);
+        for round in 0..2000 {
+            let input = match round % 4 {
+                // Arbitrary random bytes.
+                0 => {
+                    let len = rng.gen_range(0..=512);
+                    (0..len).map(|_| rng.gen::<u8>()).collect::<Vec<_>>()
+                }
+                // Mutated valid frame.
+                1 => {
+                    let mut buf = corpus[round % corpus.len()].clone();
+                    for _ in 0..rng.gen_range(1..=4) {
+                        let len = buf.len();
+                        let at = rng.gen_range(0..=len);
+                        match rng.gen_range(0..4) {
+                            0 => buf.truncate(at),
+                            1 => buf.insert(at, rng.gen()),
+                            2 if !buf.is_empty() => {
+                                buf.remove(at.min(len - 1));
+                            }
+                            _ if !buf.is_empty() => {
+                                let idx = at.min(len - 1);
+                                buf[idx] ^= 1 << rng.gen_range(0..8);
+                            }
+                            _ => {}
+                        }
+                    }
+                    buf
+                }
+                // Truncated valid frame.
+                2 => {
+                    let base = &corpus[round % corpus.len()];
+                    let cut = rng.gen_range(0..=base.len());
+                    base[..cut].to_vec()
+                }
+                // Concatenated / spliced frames.
+                _ => {
+                    let a = &corpus[rng.gen_range(0..corpus.len())];
+                    let b = &corpus[rng.gen_range(0..corpus.len())];
+                    [a.as_slice(), b.as_slice()].concat()
+                }
+            };
+            let _ = load(&input);
+        }
+    }
 }

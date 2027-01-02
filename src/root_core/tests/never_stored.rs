@@ -1,15 +1,75 @@
-//! The invariant of 5.3: the opened inner blob, and the master key, never reach the disk.
+//! The invariant of 5.3: the opened inner blob, and the master key, never reach the disk or logs.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, Once},
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use log::{LevelFilter, Log, Metadata, Record};
 
 use super::{sim_disk::SimDisk, support::*};
 use crate::root_core::{
+    backup::{self, install, About, Backup, RecoveryCode},
     crypto::{self, label},
-    keys::LocalKeySealer,
-    store::{Store, SEALED_LOCAL_KEY},
+    keys::{InnerBlob, LocalKeySealer},
+    store::{Device, Store, SEALED_LOCAL_KEY},
 };
+
+struct LogCapture(Mutex<Vec<u8>>);
+
+static LOG_CAPTURE: LogCapture = LogCapture(Mutex::new(Vec::new()));
+static LOG_INIT: Once = Once::new();
+
+impl Log for LogCapture {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if let Ok(mut buf) = self.0.lock() {
+            use std::io::Write;
+            let _ = writeln!(
+                buf,
+                "{} {} {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn begin_log_capture() -> usize {
+    LOG_INIT.call_once(|| {
+        let _ = log::set_logger(&LOG_CAPTURE);
+        log::set_max_level(LevelFilter::Trace);
+    });
+    let start = LOG_CAPTURE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    log::info!("never_stored log capture marker");
+    start
+}
+
+fn assert_never_logged(start: usize, secrets: &BTreeSet<Vec<u8>>) {
+    let logs = LOG_CAPTURE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let slice = &logs[start..];
+    assert!(
+        contains(slice, b"never_stored log capture marker"),
+        "log capture did not record emitted log output"
+    );
+    for form in secrets.iter().flat_map(|secret| forms(secret)) {
+        assert!(
+            !contains(slice, &form),
+            "secret material appeared in captured log output"
+        );
+    }
+}
 
 /// The forms in which bytes could turn up: raw, in hexadecimal, and in base64 at each of the three
 /// positions that they can have in a longer text.
@@ -61,6 +121,7 @@ fn the_search_finds_every_form() {
 
 #[test]
 fn neither_key_nor_blob_is_ever_written() {
+    let log_start = begin_log_capture();
     let mut sample = Sample::new();
     let mut secrets = BTreeSet::new();
     collect(&sample.store, &PHONE, &mut secrets);
@@ -99,6 +160,167 @@ fn neither_key_nor_blob_is_ever_written() {
         secrets.insert(text.into());
     }
     assert_never_written(&sample.disk, &secrets);
+    assert_never_logged(log_start, &secrets);
+}
+
+#[test]
+fn pairing_unlocking_and_revoking_never_write_or_log_secrets() {
+    let log_start = begin_log_capture();
+    let disk = SimDisk::default();
+    let store = create(&disk).unwrap();
+    let mut secrets = BTreeSet::new();
+
+    // 1. Initial enrolment and emergency unlock.
+    let emergency_id = store.enrol_first_device(emergency(PASSPHRASE)).unwrap();
+    let master = store
+        .open_emergency(&emergency_id, &passphrase(PASSPHRASE))
+        .unwrap();
+    secrets.insert(master.expose(<[u8]>::to_vec));
+    let (_, same_master) = store.open_with_password(&passphrase(PASSPHRASE)).unwrap();
+    secrets.insert(same_master.expose(<[u8]>::to_vec));
+
+    // 2. Trial pairing (wrap_for_trial -> phone opens sealed_master -> add_tried_phone -> confirm).
+    let trial = store.wrap_for_trial(&master, PHONE.phone.clone()).unwrap();
+    let (_, Device::Phone { sealed_master, .. }) = trial.device() else {
+        panic!("not a phone");
+    };
+    let trial_raw = PHONE.open(sealed_master.as_bytes());
+    secrets.insert(trial_raw.to_vec());
+    let trial_blob = InnerBlob::from_answer(trial_raw).unwrap();
+    store.add_tried_phone(trial, &trial_blob, None).unwrap();
+    store.confirm_device(&PHONE.id()).unwrap();
+    collect(&store, &PHONE, &mut secrets);
+
+    // 3. Unlocking via phone inner_blob, reading secrets, and failed unlock paths.
+    let col = store
+        .create_collection(&collection("Default", &["default"]))
+        .unwrap();
+    let item = store
+        .create_item(&master, &col, &metadata("token"), b"super-secret-token")
+        .unwrap();
+    let unlocked = PHONE.unlock(&store).unwrap();
+    secrets.insert(unlocked.expose(<[u8]>::to_vec));
+    assert_eq!(
+        store.read_secret(&unlocked, &item).unwrap().as_slice(),
+        b"super-secret-token"
+    );
+    let wrong_blob = InnerBlob::from_answer(zeroize::Zeroizing::new(vec![0xab; 60])).unwrap();
+    assert!(store.open_inner_blob(&PHONE.id(), &wrong_blob).is_err());
+    assert!(store
+        .open_with_password(&passphrase("wrong passphrase"))
+        .is_err());
+
+    // 4. Pairing a second phone, replacing emergency password, and revoking a phone.
+    store
+        .add_device(&unlocked, OTHER_PHONE.new_device(), None)
+        .unwrap();
+    collect(&store, &OTHER_PHONE, &mut secrets);
+    store
+        .replace_emergency(&unlocked, "Emergency".into(), &passphrase(NEW_PASSWORD))
+        .unwrap();
+    store.revoke_device(&OTHER_PHONE.id()).unwrap();
+    drop(store);
+    collect(&open(&disk).unwrap(), &PHONE, &mut secrets);
+
+    for text in [PASSPHRASE, NEW_PASSWORD, "super-secret-token"] {
+        secrets.insert(text.into());
+    }
+    assert_never_written(&disk, &secrets);
+    assert_never_logged(log_start, &secrets);
+
+    // 5. Crash-stepped pairing and revocation never leak either.
+    for steps in 0.. {
+        let crash_disk = disk.copy();
+        let crash_store = open(&crash_disk).unwrap();
+        let mut crash_secrets = BTreeSet::new();
+        collect(&crash_store, &PHONE, &mut crash_secrets);
+        let master = PHONE.unlock(&crash_store).unwrap();
+        crash_disk.crash_after(steps);
+        let _ = crash_store.add_device(&master, OTHER_PHONE.new_device(), None);
+        drop(crash_store);
+        assert_never_written(&crash_disk, &crash_secrets);
+        if !crash_disk.has_crashed() {
+            break;
+        }
+    }
+    let with_two = disk.copy();
+    {
+        let s = open(&with_two).unwrap();
+        let m = PHONE.unlock(&s).unwrap();
+        s.add_device(&m, OTHER_PHONE.new_device(), None).unwrap();
+    }
+    for steps in 0.. {
+        let crash_disk = with_two.copy();
+        let crash_store = open(&crash_disk).unwrap();
+        let mut crash_secrets = BTreeSet::new();
+        collect(&crash_store, &PHONE, &mut crash_secrets);
+        collect(&crash_store, &OTHER_PHONE, &mut crash_secrets);
+        crash_disk.crash_after(steps);
+        let _ = crash_store.revoke_device(&OTHER_PHONE.id());
+        drop(crash_store);
+        assert_never_written(&crash_disk, &crash_secrets);
+        if !crash_disk.has_crashed() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn migration_via_backup_never_writes_or_logs_secrets() {
+    let log_start = begin_log_capture();
+    let sample = Sample::new();
+    let mut secrets = BTreeSet::new();
+    collect(&sample.store, &PHONE, &mut secrets);
+    let master = PHONE.unlock(&sample.store).unwrap();
+    sample
+        .store
+        .add_device(&master, OTHER_PHONE.new_device(), None)
+        .unwrap();
+    collect(&sample.store, &OTHER_PHONE, &mut secrets);
+
+    // Export backup (migration source).
+    let code = RecoveryCode::generate().unwrap();
+    let code_text = code.to_text();
+    let about = About {
+        host: "old-machine".to_owned(),
+        created: 1_800_000_000,
+        relay: "relay.example".to_owned().try_into().unwrap(),
+    };
+    let mut archive = Vec::new();
+    let left_out = backup::write(&sample.store, &about, &code, |part| {
+        archive.extend(part);
+        Ok(())
+    })
+    .unwrap();
+    assert!(left_out.is_empty());
+
+    // Restore, revoke one phone, renew keys, and install on destination disk.
+    let restored_backup = Backup::read_with_cost(archive.as_slice(), &code, CHEAP).unwrap();
+    let mut restored = restored_backup.open().unwrap();
+    restored.revoke_device(&OTHER_PHONE.id()).unwrap();
+    let (_, restored_master) = restored
+        .open_with_password(&passphrase(PASSPHRASE))
+        .unwrap();
+    secrets.insert(restored_master.expose(<[u8]>::to_vec));
+    backup::renew(&mut restored, &restored_master, passphrase(PASSPHRASE)).unwrap();
+
+    let dest_disk = SimDisk::default();
+    install(&dest_disk, &restored, &TestSealer).unwrap();
+    let dest_store = open(&dest_disk.below("current")).unwrap();
+    collect(&dest_store, &PHONE, &mut secrets);
+
+    for text in [PASSPHRASE, code_text.as_str(), "secret value one"] {
+        secrets.insert(text.into());
+    }
+    assert_never_written(&sample.disk, &secrets);
+    assert_never_written(&dest_disk, &secrets);
+    for form in secrets.iter().flat_map(|secret| forms(secret)) {
+        assert!(
+            !contains(&archive, &form),
+            "secret material appeared in migration backup archive"
+        );
+    }
+    assert_never_logged(log_start, &secrets);
 }
 
 #[test]

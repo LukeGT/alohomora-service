@@ -794,3 +794,167 @@ async fn settled_says_who_answered_and_when_a_password_was_chosen() {
         }
     }
 }
+
+#[test]
+fn fuzz_protocol_decoders_never_panic() {
+    use alohomora_protocol::{
+        answer, approval_request::Action, host_message::Body as HostBody,
+        phone_message::Body as PhoneBody, AllPendingSent, Answer, ApprovalRequest, ChainEnd, Deny,
+        HostMessage, LoadError, PairCancel, PairingOffer, PhoneHello, PhoneMessage, Received,
+        Registration, Requester, Shown, Sudo, MAX_MESSAGE_BYTES,
+    };
+    use prost::Message as _;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    use crate::root_core::{
+        ids::RequestHash,
+        requests::{approval::AnswerKey, message::Kind},
+    };
+
+    let valid_phone: Vec<Vec<u8>> = vec![
+        PhoneMessage {
+            body: Some(PhoneBody::Answer(Answer {
+                request_hash: vec![1; 32],
+                answer: Some(answer::Answer::SealedApproval(vec![2; 109])),
+            })),
+        }
+        .encode_to_vec(),
+        PhoneMessage {
+            body: Some(PhoneBody::Answer(Answer {
+                request_hash: vec![3; 32],
+                answer: Some(answer::Answer::Deny(Deny {})),
+            })),
+        }
+        .encode_to_vec(),
+        PhoneMessage {
+            body: Some(PhoneBody::Received(Received {
+                request_hash: vec![4; 32],
+                shown: Shown::Notified.into(),
+            })),
+        }
+        .encode_to_vec(),
+        PhoneMessage {
+            body: Some(PhoneBody::PhoneHello(PhoneHello {
+                firebase_id: "cExampleInstallation01".to_owned(),
+            })),
+        }
+        .encode_to_vec(),
+        PhoneMessage {
+            body: Some(PhoneBody::PairCancel(PairCancel {})),
+        }
+        .encode_to_vec(),
+    ];
+    let valid_host: Vec<Vec<u8>> = vec![HostMessage {
+        body: Some(HostBody::AllPendingSent(AllPendingSent {})),
+    }
+    .encode_to_vec()];
+    let valid_request = ApprovalRequest {
+        request_id: vec![4; 32],
+        created_at_unix_ms: 1_800_000_000_000,
+        lifetime_ms: 60_000,
+        requester: Some(Requester {
+            uid: 1000,
+            username: "alice".to_owned(),
+            chain: vec![],
+            chain_end: ChainEnd::Root.into(),
+        }),
+        answer_key: vec![5; 32],
+        action: Some(Action::Sudo(Sudo::default())),
+    }
+    .encode_to_vec();
+    let valid_offer = PairingOffer {
+        relay: "relay.example".to_owned(),
+        host_pin: vec![6; 32],
+        pairing_secret: vec![7; 32],
+    }
+    .encode_to_vec();
+
+    let corpus: Vec<Vec<u8>> = valid_phone
+        .into_iter()
+        .chain(valid_host)
+        .chain([valid_request, valid_offer])
+        .collect();
+
+    // Oversized inputs must be cleanly rejected without panicking.
+    let oversized = vec![0x0a; MAX_MESSAGE_BYTES + 1];
+    assert!(matches!(
+        load::<PhoneMessage>(&oversized),
+        Err(LoadError::TooLarge(_))
+    ));
+    assert!(matches!(
+        load::<HostMessage>(&oversized),
+        Err(LoadError::TooLarge(_))
+    ));
+    assert!(matches!(
+        load::<ApprovalRequest>(&oversized),
+        Err(LoadError::TooLarge(_))
+    ));
+    assert!(matches!(
+        load::<Registration>(&oversized),
+        Err(LoadError::TooLarge(_))
+    ));
+    assert!(matches!(
+        load::<PairingOffer>(&oversized),
+        Err(LoadError::TooLarge(_))
+    ));
+
+    let answer_key = AnswerKey::generate().unwrap();
+    let hash = RequestHash::from_bytes([0x42; 32]);
+    assert!(answer_key.open(&hash, Kind::Release, &oversized).is_err());
+
+    let mut rng = StdRng::seed_from_u64(0x9b07_0003);
+    for round in 0..1500 {
+        let input = match round % 4 {
+            // Arbitrary random bytes.
+            0 => {
+                let len = rng.gen_range(0..=512);
+                (0..len).map(|_| rng.gen::<u8>()).collect::<Vec<_>>()
+            }
+            // Mutated valid protobuf message.
+            1 => {
+                let mut buf = corpus[round % corpus.len()].clone();
+                for _ in 0..rng.gen_range(1..=4) {
+                    let len = buf.len();
+                    let at = rng.gen_range(0..=len);
+                    match rng.gen_range(0..4) {
+                        0 => buf.truncate(at),
+                        1 => buf.insert(at, rng.gen()),
+                        2 if !buf.is_empty() => {
+                            buf.remove(at.min(len - 1));
+                        }
+                        _ if !buf.is_empty() => {
+                            let idx = at.min(len - 1);
+                            buf[idx] ^= 1 << rng.gen_range(0..8);
+                        }
+                        _ => {}
+                    }
+                }
+                buf
+            }
+            // Truncated valid message.
+            2 => {
+                let base = &corpus[round % corpus.len()];
+                let cut = rng.gen_range(0..=base.len());
+                base[..cut].to_vec()
+            }
+            // Duplicated / concatenated messages (tests duplicate-field rejection).
+            _ => {
+                let a = &corpus[rng.gen_range(0..corpus.len())];
+                let b = &corpus[rng.gen_range(0..corpus.len())];
+                [a.as_slice(), b.as_slice()].concat()
+            }
+        };
+
+        let _ = load::<PhoneMessage>(&input);
+        let _ = load::<HostMessage>(&input);
+        let _ = load::<ApprovalRequest>(&input);
+        let _ = load::<Registration>(&input);
+        let _ = load::<PairingOffer>(&input);
+        let kind = match round % 3 {
+            0 => Kind::Release,
+            1 => Kind::Decision,
+            _ => Kind::NewPassword,
+        };
+        assert!(answer_key.open(&hash, kind, &input).is_err());
+    }
+}

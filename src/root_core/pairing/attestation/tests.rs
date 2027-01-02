@@ -373,3 +373,46 @@ fn no_change_to_a_chain_stops_the_check() {
         let _ = Authorisations::read(Reader(&bytes[start..]));
     }
 }
+
+#[test]
+fn fuzz_attestation_arbitrary_and_oversized_inputs_never_panic() {
+    let mut rng = StdRng::seed_from_u64(0xde00_0005);
+    let app = app();
+
+    // Empty chains, over-limit chain counts, and oversized certificate blobs.
+    assert!(matches!(
+        check(&[], &[], &CHALLENGE, &app),
+        Attestation::Failed { .. }
+    ));
+    let too_many = vec![vec![0x30, 0x00]; MAX_CERTIFICATES + 5];
+    assert!(matches!(
+        check(&too_many, &too_many, &CHALLENGE, &app),
+        Attestation::Failed { .. }
+    ));
+    let oversized_cert = vec![vec![0x30; 128 * 1024]];
+    assert!(matches!(
+        check(&oversized_cert, &oversized_cert, &CHALLENGE, &app),
+        Attestation::Failed { .. }
+    ));
+    assert!(leaf_key(&oversized_cert).is_none());
+
+    for _ in 0..1000 {
+        let make_chain = |rng: &mut StdRng| -> Vec<Vec<u8>> {
+            let count = rng.gen_range(0..=4);
+            (0..count)
+                .map(|_| {
+                    let len = rng.gen_range(0..=512);
+                    (0..len).map(|_| rng.gen::<u8>()).collect()
+                })
+                .collect()
+        };
+        let transport = make_chain(&mut rng);
+        let fingerprint = make_chain(&mut rng);
+        assert!(matches!(
+            check(&transport, &fingerprint, &CHALLENGE, &app),
+            Attestation::Failed { .. }
+        ));
+        let _ = leaf_key(&transport);
+        let _ = leaf_key(&fingerprint);
+    }
+}
