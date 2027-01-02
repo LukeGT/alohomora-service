@@ -24,7 +24,7 @@ use crate::root_core::{
 
 /// `StateDirectory=` of the core's unit, and the store in it.
 pub const STATE: &str = "/var/lib/alohomora";
-const DIRECTORY: &str = "/var/lib/alohomora/current";
+pub const DIRECTORY: &str = "/var/lib/alohomora/current";
 /// As the core's unit has it.
 const NAME: &str = "--name=local_key";
 
@@ -81,12 +81,12 @@ pub fn exists() -> bool {
     std::fs::symlink_metadata(Path::new(DIRECTORY).join(STORE)).is_ok()
 }
 
-struct SystemdCreds {
+pub struct SystemdCreds {
     has_tpm: bool,
 }
 
 impl SystemdCreds {
-    fn of_this_machine() -> io::Result<Self> {
+    pub fn of_this_machine() -> io::Result<Self> {
         // It ends well only if firmware, driver and systemd can all use it.
         let answer = Command::new("systemd-creds")
             .args(["has-tpm2", "--quiet"])

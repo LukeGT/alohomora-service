@@ -14,8 +14,10 @@
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
 //! | [`programs`] | Chooses whose programs may ask for secrets |
 //! | [`doctor`] | Says what works |
+//! | [`migration`] | Another command: the one-off move from the old daemon |
 
 mod doctor;
+pub mod migration;
 mod programs;
 mod show;
 mod store;
