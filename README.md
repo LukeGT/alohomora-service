@@ -20,7 +20,7 @@ Alohomora splits the host into isolated processes and communicates with your pho
 | `alohomora-core` | `root` (no network) | Holds the encrypted secret store, host keys, and pending request state |
 | `alohomora-network` | Dedicated unprivileged user | Maintains the relay WebSocket and forwards TLS frames; has no access to the store or host keys |
 | `alohomora-programs` | Desktop user (`alohomora-programs@<uid>.service`) | Owns `org.freedesktop.secrets` on the user's D-Bus session bus and bridges requests to `alohomora-core`; untrusted by the core |
-| `alohomora-sudo` | Invoked by PAM | Reads the `sudo` invocation details and asks `alohomora-core` over `/run/alohomora/sudo.sock` |
+| `alohomora-sudo` | Invoked by PAM | Reads the `sudo` invocation details and asks `alohomora-core` over `/run/alohomora-sudo.sock` |
 | `alohomora` | `root` CLI | Administrative tool talking to `alohomora-core` over `/run/alohomora/core.sock` |
 
 For stored secrets, the master key is double-wrapped under a host-local key (`local_key`, sealed by `systemd-creds` with TPM 2.0 when available) and each paired phone's hardware-backed RSA key.
