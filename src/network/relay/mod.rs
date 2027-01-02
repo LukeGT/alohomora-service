@@ -4,6 +4,7 @@
 //! | --- | --- |
 //! | [`control`] | The one control connection: proof, admission, wakes, and which phones wait |
 //! | [`phone`] | One phone: its data connection, TLS, and messages both ways |
+//! | [`heartbeat`] | The WebSocket with a phone, and whether the phone is still there |
 //! | [`tls`] | Who the two sides are to each other |
 //! | [`dial`], [`socket`] | WebSockets to the relay |
 //! | [`wire`], [`frame`] | The relay's frames, and the padded messages of a phone |
@@ -13,6 +14,7 @@
 mod control;
 mod dial;
 mod frame;
+mod heartbeat;
 mod phone;
 mod socket;
 #[cfg(test)]
