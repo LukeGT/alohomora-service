@@ -41,7 +41,7 @@ jobs:
       - name: Install dbus-daemon, secret-tool and python-secretstorage
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends dbus-daemon libsecret-tools python3-secretstorage
+          sudo apt-get install --yes --no-install-recommends dbus-daemon libsecret-tools python3-secretstorage python3-keyring
       # Includes the pam/ script tests (tests/pam_install.rs, tests/sudo_auth.rs).
       - name: cargo test
         # The core of Protocol v2 locks all its memory (tests/protocol_v2_processes.rs).

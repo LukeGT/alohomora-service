@@ -1,8 +1,8 @@
 """Does everything that python-secretstorage can, for src/network/relay/tests/programs.rs.
 
-    python3 -I storage.py dh|plain
-    python3 -I storage.py store|store-locked
-    python3 -I storage.py read SERVICE
+    python3 -I -c "$(< storage.py)" dh|plain
+    python3 -I -c "$(< storage.py)" store|store-locked
+    python3 -I -c "$(< storage.py)" read SERVICE
 
 The second only stores one secret, after an unlock as the library wants it, or without one. The third unlocks an
 item, waits for a line, and then reads it.

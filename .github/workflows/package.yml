@@ -103,7 +103,12 @@ jobs:
       # Without them these tests fail.
       - name: secret-tool, gnome-keyring and a session bus
         if: contains(fromJSON('["all", "classic", "units"]'), matrix.test)
-        run: tests/vm/programs.sh image dist/programs
+        run: |
+          more=()
+          [[ "${TEST}" != units ]] || more=(python3-secretstorage python3-keyring)
+          tests/vm/programs.sh image dist/programs "${more[@]}"
+        env:
+          TEST: ${{ matrix.test }}
       - name: Test
         run: |
           case "${TEST}" in
