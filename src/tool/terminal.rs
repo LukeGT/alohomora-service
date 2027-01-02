@@ -63,37 +63,68 @@ impl Console {
         writeln!(&self.output, "{text}")
     }
 
-    /// Asks for it without showing what is typed. Without a terminal, it is the first line of the
-    /// input.
+    /// Asks for the backup password.
     pub async fn password(&self, question: &str) -> Result<Zeroizing<String>, ToolError> {
+        let typed = self.hidden(question).await?;
+        let typed = typed.filter(|typed| !typed.trim().is_empty());
+        typed.ok_or_else(|| super::failed("No backup password was given. Nothing was done."))
+    }
+
+    /// Asks a question whose answer is not shown while it is typed. Without a terminal, the answer is the
+    /// next line of the input. `None` if there is none.
+    pub async fn hidden(&self, question: &str) -> Result<Option<Zeroizing<String>>, ToolError> {
+        self.ask(question, true).await
+    }
+
+    /// Asks a question that only `y` or `yes` agrees to. Without an answer, nothing may be done.
+    pub async fn agrees(&self, question: &str) -> Result<bool, ToolError> {
+        if !self.input.as_fd().is_terminal() {
+            // Whoever wrote the input ahead has to see what it answered.
+            self.say(question)?;
+        }
+        let answer = self.ask(question, false).await?;
+        let answer = answer.ok_or_else(|| {
+            super::failed("There was no answer to the last question. Nothing was done.")
+        })?;
+        let answer = answer.trim();
+        Ok(["y", "yes"]
+            .iter()
+            .any(|yes| answer.eq_ignore_ascii_case(yes)))
+    }
+
+    async fn ask(
+        &self,
+        question: &str,
+        is_secret: bool,
+    ) -> Result<Option<Zeroizing<String>>, ToolError> {
         let line = if self.input.as_fd().is_terminal() {
             // Before the question, so that nothing typed in between is shown, or lost.
-            let hidden = Hidden::new(&self.input)?;
+            let hidden = is_secret.then(|| Hidden::new(&self.input)).transpose()?;
             write!(&self.output, "{question} ")?;
             (&self.output).flush()?;
             let line = tokio::select! {
                 line = typed_line(&self.input) => line.map_err(ToolError::Io),
                 _ = tokio::signal::ctrl_c() => Err(ToolError::Interrupted),
             };
-            drop(hidden);
-            self.say("")?;
+            if hidden.is_some() {
+                drop(hidden);
+                self.say("")?;
+            }
             line?
         } else {
             first_line(self.input.try_clone()?).await?
         };
+        let Some(line) = line else {
+            return Ok(None);
+        };
         let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
         let text = text.trim_end_matches(['\r', '\n']);
-        if text.trim().is_empty() {
-            return Err(super::failed(
-                "No backup password was given. Nothing was done.",
-            ));
-        }
-        Ok(Zeroizing::new(text.to_owned()))
+        Ok(Some(Zeroizing::new(text.to_owned())))
     }
 }
 
-/// It can be dropped while it waits.
-async fn typed_line(terminal: &OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
+/// `None` at the end of the input. It can be dropped while it waits.
+async fn typed_line(terminal: &OwnedFd) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     // The terminal belongs to other programs too, so it is not made non-blocking.
     let input = AsyncFd::with_interest(terminal.as_fd(), Interest::READABLE)?;
     // It is readable once there is a whole line, and then gives just that. Another line may be there
@@ -104,10 +135,11 @@ async fn typed_line(terminal: &OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut line = Zeroizing::new(vec![0; MAX_LINE]);
     let length = rustix::io::read(terminal, &mut line[..])?;
     line.truncate(length);
-    Ok(line)
+    Ok((length > 0).then_some(line))
 }
 
-async fn first_line(input: OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
+/// The next line, and nothing of what comes after it. `None` if there is no more.
+async fn first_line(input: OwnedFd) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut input = tokio::fs::File::from_std(input.into());
     // Room for all of it, so that no copy is left behind.
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE));
@@ -115,11 +147,13 @@ async fn first_line(input: OwnedFd) -> io::Result<Zeroizing<Vec<u8>>> {
         match input.read_u8().await {
             Ok(b'\n') => break,
             Ok(byte) => line.push(byte),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok((!line.is_empty()).then_some(line));
+            }
             Err(error) => return Err(error),
         }
     }
-    Ok(line)
+    Ok(Some(line))
 }
 
 fn is_readable(terminal: &OwnedFd) -> io::Result<bool> {

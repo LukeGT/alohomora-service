@@ -9,6 +9,8 @@
 //! | [`terminal`] | Reads the backup password, and keeps it off the screen |
 //! | [`show`] | Text for the terminal, and the QR code |
 //! | [`store`] | Makes the store at the first `setup` |
+//! | [`backup`] | Writes a backup to a file, and restores one |
+//! | [`network`] | Asks a phone during a restore |
 //! | [`sudo_switch`] | Lets sudo ask the phones, or stops that |
 //! | [`sudo_trial`] | Has a phone approve that, through the real sudo |
 //! | [`sudo_rules`] | Finds rules with which sudo goes around the phone |
@@ -16,8 +18,10 @@
 //! | [`doctor`] | Says what works |
 //! | [`migration`] | Another command: the one-off move from the old daemon |
 
+pub(crate) mod backup;
 mod doctor;
 pub mod migration;
+pub(crate) mod network;
 mod programs;
 mod show;
 mod store;
@@ -39,6 +43,7 @@ use crate::{
         self, Ask, Devices, PasswordState, PhoneInfo, Reply, Settled, Standing, Typed, Waiting,
     },
     root_core::{
+        commands::machine_name,
         ids::DeviceId,
         tasks::{CodeAnswer, NewPhone, Step, Task},
     },
@@ -65,6 +70,8 @@ enum Command {
     Approve(Approve),
     Sudo(sudo_switch::SudoCommand),
     Programs(programs::ProgramsCommand),
+    Backup(backup::BackUp),
+    Restore(backup::Restore),
     Doctor(Doctor),
 }
 
@@ -233,6 +240,11 @@ impl Core {
     async fn ask(&mut self, ask: &Ask) -> Result<Reply, ToolError> {
         let gone = |_| ToolError::CoreGone;
         control::write(&mut self.0, ask).await.map_err(gone)?;
+        self.next_reply().await
+    }
+
+    async fn next_reply(&mut self) -> Result<Reply, ToolError> {
+        let gone = |_| ToolError::CoreGone;
         let reply = control::read(&mut self.0).await.map_err(gone)?;
         match reply.ok_or(ToolError::CoreGone)? {
             Reply::Failed(text) => Err(ToolError::Failed(text)),
@@ -285,6 +297,10 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
             return Ok(text.into());
         }
         Command::Programs(command) => return programs::run(command, console).map(Into::into),
+        Command::Restore(command) => {
+            let text = backup::restore(command, socket, console).await?;
+            return Ok(text.into());
+        }
         Command::Doctor(Doctor {}) => return doctor::run(socket, console).await,
         command => command,
     };
@@ -299,11 +315,11 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
         core => core?,
     };
     match command {
-        Command::Sudo(_) | Command::Programs(_) | Command::Doctor(_) => {
+        Command::Sudo(_) | Command::Programs(_) | Command::Restore(_) | Command::Doctor(_) => {
             unreachable!("they are done")
         }
         Command::SetUp(SetUp { name }) => {
-            let host_name = name.unwrap_or_else(own_name);
+            let host_name = name.unwrap_or_else(machine_name);
             let ask = Ask::SetUp { host_name };
             let link = link(&mut core, &ask).await?;
             Ok(show::invitation(&link, console.width, CODE_HERE).into())
@@ -321,6 +337,7 @@ pub async fn run(args: Args, socket: &Path, console: &Console) -> Result<Said, T
             )
             .into())
         }
+        Command::Backup(command) => backup::back_up(&mut core, command).await.map(Into::into),
         Command::Devices(ListDevices {}) => Ok(list(&core.devices().await?).into()),
         Command::Revoke(Revoke { phone }) => revoke(&mut core, &phone).await.map(Into::into),
         Command::Approve(Approve { request: None }) => requests(&mut core).await,
@@ -369,7 +386,7 @@ async fn start_pairing(
         CODE_ON_PHONE
     };
     let ask = Ask::Pair {
-        host_name: name.unwrap_or_else(own_name),
+        host_name: name.unwrap_or_else(machine_name),
         replaces,
         by_password: backup_password,
     };
@@ -729,11 +746,6 @@ fn named_phones(devices: &Devices) -> String {
 /// How a phone's id is shown. [`find`] takes it.
 fn short(id: &DeviceId) -> String {
     id.to_string()[..8].to_owned()
-}
-
-fn own_name() -> String {
-    let name = rustix::system::uname().nodename().to_owned();
-    name.to_string_lossy().into_owned()
 }
 
 // ---- Phones ----

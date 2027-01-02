@@ -8,7 +8,7 @@ use std::{
     fs::DirBuilder,
     io::{self, Write},
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -36,44 +36,72 @@ const WITHOUT_TPM: &str =
 ///
 /// The programs of whoever ran the first setup may ask from then on, if there is no other keyring.
 pub fn prepare(caller: Option<&str>) -> Result<String, ToolError> {
-    if !Path::new("/run/systemd/system").exists() {
-        return Err(failed(
-            "Alohomora needs systemd, which does not run here. Nothing was done.",
-        ));
-    }
+    require_systemd()?;
     let mut note = String::new();
     let mut asks = None;
     if !exists() {
         for directory in [STATE, DIRECTORY] {
-            match DirBuilder::new().mode(0o700).create(directory) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                made => made?,
-            }
+            make_directory(directory)?;
         }
         let sealer = SystemdCreds::of_this_machine()?;
         let store = PrivateDirectory::open(DIRECTORY.as_ref())
             .and_then(|directory| Store::create(directory, &sealer));
         // The core opens it next, and the directory is locked while it is open.
         drop(store.map_err(|error| failed(format!("Cannot make the store: {error}")))?);
-        if !sealer.has_tpm {
-            note = WITHOUT_TPM.to_owned();
-        }
-        if let Some(user) = caller.filter(|_| programs::is_there()) {
-            match programs::choose_if_there_is_no_other(user) {
-                Ok(uid) => asks = Some(uid),
-                Err(why) => note += &format!("Note: {why}\n"),
-            }
-        }
+        (note, asks) = choose_programs(caller, sealer);
     }
     systemctl(&["start", "alohomora-core.service"]).map_err(|_| ToolError::NoCore)?;
+    Ok(note + &start_others(asks))
+}
+
+/// Starts the service with a store that a restore has just put in place. Otherwise as [`prepare`].
+pub fn start_restored(caller: Option<&str>, sealer: SystemdCreds) -> Result<String, ToolError> {
+    let (note, asks) = choose_programs(caller, sealer);
+    // One may still run with a store that was moved away.
+    systemctl(&["restart", "alohomora-core.service"])?;
+    Ok(note + &start_others(asks))
+}
+
+pub fn require_systemd() -> Result<(), ToolError> {
+    let runs = Path::new("/run/systemd/system").exists();
+    runs.then_some(()).ok_or_else(|| {
+        failed("Alohomora needs systemd, which does not run here. Nothing was done.")
+    })
+}
+
+/// [`STATE`], which is made if it is missing.
+pub fn state_directory() -> io::Result<PathBuf> {
+    make_directory(STATE)?;
+    Ok(STATE.into())
+}
+
+fn make_directory(path: &str) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+/// Whose programs may ask a new store, and what the user should know of it.
+fn choose_programs(caller: Option<&str>, sealer: SystemdCreds) -> (String, Option<u32>) {
+    let note = if sealer.has_tpm { "" } else { WITHOUT_TPM };
+    let Some(user) = caller.filter(|_| programs::is_there()) else {
+        return (note.to_owned(), None);
+    };
+    match programs::choose_if_there_is_no_other(user) {
+        Ok(uid) => (note.to_owned(), Some(uid)),
+        Err(why) => (format!("{note}Note: {why}\n"), None),
+    }
+}
+
+/// What works beside the core. Returns what the user should know.
+fn start_others(asks: Option<u32>) -> String {
     // The core starts it too, but does not wait until it is ready. Without it, `setup` says so.
     let _ = systemctl(&["start", "alohomora-network.service"]);
-    if let Some(uid) = asks {
-        if let Err(why) = programs::start(uid) {
-            note += &format!("Note: programs cannot ask for their secrets yet: {why}\n");
-        }
+    match asks.map(programs::start) {
+        Some(Err(why)) => format!("Note: programs cannot ask for their secrets yet: {why}\n"),
+        _ => String::new(),
     }
-    Ok(note)
 }
 
 /// Also if it is there but cannot be used, so that nothing is made beside it.

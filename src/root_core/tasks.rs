@@ -27,9 +27,12 @@ use tokio::{
 use super::{
     disk::Disk,
     ids::DeviceId,
-    keys::Passphrase,
+    keys::{MasterKey, Passphrase},
     pairing::{Approver, Pairing, PairingError, Wanted},
-    requests::{clock::BootTime, Approval, Ended, NotAsked, Question, Requests, Status, Stopping},
+    requests::{
+        clock::BootTime, Approval, Ended, NotAsked, Question, Requests, Status, Stopping, Ticket,
+        Unstored,
+    },
     store::{apart, Attestation, Device, Replaced, Store},
     StoreError,
 };
@@ -207,8 +210,7 @@ impl Tasks {
         let asked = phones(&store, None)?;
         let action = Action::SetBackupPassword(SetBackupPassword {});
         let question = Question::by_root(requester, action, None)?;
-        let mut ticket = requests.ask(question).await?;
-        let mut status = ticket.status();
+        let ticket = requests.ask(question).await?;
         let step = move |status| Progress {
             step: Step::Password {
                 asked: asked.clone(),
@@ -224,24 +226,11 @@ impl Tasks {
             codes,
             first,
             |tell| async move {
-                let (ended, _) = loop {
-                    tokio::select! {
-                        ended = ticket.ended_by() => break ended,
-                        // It closes at the end, which the other branch tells.
-                        Ok(()) = status.changed() => {
-                            let now = *status.borrow_and_update();
-                            tell.send_replace(step(now));
-                        }
-                        () = tell.closed() => return Err("Another command took its place.".to_owned()),
-                    }
-                };
-                let (master, password, unstored) = match ended {
-                    Ended::ToStore(Approval::NewPassword(master, password), unstored) => {
-                        (master, password, unstored)
-                    }
-                    // Nothing else can be wrong with it.
-                    Ended::Refused => return Err(wording::TOO_WEAK.to_owned()),
-                    ended => return Err(wording::ended(&ended).to_owned()),
+                let (master, password, unstored) = tokio::select! {
+                    chosen = chosen_password(ticket, |now| {
+                        tell.send_replace(step(now));
+                    }) => chosen?,
+                    () = tell.closed() => return Err("Another command took its place.".to_owned()),
                 };
                 let name = BACKUP_PASSWORD.to_owned();
                 let replaced = apart(move || {
@@ -323,6 +312,30 @@ impl Tasks {
         // The task has ended, so nobody tells anything more.
         *progress = watch::channel(decided.clone()).1;
         Some((*task, decided))
+    }
+}
+
+/// Waits until a phone has chosen a new backup password. `tell` hears how far the request is. The error
+/// says why there is none. Dropping it cancels the request.
+pub async fn chosen_password(
+    mut ticket: Ticket,
+    mut tell: impl FnMut(Status),
+) -> Result<(MasterKey, Passphrase, Unstored), String> {
+    let mut status = ticket.status();
+    let (ended, _) = loop {
+        tokio::select! {
+            ended = ticket.ended_by() => break ended,
+            // It closes at the end, which the other branch tells.
+            Ok(()) = status.changed() => tell(*status.borrow_and_update()),
+        }
+    };
+    match ended {
+        Ended::ToStore(Approval::NewPassword(master, password), unstored) => {
+            Ok((master, password, unstored))
+        }
+        // Nothing else can be wrong with it.
+        Ended::Refused => Err(wording::TOO_WEAK.to_owned()),
+        ended => Err(wording::ended(&ended).to_owned()),
     }
 }
 

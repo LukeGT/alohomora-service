@@ -94,6 +94,10 @@ pub enum StoreError {
     /// There never was a device.
     #[error("there is no backup password yet")]
     NotSetUp,
+    #[error(
+        "no phone and no backup password can be read, so nobody could open the secrets in a backup"
+    )]
+    NothingOpens,
     /// Its record is damaged or missing, or the disk does not give it.
     #[error("the backup password cannot be read")]
     UnreadablePassphrase,

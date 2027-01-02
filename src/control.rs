@@ -2,8 +2,8 @@
 //! can reach (7.5).
 //!
 //! Every frame is a 4-byte big-endian length and JSON. Both come from the same build, so there are no
-//! versions. The command asks one thing after the other, and gets one [`Reply`] for each. None of them
-//! takes longer than some seconds.
+//! versions. The command asks one thing after the other, and gets one [`Reply`] for each, or for a backup
+//! as many as it has parts. None of them takes longer than some seconds.
 
 use std::{fmt, io};
 
@@ -23,7 +23,7 @@ pub const SOCKET_NAME: &str = "core.sock";
 /// Thirty requests of 256 KiB, in base64.
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 
-/// A backup password on its way. It is wiped when dropped, and never printed.
+/// A backup password or a recovery code on its way. It is wiped when dropped, and never printed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Typed(pub Zeroizing<String>);
@@ -64,6 +64,8 @@ pub enum Ask {
     Approved,
     /// Which relay it uses. [`Reply::Relay`]
     Relay,
+    /// Makes a backup (10). Any number of [`Reply::BackupPart`], and then [`Reply::BackupEnd`].
+    Backup,
     /// [`Reply::Settled`] or [`Reply::WrongPassword`]. The number is one of [`Reply::Requests`] on
     /// this same connection.
     Approve {
@@ -71,6 +73,9 @@ pub enum Ask {
         password: Typed,
     },
 }
+
+/// How much of a backup is in one message.
+pub const BACKUP_PART_BYTES: usize = 8 * 1024 * 1024;
 
 /// Each of them can also be answered with [`Reply::Failed`].
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +96,15 @@ pub enum Reply {
     Approved(Option<u32>),
     Relay(String),
     Settled(Settled),
+    /// The next bytes of the file.
+    BackupPart(#[serde(with = "base64_text")] Vec<u8>),
+    /// That was all of it.
+    BackupEnd {
+        /// The recovery code. **Nobody can ask for it again.**
+        code: Typed,
+        /// What cannot be read, and so is not in it.
+        left_out: Vec<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

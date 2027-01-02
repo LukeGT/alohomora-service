@@ -21,9 +21,11 @@
 //! | [`commands`] | The commands that root runs, over a local socket (7.5) |
 //! | [`process`] | Keeps the process's memory out of swap and core dumps |
 //! | [`disk`] | The store's directory, and atomic changes in it (8) |
+//! | [`backup`] | The file with a whole store, and putting it in place on a new machine (10) |
 //! | [`store`] | One file per secret, collection and device, and rotation (5.5, 8) |
 
 mod accounts;
+pub mod backup;
 pub mod commands;
 mod crypto;
 pub mod disk;

@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
+    io::{Read, Seek, Write},
     os::fd::OwnedFd,
     path::Path,
     time::Duration,
@@ -10,7 +10,7 @@ use std::{
 
 use argh::FromArgs;
 use rustix::{
-    fs::{fcntl_setfl, Mode, OFlags},
+    fs::{fcntl_setfl, memfd_create, MemfdFlags, Mode, OFlags},
     pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
     termios::{tcgetattr, LocalModes},
 };
@@ -42,15 +42,38 @@ pub async fn runs(words: &[&str], socket: &Path) -> Result<Said, ToolError> {
     runs_with("", words, socket).await
 }
 
+/// What a command says while it asks, and not what it prints at the end.
+pub struct Heard(std::fs::File);
+
+impl Heard {
+    pub fn text(mut self) -> String {
+        let mut text = String::new();
+        self.0.rewind().unwrap();
+        self.0.read_to_string(&mut text).unwrap();
+        text
+    }
+}
+
+/// As in [`runs_with`], and what it says can be read.
+pub fn answering(input: &str) -> (Console, Heard) {
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    std::fs::File::from(writer)
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = memfd_create("heard", MemfdFlags::CLOEXEC).unwrap();
+    let console = Console::new(&reader, &output, &output, None, "".into()).unwrap();
+    (console, Heard(output.into()))
+}
+
 /// Where somebody types.
-struct Keyboard {
+pub struct Keyboard {
     keyboard: AsyncFd<OwnedFd>,
-    screen: OwnedFd,
-    shown: String,
+    pub screen: OwnedFd,
+    pub shown: String,
 }
 
 impl Keyboard {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let keyboard = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&keyboard).unwrap();
         unlockpt(&keyboard).unwrap();
@@ -65,7 +88,7 @@ impl Keyboard {
         }
     }
 
-    async fn sees(&mut self, text: &str) {
+    pub async fn sees(&mut self, text: &str) {
         while !self.shown.contains(text) {
             let mut bytes = [0; 4096];
             let mut ready = self.keyboard.readable().await.unwrap();
@@ -78,11 +101,11 @@ impl Keyboard {
         }
     }
 
-    fn types(&self, text: &str) {
+    pub fn types(&self, text: &str) {
         rustix::io::write(self.keyboard.get_ref(), text.as_bytes()).unwrap();
     }
 
-    fn is_shown(&self) -> bool {
+    pub fn is_shown(&self) -> bool {
         let modes = tcgetattr(&self.screen).unwrap().local_modes;
         modes.contains(LocalModes::ECHO)
     }

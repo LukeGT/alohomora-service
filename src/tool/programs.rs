@@ -296,6 +296,10 @@ fn name_of(pid: &str) -> String {
     format!("{}, process {pid}", escape(name.trim_ascii()))
 }
 
+pub fn uid_of(user: &str) -> Result<u32, ToolError> {
+    Account::of(user).map(|account| account.uid)
+}
+
 /// The user's manager starts it at the next login, if the user is not there now.
 pub fn start(uid: u32) -> Result<(), ToolError> {
     if is_running(uid).is_none() {

@@ -30,6 +30,7 @@
 //! older folder, or remove an item. An item from before a rotation shows its label, but its secret
 //! cannot be read, and only an attempt to read it shows that.
 
+pub(super) mod backup;
 mod folder;
 pub(super) mod records;
 mod rotation;
